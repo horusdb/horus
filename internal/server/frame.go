@@ -7,7 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/pbonard/cassandra-room/internal/db"
+	"github.com/horusdb/horus/internal/db"
 	"io"
 	"net"
 	"sync"

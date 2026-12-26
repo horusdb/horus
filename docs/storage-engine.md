@@ -1,6 +1,6 @@
 # Storage engine design (`internal/storage/lsm`)
 
-This document describes cassandra-room's own LSM storage engine.
+This document describes horus's own LSM storage engine.
 
 The engine follows **Cassandra's storage architecture**: one commit log per
 node, and a memtable, sstable set and compaction strategy per table. It

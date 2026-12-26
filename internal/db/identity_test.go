@@ -7,7 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/pbonard/cassandra-room/internal/cluster"
+	"github.com/horusdb/horus/internal/cluster"
 )
 
 // TestAddressOfOtherCluster checks that two clusters stay apart when a node of

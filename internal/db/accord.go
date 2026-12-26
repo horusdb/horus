@@ -17,10 +17,10 @@ import (
 
 	"github.com/datastax/go-cassandra-native-protocol/message"
 	"github.com/datastax/go-cassandra-native-protocol/primitive"
-	"github.com/pbonard/cassandra-room/internal/accord"
-	"github.com/pbonard/cassandra-room/internal/cluster"
-	"github.com/pbonard/cassandra-room/internal/storage/lsm"
-	"github.com/pbonard/cassandra-room/internal/storage/row"
+	"github.com/horusdb/horus/internal/accord"
+	"github.com/horusdb/horus/internal/cluster"
+	"github.com/horusdb/horus/internal/storage/lsm"
+	"github.com/horusdb/horus/internal/storage/row"
 )
 
 // Accord integration (Cassandra's service/accord): tables created or

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pbonard/cassandra-room/internal/types"
+	"github.com/horusdb/horus/internal/types"
 )
 
 // aggState accumulates aggregate selectors (AggregateFcts); non-aggregate

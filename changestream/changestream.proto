@@ -2,11 +2,11 @@
 // client as it happens (docs/cdc.md).
 syntax = "proto3";
 
-package cassandraroom.changestream.v1;
+package horus.changestream.v1;
 
-option go_package = "github.com/pbonard/cassandra-room/changestream";
+option go_package = "github.com/horusdb/horus/changestream";
 option java_multiple_files = true;
-option java_package = "io.github.pbonard.cassandraroom.changestream.v1";
+option java_package = "io.github.horusdb.horus.changestream.v1";
 
 service ChangeStream {
   // Stream sends a table's changes until the client cancels it or it fails.

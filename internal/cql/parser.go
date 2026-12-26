@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/pbonard/cassandra-room/internal/types"
+	"github.com/horusdb/horus/internal/types"
 )
 
 // Parse parses one statement, with optional trailing semicolons.
@@ -253,7 +253,7 @@ func (p *parser) statement() (Statement, error) {
 }
 
 // UnsupportedError is a valid statement kind this server does not
-// implement. Feature, if set, names a Cassandra feature cassandra-room
+// implement. Feature, if set, names a Cassandra feature horus
 // does not support by design (see unsupportedFeature).
 type UnsupportedError struct{ Statement, Feature string }
 
@@ -265,7 +265,7 @@ func (e *UnsupportedError) Error() string {
 }
 
 // unsupportedFeature recognizes, after CREATE, ALTER or DROP, the schema
-// objects of features cassandra-room does not support by design: secondary
+// objects of features horus does not support by design: secondary
 // indexes (and SAI), user-defined functions and aggregates, materialized
 // views and triggers. It returns the statement's object and the feature.
 func (p *parser) unsupportedFeature() (stmt, feature string) {

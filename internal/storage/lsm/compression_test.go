@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble/vfs"
-	"github.com/pbonard/cassandra-room/internal/storage/row"
+	"github.com/horusdb/horus/internal/storage/row"
 )
 
 // TestTableCompression checks that a table's sstables use its compression,

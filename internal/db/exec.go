@@ -8,7 +8,7 @@ import (
 
 	"github.com/datastax/go-cassandra-native-protocol/message"
 	"github.com/datastax/go-cassandra-native-protocol/primitive"
-	"github.com/pbonard/cassandra-room/internal/cql"
+	"github.com/horusdb/horus/internal/cql"
 )
 
 // statement is a prepared statement (CQLStatement).

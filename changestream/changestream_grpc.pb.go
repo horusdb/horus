@@ -22,7 +22,7 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ChangeStream_Stream_FullMethodName = "/cassandraroom.changestream.v1.ChangeStream/Stream"
+	ChangeStream_Stream_FullMethodName = "/horus.changestream.v1.ChangeStream/Stream"
 )
 
 // ChangeStreamClient is the client API for ChangeStream service.
@@ -119,7 +119,7 @@ type ChangeStream_StreamServer = grpc.ServerStreamingServer[StreamResponse]
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
 var ChangeStream_ServiceDesc = grpc.ServiceDesc{
-	ServiceName: "cassandraroom.changestream.v1.ChangeStream",
+	ServiceName: "horus.changestream.v1.ChangeStream",
 	HandlerType: (*ChangeStreamServer)(nil),
 	Methods:     []grpc.MethodDesc{},
 	Streams: []grpc.StreamDesc{

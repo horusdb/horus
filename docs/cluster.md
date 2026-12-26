@@ -7,7 +7,7 @@ levels and the same failure behaviour seen from drivers. Everything is in
 only library is LZ4, for internode compression).
 
 ```
-cassandra-room -addr 10.0.0.1:9042 -listen-address 10.0.0.1:7000 -seeds 10.0.0.1:7000 -admin-address 10.0.0.1:7199
+horus -addr 10.0.0.1:9042 -listen-address 10.0.0.1:7000 -seeds 10.0.0.1:7000 -admin-address 10.0.0.1:7199
 ```
 
 ## Addresses
@@ -489,7 +489,7 @@ container to set per-pod flags.
     unrepaired data (flushed first), their repaired data, or all of it are
     compared and nothing is streamed; the response counts the ranges that
     differ. Repaired data should always agree: its differences count in
-    `cassandra_room_repaired_data_mismatches_total`. The table option `only_purge_repaired_tombstones` (in
+    `horus_repaired_data_mismatches_total`. The table option `only_purge_repaired_tombstones` (in
   `compaction`) keeps deletions until they are repaired.
 - **Cleanup** (`POST /api/v1/cleanup?keyspace=`): rewrites the tables without the rows of ranges this node no longer replicates, as
   nodetool cleanup does after nodes join; refused while nodes are joining

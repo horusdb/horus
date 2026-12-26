@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"github.com/datastax/go-cassandra-native-protocol/message"
-	"github.com/pbonard/cassandra-room/internal/cql"
-	"github.com/pbonard/cassandra-room/internal/types"
+	"github.com/horusdb/horus/internal/cql"
+	"github.com/horusdb/horus/internal/types"
 )
 
 // describeStmt is DESCRIBE (DescribeStatement): cqlsh's DESCRIBE commands

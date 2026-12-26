@@ -1,8 +1,8 @@
 package db
 
 import (
-	"github.com/pbonard/cassandra-room/internal/accord"
-	"github.com/pbonard/cassandra-room/internal/cluster"
+	"github.com/horusdb/horus/internal/accord"
+	"github.com/horusdb/horus/internal/cluster"
 )
 
 // Accord knows nodes by host id, as Cassandra's Accord knows them by their

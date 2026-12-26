@@ -203,5 +203,6 @@ raw-secret*.yaml
 *.srl
 *.p12
 *.cnf
-/cassandra-room-operator
-operator/bin/
+
+# The server binary built at the root (go build ./cmd/horus)
+/horus

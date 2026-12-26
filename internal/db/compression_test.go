@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/pbonard/cassandra-room/internal/storage/lsm"
+	"github.com/horusdb/horus/internal/storage/lsm"
 	"github.com/stretchr/testify/require"
 )
 

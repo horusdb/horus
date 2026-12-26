@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/datastax/go-cassandra-native-protocol/message"
-	"github.com/pbonard/cassandra-room/internal/types"
+	"github.com/horusdb/horus/internal/types"
 
 	"github.com/stretchr/testify/require"
 )

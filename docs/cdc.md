@@ -211,7 +211,7 @@ and a node applies them again before it starts (docs/accord.md).
 - Disk: segments are kept whole, with the writes of every other table in them.
   A node that writes 10 MB/s to its commit log, a little of it to a table with
   `cdc`, keeps up to about 900 GB for a retention of 24 hours. The metric
-  `cassandra_room_cdc_commitlog_bytes` has what is kept now. There is no limit
+  `horus_cdc_commitlog_bytes` has what is kept now. There is no limit
   by size (Cassandra has `cdc_total_space`): choose the retention to fit the
   disk.
 - Resuming from an old position reads those segments again.
@@ -247,9 +247,9 @@ and a node applies them again before it starts (docs/accord.md).
   that every node sends the same changes again.
 
 ```bash
-go build -o /tmp/cassandra-room ./cmd/cassandra-room
+go build -o /tmp/horus ./cmd/horus
 ```
 
 ```bash
-go run ./cmd/cdc-kill-test -server /tmp/cassandra-room -duration 1m
+go run ./cmd/cdc-kill-test -server /tmp/horus -duration 1m
 ```

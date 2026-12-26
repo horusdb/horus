@@ -1,14 +1,14 @@
-# cassandra-room server image: the cassandra-room binary on a minimal base.
+# horus server image: the horus binary on a minimal base.
 FROM golang:1.27 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/cassandra-room ./cmd/cassandra-room
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/horus ./cmd/horus
 
 FROM gcr.io/distroless/static-debian12:nonroot
-COPY --from=build /out/cassandra-room /usr/local/bin/cassandra-room
+COPY --from=build /out/horus /usr/local/bin/horus
 # CQL, internode, management API, change streams (-change-stream-addr)
 EXPOSE 9042 7000 7199 9142
-VOLUME /var/lib/cassandra-room
-ENTRYPOINT ["/usr/local/bin/cassandra-room", "-data-dir=/var/lib/cassandra-room"]
+VOLUME /var/lib/horus
+ENTRYPOINT ["/usr/local/bin/horus", "-data-dir=/var/lib/horus"]

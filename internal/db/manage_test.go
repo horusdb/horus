@@ -42,11 +42,11 @@ func TestClusterManagement(t *testing.T) {
 			got[mf.GetName()] += v
 		}
 	}
-	require.Equal(t, 3.0, got["cassandra_room_cluster_nodes"])
-	require.Positive(t, got["cassandra_room_cluster_metadata_epoch"])
-	require.Contains(t, got, "cassandra_room_accord_fast_path_total")
-	require.Contains(t, got, "cassandra_room_accord_commands")
-	require.Contains(t, got, "cassandra_room_thread_pool_max_tasks")
+	require.Equal(t, 3.0, got["horus_cluster_nodes"])
+	require.Positive(t, got["horus_cluster_metadata_epoch"])
+	require.Contains(t, got, "horus_accord_fast_path_total")
+	require.Contains(t, got, "horus_accord_commands")
+	require.Contains(t, got, "horus_thread_pool_max_tasks")
 
 	nodes := c.nodes[0].Nodes()
 	require.Len(t, nodes, 3)

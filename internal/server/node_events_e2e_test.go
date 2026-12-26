@@ -12,7 +12,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pbonard/cassandra-room/internal/db"
+	"github.com/horusdb/horus/internal/db"
 )
 
 // TestGocqlNodeEvents: gocql, connected to one node, learns from its

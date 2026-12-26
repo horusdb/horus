@@ -13,7 +13,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/pbonard/cassandra-room/internal/cluster"
+	"github.com/horusdb/horus/internal/cluster"
 )
 
 // The metadata log (TCM's LocalLog): in a cluster, the entry of each epoch

@@ -191,7 +191,7 @@ type StreamRequest struct {
 	// Empty: a new stream, which begins as start says.
 	Position []byte `protobuf:"bytes,4,opt,name=position,proto3" json:"position,omitempty"`
 	// Where a new stream begins (ignored with a position).
-	Start Start `protobuf:"varint,5,opt,name=start,proto3,enum=cassandraroom.changestream.v1.Start" json:"start,omitempty"`
+	Start Start `protobuf:"varint,5,opt,name=start,proto3,enum=horus.changestream.v1.Start" json:"start,omitempty"`
 	// Only these tokens (all of them if empty), so that several clients can
 	// share a table. With a position, they select a part of its ranges and
 	// must lie within them.
@@ -404,7 +404,7 @@ func (x *StreamResponse) GetCopying() bool {
 
 type Change struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
-	Operation Operation              `protobuf:"varint,1,opt,name=operation,proto3,enum=cassandraroom.changestream.v1.Operation" json:"operation,omitempty"`
+	Operation Operation              `protobuf:"varint,1,opt,name=operation,proto3,enum=horus.changestream.v1.Operation" json:"operation,omitempty"`
 	// The row's primary key columns (of a static change, the partition key's
 	// only).
 	Key *Row `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
@@ -741,7 +741,7 @@ type Column struct {
 	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	// The CQL type, such as "map<text, frozen<list<int>>>".
 	Type          string      `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"`
-	Kind          Column_Kind `protobuf:"varint,3,opt,name=kind,proto3,enum=cassandraroom.changestream.v1.Column_Kind" json:"kind,omitempty"`
+	Kind          Column_Kind `protobuf:"varint,3,opt,name=kind,proto3,enum=horus.changestream.v1.Column_Kind" json:"kind,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -853,53 +853,53 @@ var File_changestream_proto protoreflect.FileDescriptor
 
 const file_changestream_proto_rawDesc = "" +
 	"\n" +
-	"\x12changestream.proto\x12\x1dcassandraroom.changestream.v1\"\x87\x02\n" +
+	"\x12changestream.proto\x12\x15horus.changestream.v1\"\xf7\x01\n" +
 	"\rStreamRequest\x12)\n" +
 	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x12\x1a\n" +
 	"\bkeyspace\x18\x02 \x01(\tR\bkeyspace\x12\x14\n" +
 	"\x05table\x18\x03 \x01(\tR\x05table\x12\x1a\n" +
-	"\bposition\x18\x04 \x01(\fR\bposition\x12:\n" +
-	"\x05start\x18\x05 \x01(\x0e2$.cassandraroom.changestream.v1.StartR\x05start\x12A\n" +
-	"\x06ranges\x18\x06 \x03(\v2).cassandraroom.changestream.v1.TokenRangeR\x06ranges\"6\n" +
+	"\bposition\x18\x04 \x01(\fR\bposition\x122\n" +
+	"\x05start\x18\x05 \x01(\x0e2\x1c.horus.changestream.v1.StartR\x05start\x129\n" +
+	"\x06ranges\x18\x06 \x03(\v2!.horus.changestream.v1.TokenRangeR\x06ranges\"6\n" +
 	"\n" +
 	"TokenRange\x12\x14\n" +
 	"\x05first\x18\x01 \x01(\x12R\x05first\x12\x12\n" +
-	"\x04last\x18\x02 \x01(\x12R\x04last\"\xc6\x01\n" +
-	"\x0eStreamResponse\x12?\n" +
-	"\achanges\x18\x01 \x03(\v2%.cassandraroom.changestream.v1.ChangeR\achanges\x12=\n" +
-	"\x06schema\x18\x02 \x01(\v2%.cassandraroom.changestream.v1.SchemaR\x06schema\x12\x1a\n" +
+	"\x04last\x18\x02 \x01(\x12R\x04last\"\xb6\x01\n" +
+	"\x0eStreamResponse\x127\n" +
+	"\achanges\x18\x01 \x03(\v2\x1d.horus.changestream.v1.ChangeR\achanges\x125\n" +
+	"\x06schema\x18\x02 \x01(\v2\x1d.horus.changestream.v1.SchemaR\x06schema\x12\x1a\n" +
 	"\bposition\x18\x03 \x01(\fR\bposition\x12\x18\n" +
-	"\acopying\x18\x04 \x01(\bR\acopying\"\xce\x02\n" +
-	"\x06Change\x12F\n" +
-	"\toperation\x18\x01 \x01(\x0e2(.cassandraroom.changestream.v1.OperationR\toperation\x124\n" +
-	"\x03key\x18\x02 \x01(\v2\".cassandraroom.changestream.v1.RowR\x03key\x12:\n" +
-	"\x06before\x18\x03 \x01(\v2\".cassandraroom.changestream.v1.RowR\x06before\x128\n" +
-	"\x05after\x18\x04 \x01(\v2\".cassandraroom.changestream.v1.RowR\x05after\x12\x1c\n" +
+	"\acopying\x18\x04 \x01(\bR\acopying\"\xae\x02\n" +
+	"\x06Change\x12>\n" +
+	"\toperation\x18\x01 \x01(\x0e2 .horus.changestream.v1.OperationR\toperation\x12,\n" +
+	"\x03key\x18\x02 \x01(\v2\x1a.horus.changestream.v1.RowR\x03key\x122\n" +
+	"\x06before\x18\x03 \x01(\v2\x1a.horus.changestream.v1.RowR\x06before\x120\n" +
+	"\x05after\x18\x04 \x01(\v2\x1a.horus.changestream.v1.RowR\x05after\x12\x1c\n" +
 	"\ttimestamp\x18\x05 \x01(\x03R\ttimestamp\x12\x1a\n" +
 	"\bposition\x18\x06 \x01(\fR\bposition\x12\x16\n" +
-	"\x06static\x18\a \x01(\bR\x06static\"C\n" +
-	"\x03Row\x12<\n" +
-	"\x06values\x18\x01 \x03(\v2$.cassandraroom.changestream.v1.ValueR\x06values\"5\n" +
+	"\x06static\x18\a \x01(\bR\x06static\";\n" +
+	"\x03Row\x124\n" +
+	"\x06values\x18\x01 \x03(\v2\x1c.horus.changestream.v1.ValueR\x06values\"5\n" +
 	"\x05Value\x12\x16\n" +
 	"\x06column\x18\x01 \x01(\rR\x06column\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value\"\xdd\x01\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value\"\xcd\x01\n" +
 	"\x06Schema\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x14\n" +
 	"\x05table\x18\x02 \x01(\tR\x05table\x12\x18\n" +
-	"\aversion\x18\x03 \x01(\x04R\aversion\x12?\n" +
-	"\acolumns\x18\x04 \x03(\v2%.cassandraroom.changestream.v1.ColumnR\acolumns\x12F\n" +
+	"\aversion\x18\x03 \x01(\x04R\aversion\x127\n" +
+	"\acolumns\x18\x04 \x03(\v2\x1d.horus.changestream.v1.ColumnR\acolumns\x12>\n" +
 	"\n" +
-	"user_types\x18\x05 \x03(\v2'.cassandraroom.changestream.v1.UserTypeR\tuserTypes\"\x96\x01\n" +
+	"user_types\x18\x05 \x03(\v2\x1f.horus.changestream.v1.UserTypeR\tuserTypes\"\x8e\x01\n" +
 	"\bUserType\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12E\n" +
-	"\x06fields\x18\x02 \x03(\v2-.cassandraroom.changestream.v1.UserType.FieldR\x06fields\x1a/\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12=\n" +
+	"\x06fields\x18\x02 \x03(\v2%.horus.changestream.v1.UserType.FieldR\x06fields\x1a/\n" +
 	"\x05Field\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
-	"\x04type\x18\x02 \x01(\tR\x04type\"\xb4\x01\n" +
+	"\x04type\x18\x02 \x01(\tR\x04type\"\xac\x01\n" +
 	"\x06Column\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
-	"\x04type\x18\x02 \x01(\tR\x04type\x12>\n" +
-	"\x04kind\x18\x03 \x01(\x0e2*.cassandraroom.changestream.v1.Column.KindR\x04kind\"B\n" +
+	"\x04type\x18\x02 \x01(\tR\x04type\x126\n" +
+	"\x04kind\x18\x03 \x01(\x0e2\".horus.changestream.v1.Column.KindR\x04kind\"B\n" +
 	"\x04Kind\x12\v\n" +
 	"\aREGULAR\x10\x00\x12\x11\n" +
 	"\rPARTITION_KEY\x10\x01\x12\x0e\n" +
@@ -919,10 +919,10 @@ const file_changestream_proto_rawDesc = "" +
 	"\x06UPDATE\x10\x02\x12\n" +
 	"\n" +
 	"\x06DELETE\x10\x03\x12\b\n" +
-	"\x04COPY\x10\x042w\n" +
-	"\fChangeStream\x12g\n" +
-	"\x06Stream\x12,.cassandraroom.changestream.v1.StreamRequest\x1a-.cassandraroom.changestream.v1.StreamResponse0\x01Bc\n" +
-	"/io.github.pbonard.cassandraroom.changestream.v1P\x01Z.github.com/pbonard/cassandra-room/changestreamb\x06proto3"
+	"\x04COPY\x10\x042g\n" +
+	"\fChangeStream\x12W\n" +
+	"\x06Stream\x12$.horus.changestream.v1.StreamRequest\x1a%.horus.changestream.v1.StreamResponse0\x01BR\n" +
+	"'io.github.horusdb.horus.changestream.v1P\x01Z%github.com/horusdb/horus/changestreamb\x06proto3"
 
 var (
 	file_changestream_proto_rawDescOnce sync.Once
@@ -939,36 +939,36 @@ func file_changestream_proto_rawDescGZIP() []byte {
 var file_changestream_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
 var file_changestream_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_changestream_proto_goTypes = []any{
-	(Start)(0),             // 0: cassandraroom.changestream.v1.Start
-	(Operation)(0),         // 1: cassandraroom.changestream.v1.Operation
-	(Column_Kind)(0),       // 2: cassandraroom.changestream.v1.Column.Kind
-	(*StreamRequest)(nil),  // 3: cassandraroom.changestream.v1.StreamRequest
-	(*TokenRange)(nil),     // 4: cassandraroom.changestream.v1.TokenRange
-	(*StreamResponse)(nil), // 5: cassandraroom.changestream.v1.StreamResponse
-	(*Change)(nil),         // 6: cassandraroom.changestream.v1.Change
-	(*Row)(nil),            // 7: cassandraroom.changestream.v1.Row
-	(*Value)(nil),          // 8: cassandraroom.changestream.v1.Value
-	(*Schema)(nil),         // 9: cassandraroom.changestream.v1.Schema
-	(*UserType)(nil),       // 10: cassandraroom.changestream.v1.UserType
-	(*Column)(nil),         // 11: cassandraroom.changestream.v1.Column
-	(*UserType_Field)(nil), // 12: cassandraroom.changestream.v1.UserType.Field
+	(Start)(0),             // 0: horus.changestream.v1.Start
+	(Operation)(0),         // 1: horus.changestream.v1.Operation
+	(Column_Kind)(0),       // 2: horus.changestream.v1.Column.Kind
+	(*StreamRequest)(nil),  // 3: horus.changestream.v1.StreamRequest
+	(*TokenRange)(nil),     // 4: horus.changestream.v1.TokenRange
+	(*StreamResponse)(nil), // 5: horus.changestream.v1.StreamResponse
+	(*Change)(nil),         // 6: horus.changestream.v1.Change
+	(*Row)(nil),            // 7: horus.changestream.v1.Row
+	(*Value)(nil),          // 8: horus.changestream.v1.Value
+	(*Schema)(nil),         // 9: horus.changestream.v1.Schema
+	(*UserType)(nil),       // 10: horus.changestream.v1.UserType
+	(*Column)(nil),         // 11: horus.changestream.v1.Column
+	(*UserType_Field)(nil), // 12: horus.changestream.v1.UserType.Field
 }
 var file_changestream_proto_depIdxs = []int32{
-	0,  // 0: cassandraroom.changestream.v1.StreamRequest.start:type_name -> cassandraroom.changestream.v1.Start
-	4,  // 1: cassandraroom.changestream.v1.StreamRequest.ranges:type_name -> cassandraroom.changestream.v1.TokenRange
-	6,  // 2: cassandraroom.changestream.v1.StreamResponse.changes:type_name -> cassandraroom.changestream.v1.Change
-	9,  // 3: cassandraroom.changestream.v1.StreamResponse.schema:type_name -> cassandraroom.changestream.v1.Schema
-	1,  // 4: cassandraroom.changestream.v1.Change.operation:type_name -> cassandraroom.changestream.v1.Operation
-	7,  // 5: cassandraroom.changestream.v1.Change.key:type_name -> cassandraroom.changestream.v1.Row
-	7,  // 6: cassandraroom.changestream.v1.Change.before:type_name -> cassandraroom.changestream.v1.Row
-	7,  // 7: cassandraroom.changestream.v1.Change.after:type_name -> cassandraroom.changestream.v1.Row
-	8,  // 8: cassandraroom.changestream.v1.Row.values:type_name -> cassandraroom.changestream.v1.Value
-	11, // 9: cassandraroom.changestream.v1.Schema.columns:type_name -> cassandraroom.changestream.v1.Column
-	10, // 10: cassandraroom.changestream.v1.Schema.user_types:type_name -> cassandraroom.changestream.v1.UserType
-	12, // 11: cassandraroom.changestream.v1.UserType.fields:type_name -> cassandraroom.changestream.v1.UserType.Field
-	2,  // 12: cassandraroom.changestream.v1.Column.kind:type_name -> cassandraroom.changestream.v1.Column.Kind
-	3,  // 13: cassandraroom.changestream.v1.ChangeStream.Stream:input_type -> cassandraroom.changestream.v1.StreamRequest
-	5,  // 14: cassandraroom.changestream.v1.ChangeStream.Stream:output_type -> cassandraroom.changestream.v1.StreamResponse
+	0,  // 0: horus.changestream.v1.StreamRequest.start:type_name -> horus.changestream.v1.Start
+	4,  // 1: horus.changestream.v1.StreamRequest.ranges:type_name -> horus.changestream.v1.TokenRange
+	6,  // 2: horus.changestream.v1.StreamResponse.changes:type_name -> horus.changestream.v1.Change
+	9,  // 3: horus.changestream.v1.StreamResponse.schema:type_name -> horus.changestream.v1.Schema
+	1,  // 4: horus.changestream.v1.Change.operation:type_name -> horus.changestream.v1.Operation
+	7,  // 5: horus.changestream.v1.Change.key:type_name -> horus.changestream.v1.Row
+	7,  // 6: horus.changestream.v1.Change.before:type_name -> horus.changestream.v1.Row
+	7,  // 7: horus.changestream.v1.Change.after:type_name -> horus.changestream.v1.Row
+	8,  // 8: horus.changestream.v1.Row.values:type_name -> horus.changestream.v1.Value
+	11, // 9: horus.changestream.v1.Schema.columns:type_name -> horus.changestream.v1.Column
+	10, // 10: horus.changestream.v1.Schema.user_types:type_name -> horus.changestream.v1.UserType
+	12, // 11: horus.changestream.v1.UserType.fields:type_name -> horus.changestream.v1.UserType.Field
+	2,  // 12: horus.changestream.v1.Column.kind:type_name -> horus.changestream.v1.Column.Kind
+	3,  // 13: horus.changestream.v1.ChangeStream.Stream:input_type -> horus.changestream.v1.StreamRequest
+	5,  // 14: horus.changestream.v1.ChangeStream.Stream:output_type -> horus.changestream.v1.StreamResponse
 	14, // [14:15] is the sub-list for method output_type
 	13, // [13:14] is the sub-list for method input_type
 	13, // [13:13] is the sub-list for extension type_name

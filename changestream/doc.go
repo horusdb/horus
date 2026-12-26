@@ -1,4 +1,4 @@
-// Package changestream is the client and server stubs of cassandra-room's
+// Package changestream is the client and server stubs of horus's
 // change stream (docs/cdc.md), generated from changestream.proto with protoc,
 // protoc-gen-go and protoc-gen-go-grpc, and a Consumer that reconnects.
 package changestream

@@ -202,7 +202,7 @@ events of their own.
 
 ## Configuration
 
-`cmd/cassandra-room` (`-h` lists every flag):
+`cmd/horus` (`-h` lists every flag):
 
 - storage: `-data-dir`, `-commitlog-sync` (`periodic`, the default, fsyncs
   every `-commitlog-sync-period`, 10 s; `batch` fsyncs before acknowledging
@@ -316,7 +316,7 @@ sstables or the memtables.
 
 ## Not supported, by design
 
-These Cassandra features are not part of cassandra-room and will not be
+These Cassandra features are not part of horus and will not be
 added. Their statements are refused with an `Invalid` error naming the
 feature (`CREATE INDEX: secondary indexes (including SAI) are not
 supported`), so a client knows it is not a syntax problem:

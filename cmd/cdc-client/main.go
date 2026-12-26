@@ -28,9 +28,9 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
-	"github.com/pbonard/cassandra-room/changestream"
-	"github.com/pbonard/cassandra-room/internal/tlsfiles"
-	"github.com/pbonard/cassandra-room/internal/types"
+	"github.com/horusdb/horus/changestream"
+	"github.com/horusdb/horus/internal/tlsfiles"
+	"github.com/horusdb/horus/internal/types"
 )
 
 func main() {

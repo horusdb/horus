@@ -11,7 +11,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 
-	"github.com/pbonard/cassandra-room/internal/cluster"
+	"github.com/horusdb/horus/internal/cluster"
 )
 
 // Metrics in the Prometheus format (Cassandra's metrics, as the metrics
@@ -19,7 +19,7 @@ import (
 // happen; storage, hints, messaging, the cluster and Accord read when
 // scraped.
 
-const ns = "cassandra_room"
+const ns = "horus"
 
 type dbMetrics struct {
 	reg     *prometheus.Registry

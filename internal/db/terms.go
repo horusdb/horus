@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/datastax/go-cassandra-native-protocol/primitive"
-	"github.com/pbonard/cassandra-room/internal/cql"
-	"github.com/pbonard/cassandra-room/internal/types"
+	"github.com/horusdb/horus/internal/cql"
+	"github.com/horusdb/horus/internal/types"
 )
 
 // Terms: a statement's values, prepared against their receivers' types

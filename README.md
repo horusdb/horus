@@ -1,6 +1,6 @@
-# cassandra-room
+# horus
 
-cassandra-room is a database written in Go that speaks Apache Cassandra's
+horus is a database written in Go that speaks Apache Cassandra's
 CQL and native protocol. This page lists what it does not support compared
 with Apache Cassandra (trunk, 6.0 and 7.0 features included).
 
@@ -155,7 +155,7 @@ schema tables for these objects (`system_schema.indexes`, `functions`,
 - Mixed clusters with Apache Cassandra nodes, and rolling upgrades from
   Cassandra
 - Auto repair (CEP-37): repairs are started through the management API or
-  the operator's `RepairSchedule`
+  the [operator](https://github.com/horusdb/horus-operator)'s `RepairSchedule`
 
 ## Operations
 
