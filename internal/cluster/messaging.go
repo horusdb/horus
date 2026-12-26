@@ -97,6 +97,10 @@ type Messaging struct {
 	// streamHandler serves stream connections (nil: refused).
 	streamHandler atomic.Pointer[StreamHandler]
 	opts          MessagingOptions
+	// identity, if set, is the cluster this node is in: peers of another
+	// are refused.
+	identity *Identity
+	refusals refusalLog
 	// blocked, in tests, fails the verbs it reports, sent and received,
 	// as if the node were cut off for them.
 	blocked atomic.Pointer[func(Verb) bool]
@@ -158,9 +162,15 @@ type MessagingOptions struct {
 
 const (
 	// ProtocolVersion is this node's messaging version; MinProtocolVersion
-	// the oldest it can talk to: only its own (no mixed-version clusters).
-	ProtocolVersion    = 5
-	MinProtocolVersion = ProtocolVersion
+	// the oldest it can talk to. Version 6 added the exchange of the
+	// clusters' identities to the handshake, and nothing else: nodes of
+	// version 5 are talked to without it, so that a cluster can be upgraded
+	// one node at a time.
+	ProtocolVersion    = 6
+	MinProtocolVersion = 5
+	// versionIdentity is the first version whose handshake goes on with the
+	// identities.
+	versionIdentity = 6
 
 	kindRequest  = 1
 	kindResponse = 2
@@ -722,6 +732,14 @@ func (m *Messaging) serve(c net.Conn) {
 	if _, werr := c.Write(reply); werr != nil || err != nil {
 		return
 	}
+	if v >= versionIdentity {
+		_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if err := m.acceptIdentity(c, r, from); err != nil {
+			m.refusals.log(from, err)
+			return
+		}
+		_ = c.SetWriteDeadline(time.Time{})
+	}
 	_ = c.SetReadDeadline(time.Time{})
 	m.mu.Lock()
 	m.peerVer[from] = v
@@ -1052,6 +1070,12 @@ func (m *Messaging) dial(to string, class int) (net.Conn, error) {
 	peer := binary.BigEndian.Uint16(reply[4:])
 	if reply[6] != 1 {
 		return fail(fmt.Errorf("cluster: %s refused messaging version %d (it speaks %d)", to, ProtocolVersion, peer))
+	}
+	if peer >= versionIdentity {
+		if err := m.offerIdentity(c, to); err != nil {
+			m.refusals.log(to, err)
+			return fail(err)
+		}
 	}
 	_ = c.SetDeadline(time.Time{})
 	m.mu.Lock()

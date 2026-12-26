@@ -94,6 +94,55 @@ func (d *DB) change(kind string, plan func(next *Schema) (message.Message, bool,
 	return res, nil
 }
 
+// clusterID returns the id of the cluster with this metadata: the host id of
+// the first node registered in it, or "" before there is one. Nodes that left
+// stay in the metadata, so that every node finds the same one, also those of
+// clusters older than the id.
+func clusterID(s *Schema) string {
+	var first *cluster.Node
+	for _, n := range s.Nodes {
+		if n.Ordinal != 0 && (first == nil || n.Ordinal < first.Ordinal || n.Ordinal == first.Ordinal && n.HostID < first.HostID) {
+			first = n
+		}
+	}
+	if first == nil {
+		return ""
+	}
+	return first.HostID
+}
+
+// joinedCluster sets the id of the cluster this node is in from the metadata
+// about to be saved, if it has none yet (holding ddlMu), and reports whether
+// it did. The id its seeds gave it goes first: ordinals are used again after
+// a thousand nodes, and the metadata may then name another first node.
+func (d *DB) joinedCluster(s *Schema) bool {
+	if d.identity == nil || d.local.ClusterID != "" {
+		return false
+	}
+	id := clusterID(s)
+	if id == "" {
+		return false
+	}
+	if known := d.identity.ID(); known != "" {
+		id = known
+	}
+	d.local.ClusterID = id
+	return true
+}
+
+// saveClusterID, at startup, gives a node its cluster's id if it joined
+// before there were any.
+func (d *DB) saveClusterID() error {
+	d.ddlMu.Lock()
+	defer d.ddlMu.Unlock()
+	s := d.schema.Load()
+	if !d.joinedCluster(s) {
+		return nil
+	}
+	d.identity.SetID(d.local.ClusterID)
+	return d.saveSchema(s)
+}
+
 // installLocked makes next the current metadata (holding ddlMu).
 func (d *DB) installLocked(next *Schema) error {
 	old := d.schema.Load()
@@ -107,8 +156,15 @@ func (d *DB) installLocked(next *Schema) error {
 		}
 	}
 	d.installing.Store(nil)
+	joined := d.joinedCluster(next)
 	if err := d.saveSchema(next); err != nil {
+		if joined {
+			d.local.ClusterID = "" // with the next change
+		}
 		return err
+	}
+	if joined {
+		d.identity.SetID(d.local.ClusterID)
 	}
 	d.setSchema(next)
 	d.notifySchemaChanges(old, next)

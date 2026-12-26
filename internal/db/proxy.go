@@ -251,6 +251,12 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	}
 	p := &proxy{d: d, m: m, opts: *o, self: m.Addr(), stopCh: make(chan struct{}), started: time.Now(), streamed: d.metrics.streamed}
 	p.cdc = newCDCHub(p)
+	d.identity = cluster.NewIdentity(d.opts.ClusterName, d.local.ClusterID, o.Seeds)
+	m.SetIdentity(d.identity)
+	if err := d.saveClusterID(); err != nil {
+		m.Close()
+		return err
+	}
 	if o.PreferLocal {
 		m.SetDialAddress(p.dialAddress)
 	}

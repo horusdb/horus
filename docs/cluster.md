@@ -60,8 +60,10 @@ is a linearized log of epochs**.
     (membership, metadata service), small (reads, writes), large
     (streaming, range reads, repair, and any message over 64 KiB), so a
     large message never delays a heartbeat or a write;
-  - a handshake checking the protocol version (a cluster runs one version:
-    a peer on another is refused), then frames carrying a CRC32C of header and payload
+  - a handshake checking the protocol version (version 5, the one before
+    this, is still talked to, so that a cluster can be upgraded one node at
+    a time) and that both nodes are in the same cluster (see "Cluster
+    identity"), then frames carrying a CRC32C of header and payload
     (a mismatch closes the connection) and the sender's deadline;
   - queue limits as `internode_application_*_queue_*`: 4 MiB per
     connection, then 128 MiB per endpoint and 512 MiB in all. Outbound, a
@@ -141,6 +143,25 @@ is a linearized log of epochs**.
   from gossip, so all nodes at the same epoch agree on the replicas. Each
   node has `-num-tokens` random vnode tokens. SimpleStrategy and
   NetworkTopologyStrategy (rack-aware) place replicas.
+
+### Cluster identity
+
+An address can change hands: Kubernetes may give a dead pod's IP to a pod of
+another cluster. Nodes that connect tell each other their cluster's name
+(`-cluster-name`) and id, and refuse a peer when either differs
+(`internal/cluster/identity.go`). The node at that address then counts as
+down, can be replaced, and the two clusters do not exchange anything. A
+refusal is logged, at most once a minute for each peer.
+
+- The id is the host id of the first node registered in the metadata. It needs
+  no configuration, and clusters from before the check have one too. A node
+  keeps it in its `schema.json`.
+- A new node has no id until it joins. It takes the one of the first seed it
+  talks to, and until then refuses nodes of a cluster that are not its seeds.
+- Every node needs the same `-cluster-name`: nodes with different ones do not
+  connect. As in Cassandra, a cluster cannot be renamed one node at a time.
+- Nodes of the previous messaging version are not checked, so the check is
+  complete once every node is upgraded.
 
 ## Coordination (StorageProxy)
 

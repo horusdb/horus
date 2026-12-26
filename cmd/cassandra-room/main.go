@@ -45,7 +45,7 @@ func main() {
 		commitlogArchive      = flag.String("commitlog-archive-dir", "", "Keep every commit log segment in this directory, for point-in-time restores (commit log archiving); relative to -data-dir, on the same file system. A backup agent uploads and deletes them")
 		commitlogSyncPeriod   = flag.Duration("commitlog-sync-period", 10*time.Second, "Commit log fsync period in periodic mode (commitlog_sync_period)")
 		memtableSpace         = flag.Int64("memtable-space", 0, "Memtable space in bytes across all tables (memtable_heap_space); 0 uses the default")
-		clusterName           = flag.String("cluster-name", "Test Cluster", "Cluster name reported in system.local")
+		clusterName           = flag.String("cluster-name", "Test Cluster", "Cluster name, reported in system.local; the same on every node: nodes refuse peers with another")
 		authenticator         = flag.String("authenticator", "AllowAllAuthenticator", "AllowAllAuthenticator or PasswordAuthenticator (default superuser cassandra/cassandra)")
 		authorizer            = flag.String("authorizer", "AllowAllAuthorizer", "AllowAllAuthorizer or CassandraAuthorizer")
 		dataMasking           = flag.Bool("dynamic-data-masking", false, "Enable column masks, MASKED WITH (dynamic_data_masking_enabled)")
