@@ -75,6 +75,9 @@ type Command struct {
 	// Scope are the keys Deps cover (PartialDeps: a replica is sent the
 	// dependencies of the keys it replicates only); nil covers every key.
 	Scope []Key `json:",omitempty"`
+	// Waits are the keys a sync point being applied waits on here (nil:
+	// not known, from an older version; see syncOwnedLocked).
+	Waits []Key `json:",omitempty"`
 	// FastVote: this replica pre-accepted the transaction at its TxnID in
 	// the original coordinator's round.
 	FastVote bool `json:",omitempty"`
@@ -907,6 +910,12 @@ func (s *store) maybeExecuteLocked(c *command) {
 		return
 	}
 	if !c.ready {
+		if c.ID.Kind == SyncPoint && c.owned == nil {
+			// Read back from the journal: it still waits as it did. Were it
+			// applied at once, transactions below it would be forgotten
+			// everywhere, as applied here, when they were not.
+			s.restoreSyncOwnedLocked(c)
+		}
 		if id, blocked := s.blockerLocked(c, c.owned, &c.skipped); blocked {
 			if c.blockedOn == nil || *c.blockedOn != id {
 				c.blockedOn, c.blockedSince = &id, s.n.cfg.Now()
@@ -1041,7 +1050,6 @@ func (s *store) beginRecoveryLocked2(r *recoverReq) (*recoverReply, error) {
 		// Forgotten (or refused) long ago: durable, or never committed.
 		return &recoverReply{Outcome: ok, Status: Truncated}, nil
 	}
-	refused := unknown && s.belowBarrierLocked(r.ID, r.Keys)
 	c.Promised = r.Ballot
 	s.registerLocked(c, r.Keys)
 	if c.Status != NotDefined || r.Txn == nil {
@@ -1055,7 +1063,7 @@ func (s *store) beginRecoveryLocked2(r *recoverReq) (*recoverReply, error) {
 		return nil, err
 	}
 	rep := &recoverReply{Outcome: ok, Status: c.Status, Accepted: c.Accepted, ExecuteAt: c.ExecuteAt, UniqueHLC: c.UniqueHLC, HLCBallot: c.HLCBallot, Deps: c.Deps, Scope: c.Scope,
-		LocalDeps: c.LocalDeps, FastVote: c.FastVote, Txn: c.Txn, Writes: c.Writes, Result: c.Result, Rejects: refused}
+		LocalDeps: c.LocalDeps, FastVote: c.FastVote, Txn: c.Txn, Writes: c.Writes, Result: c.Result, Refused: !c.FastVote && s.belowBarrierLocked(r.ID, r.Keys)}
 	if c.Status >= Accepted {
 		return rep, nil
 	}

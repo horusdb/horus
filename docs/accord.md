@@ -349,6 +349,21 @@ journal when needed (`AccordCommandStore.loadCommand`).
          a 2-of-3 quorum that had not seen `T (100)` yet — so those
          replicas already saw `O (200)` before `T (100)` and refused
          `FastVote` for `T` even before `O` finishes deciding.
+
+     A replica that refused `T` because of a **barrier** (a sync point's, or
+     a CDC watermark's) is one vote against the fast path, not such a proof
+     (`rep.Refused`). With a privileged coordinator 2 of 3 replicas are a
+     fast quorum: `n0` (the coordinator) and `n1` may have committed `T`
+     while `n2`, which had the barrier already, refused it. If `n0` then
+     dies, recovery on `{n1, n2}` must keep `T`; it does not break the
+     sync point's promise either, whose quorum had `n0` or `n1` in it, so
+     that it has `T` in its dependencies. With 5 replicas or more a quorum
+     of answers may leave open whether every sync point knows of `T`:
+     recovery then asks more replicas (`recoverFrom`, `wide`). (Taking a
+     refusal for a proof invalidated committed transactions at the other
+     replicas, when the coordinator was killed right after a barrier; its
+     own replica then never finished them, nor anything after them on the
+     same keys. `TestRecoverRefused`.)
   2. **Wait and retry (`simpleWait`, `rep.Wait`):** if an earlier
      transaction (`O.TxnID = 50 < T.TxnID (100)`) is only `Accepted` at
      `ExecuteAt = 200` without `T`, seeing `O (50)` before `T (100)` did
@@ -561,11 +576,16 @@ journal when needed (`AccordCommandStore.loadCommand`).
     ranges and returns every transaction there with a lower id.
   - **Barrier:** a replica that witnessed it refuses any new transaction
     with a lower id (PreAccept and the original Accept answer "stale"; a
-    recovery reports a superseding reject). Such a transaction's coordinator
-    recovers it, which invalidates it, and retries with a new id.
+    recovery reports the refusal, `Refused`). Such a transaction's
+    coordinator recovers it and, if that invalidated it, retries with a new
+    id.
   - **Applying:** a sync point is applied once every one of its
     dependencies has applied, so afterwards every transaction with a lower
-    id on its ranges has applied or can never commit.
+    id on its ranges has applied or can never commit. The keys it waits on
+    are journaled with it (`Command.Waits`): replayed without them after a
+    restart, it applied at once, was counted as applied at that replica, and
+    the others forgot transactions which it never got
+    (`TestSyncPointRestart`).
   - **Abandoned ones:** a sync point is never recovered. One its coordinator
     abandons only leaves barriers, and is invalidated locally after a while.
 - **Epoch synchronisation**: for each new epoch, in order, the epoch-sync

@@ -99,6 +99,17 @@ func (s *store) syncOwnedLocked(c *command, r *applyReq) {
 	if c.owned == nil {
 		c.owned = []Key{}
 	}
+	c.Waits = c.owned
+}
+
+// restoreSyncOwnedLocked sets the keys a sync point read back from the
+// journal waits on.
+func (s *store) restoreSyncOwnedLocked(c *command) {
+	if c.Waits == nil {
+		s.syncOwnedLocked(c, &applyReq{Replicas: true, From: min(s.n.synced.Load(), c.ID.Epoch)})
+		return
+	}
+	c.owned = c.Waits
 }
 
 func (s *store) markRedundant(id TxnID, ranges []Range) error {

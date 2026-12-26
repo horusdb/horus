@@ -215,6 +215,8 @@ const (
 	fExecute
 	fStore
 	fStores
+	// fWaits: Waits is set (nil and empty differ).
+	fWaits
 )
 
 func (e *encoder) command(c *Command) {
@@ -245,6 +247,7 @@ func (e *encoder) command(c *Command) {
 	set(fExecute, c.Execute)
 	set(fStore, c.Store != 0)
 	set(fStores, c.Stores != 0)
+	set(fWaits, c.Waits != nil)
 	e.txnID(c.ID)
 	e.uvarint(uint64(c.Status))
 	e.uvarint(f)
@@ -309,6 +312,9 @@ func (e *encoder) command(c *Command) {
 	}
 	if f&fStores != 0 {
 		e.uvarint(uint64(c.Stores))
+	}
+	if f&fWaits != 0 {
+		e.keys(c.Waits)
 	}
 }
 
@@ -555,6 +561,11 @@ func (d *decoder) command() *Command {
 	}
 	if f&fStores != 0 {
 		c.Stores = int(d.uvarint())
+	}
+	if f&fWaits != 0 {
+		if c.Waits = d.keys(); c.Waits == nil {
+			c.Waits = []Key{}
+		}
 	}
 	return c
 }

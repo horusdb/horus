@@ -647,6 +647,11 @@ type recoverReply struct {
 	// Rejects: a transaction that executes later did not witness this one,
 	// so it cannot have taken the fast path (supersedingRejects).
 	Rejects bool
+	// Refused: a sync point's or a watermark's barrier here is above it,
+	// and this replica did not vote for its fast path. That is one vote
+	// against it, not the proof that it was not taken (Rejects): the others
+	// may be a fast quorum.
+	Refused bool `json:",omitempty"`
 	// Redundant: below this replica's redundancy bound on some of its keys
 	// (a command store answered Truncated).
 	Redundant bool `json:",omitempty"`

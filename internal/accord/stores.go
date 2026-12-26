@@ -393,6 +393,7 @@ func (cs *commandStores) beginRecovery(r *recoverReq) (*recoverReply, error) {
 		}
 		out.FastVote = out.FastVote && rep.FastVote
 		out.Rejects = out.Rejects || rep.Rejects
+		out.Refused = out.Refused || rep.Refused
 		out.LocalDeps = out.LocalDeps.with(rep.LocalDeps)
 		for _, w := range rep.Wait {
 			if !slices.Contains(out.Wait, w) {

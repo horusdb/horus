@@ -162,7 +162,7 @@ func (p *proxy) bootstrap() error {
 	return p.bootstrapCDC(cur, future, applied)
 }
 
-// bootstrapCDC copies to this joining node the change logs of the ranges it
+// bootstrapCDC copies to this joining node the CDC logs of the ranges it
 // will own (after their data: a table that started one since is sent every
 // change), from the sources bootstrap streams the data from.
 func (p *proxy) bootstrapCDC(cur, future *cluster.Ring, applied func(*cluster.Node) bool) error {
@@ -189,7 +189,7 @@ func (p *proxy) bootstrapCDC(cur, future *cluster.Ring, applied func(*cluster.No
 				case src != nil:
 					moves.add(t, src.Addr, p.self, r[0], r[1])
 				case len(reps) > 0:
-					return fmt.Errorf("db: bootstrap: copying the change log of %s.%s in range (%d, %d]: %w", t.Keyspace, t.Name, r[0], r[1], failed[reps[0].Addr])
+					return fmt.Errorf("db: bootstrap: copying the changes of %s.%s in range (%d, %d]: %w", t.Keyspace, t.Name, r[0], r[1], failed[reps[0].Addr])
 				}
 			}
 		}
@@ -314,6 +314,18 @@ func (d *DB) Decommission() error {
 	// FinishLeave once no read uses the placements before MidLeave.
 	if err := p.progressBarrier(d.local.HostID); err != nil {
 		return err
+	}
+	// Nor before Accord is done with the epochs in which this node was a
+	// replica: with two replicas, their quorums include it, and the ranges
+	// would stay unavailable once it is stopped. (Without a quorum already,
+	// waiting does not help.)
+	if p.accord != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		err := p.accord.AwaitEpochSynced(ctx, d.schema.Load().Epoch)
+		cancel()
+		if err != nil && !errors.Is(err, accord.ErrUnavailable) {
+			return fmt.Errorf("db: decommission: waiting for Accord to synchronise the epochs before this node left; retry: %w", err)
+		}
 	}
 	p.replayHints()
 	if err := p.setStatus("FINISH_LEAVE", cluster.StatusLeft); err != nil {

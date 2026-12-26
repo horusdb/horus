@@ -393,7 +393,10 @@ container to set per-pod flags.
   fewer nodes than a replication factor would remain; otherwise the node
   commits LEAVING (PrepareLeave), streams its ranges to their new replicas
   after the barrier, commits MID_LEAVE, and after the next barrier
-  replays its hints and commits LEFT (FinishLeave).
+  replays its hints and commits LEFT (FinishLeave). Before LEFT it also
+  waits until Accord has synchronised the epochs in which it was a replica
+  (`AwaitEpochSynced`): with a replication factor of 2 their quorums include
+  it, and transactions on those ranges would find none once it is stopped.
 - **Repair** (`POST /api/v1/repair`): for each range this node
   replicates, each replica builds a Merkle tree (the engine's, over purged
   rows); differing leaves are streamed both ways.
