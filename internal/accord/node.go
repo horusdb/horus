@@ -545,7 +545,7 @@ type commitReq struct {
 
 type commitReply struct {
 	Outcome outcome
-	Reads   map[string][]byte
+	Reads   Writes // by key, as Writes (or by range)
 	// MinHLC is the lowest write HLC above every earlier transaction
 	// applied on the keys this replica read.
 	MinHLC int64 `json:",omitempty"`
@@ -656,7 +656,7 @@ type ephemeralReq struct {
 type ephemeralReply struct {
 	Outcome outcome
 	Deps    Deps
-	Reads   map[string][]byte
+	Reads   Writes // by key, as Writes (or by range)
 	// Epoch is the replica's newest epoch: a coordinator behind it retries
 	// once it caught up (GetEphemeralReadDeps).
 	Epoch int64 `json:",omitempty"`
