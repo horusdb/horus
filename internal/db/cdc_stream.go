@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/gob"
 	"errors"
@@ -18,7 +19,7 @@ import (
 	"github.com/pbonard/cassandra-room/internal/storage/row"
 )
 
-// What a node serves of the change logs it holds (docs/cdc.md): to the nodes
+// What a node serves of the CDC logs it holds (docs/cdc.md): to the nodes
 // clients stream from (cdc_server.go), the changes of the token ranges it
 // replicates, and to the nodes that take over ranges, their logs.
 //
@@ -326,7 +327,7 @@ type cdcRequest struct {
 	// read replica); "page" reads a page of the log itself, and "fetch" has
 	// the receiver copy the log of ranges it takes over from node From.
 	Op string
-	// Storage and Log are the table's rows and its change log; Epoch is the
+	// Storage and Log are the table's rows and its CDC log; Epoch is the
 	// metadata's at the requester.
 	Storage, Log lsm.TableID
 	Epoch        int64
@@ -579,42 +580,31 @@ func (p *proxy) readLog(r *cdcRequest, safe [][]byte, rep *cdcReply) error {
 	if from == nil {
 		return nil
 	}
-	d := p.d
-	d.tableMu.RLock()
-	defer d.tableMu.RUnlock()
-	lt, err := d.engine.Table(r.Log)
-	if err != nil {
-		return err
-	}
-	it, err := lt.NewIter(from, to)
-	if err != nil {
-		return err
-	}
-	defer it.Close()
 	size := 0
 	var last []byte
-	for ok := it.First(); ok; ok = it.Next() {
-		key := it.Key()
+	var bad error
+	err := p.d.engine.ReadLog(r.Log, from, to, func(key, value []byte) bool {
 		tok, err := cdcKeyToken(key)
 		if err != nil {
-			return err
+			bad = err
+			return false
 		}
 		n := sort.Search(len(order), func(n int) bool { return r.Segments[order[n]].Range.Hi >= tok })
 		if n == len(order) || !r.Segments[order[n]].Range.contains(tok) {
-			continue
+			return true
 		}
 		i := order[n]
 		if len(rep.Cursors[i]) == 0 || bytes.Compare(key, rep.Cursors[i]) <= 0 || bytes.Compare(key, safe[i]) >= 0 {
-			continue
+			return true
 		}
-		rec := cdcRecord{slices.Clone(key), slices.Clone(it.Value())}
-		rep.Records = append(rep.Records, rec)
-		if size += len(rec.Key) + len(rec.Value); size >= r.MaxBytes {
-			last = rec.Key
-			break
+		rep.Records = append(rep.Records, cdcRecord{key, value})
+		if size += len(key) + len(value); size >= r.MaxBytes {
+			last = key
+			return false
 		}
-	}
-	if err := it.Error(); err != nil {
+		return true
+	})
+	if err := cmp.Or(err, bad); err != nil {
 		return err
 	}
 	for i, c := range rep.Cursors {
@@ -753,43 +743,29 @@ const cdcPageBytes = 4 << 20
 func (p *proxy) cdcPage(r *cdcRequest) (*cdcReply, error) {
 	segs := r.ranges()
 	slices.SortFunc(segs, func(a, b tokens) int { return cmpInt(a.Lo, b.Lo) })
-	d := p.d
-	d.tableMu.RLock()
-	defer d.tableMu.RUnlock()
-	lt, err := d.engine.Table(r.Log)
-	if err != nil {
-		return nil, err
-	}
-	var lo []byte
-	if len(r.After) > 0 {
-		lo = append(slices.Clone(r.After), 0)
-	}
-	it, err := lt.NewIter(lo, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer it.Close()
 	rep := &cdcReply{}
 	read, size := 0, 0
-	for ok := it.First(); ok; ok = it.Next() {
-		key := it.Key()
+	var bad error
+	err := p.d.engine.ReadLog(r.Log, r.After, nil, func(key, value []byte) bool {
 		tok, err := cdcKeyToken(key)
 		if err != nil {
-			return nil, err
+			bad = err
+			return false
 		}
 		n := sort.Search(len(segs), func(n int) bool { return segs[n].Hi >= tok })
 		if n < len(segs) && segs[n].contains(tok) {
-			rep.Records = append(rep.Records, cdcRecord{slices.Clone(key), slices.Clone(it.Value())})
-			size += len(key) + len(it.Value())
+			rep.Records = append(rep.Records, cdcRecord{key, value})
+			size += len(key) + len(value)
 		}
 		// (Records of other ranges count for less: a page takes a bounded
 		// time.)
-		if read += len(key) + len(it.Value()); size >= cdcPageBytes || read >= 32*cdcPageBytes {
-			rep.Next = slices.Clone(key)
-			break
+		if read += len(key) + len(value); size >= cdcPageBytes || read >= 32*cdcPageBytes {
+			rep.Next = key
+			return false
 		}
-	}
-	return rep, it.Error()
+		return true
+	})
+	return rep, cmp.Or(err, bad)
 }
 
 func cmpInt(a, b int64) int {
@@ -802,7 +778,7 @@ func cmpInt(a, b int64) int {
 	return 0
 }
 
-// fetchCDCLog copies to this node the records of a change log in ranges it
+// fetchCDCLog copies to this node the records of a CDC log in ranges it
 // takes over, from a replica of them that has every transaction this node is
 // not sent. Applying one again changes nothing.
 func (p *proxy) fetchCDCLog(ctx context.Context, from string, log lsm.TableID, ranges []tokens) error {
@@ -825,13 +801,13 @@ func (p *proxy) fetchCDCLog(ctx context.Context, from string, log lsm.TableID, r
 		if rep.Failure == cdcGone {
 			return nil
 		} else if rep.Failure != "" {
-			return errors.New("db: change log: " + rep.Failure)
+			return errors.New("db: copying changes: " + rep.Failure)
 		}
 		var ws []write
 		for _, rec := range rep.Records {
 			ws = append(ws, write{table: log, key: rec.Key, value: rec.Value})
 		}
-		if err := p.d.applyLocal(ws); err != nil && p.d.schema.Load().byCDC[log] != nil {
+		if err := p.d.applyLogged(nil, ws); err != nil && p.d.schema.Load().byCDC[log] != nil {
 			return err
 		}
 		if len(rep.Next) == 0 {
@@ -841,7 +817,7 @@ func (p *proxy) fetchCDCLog(ctx context.Context, from string, log lsm.TableID, r
 	}
 }
 
-// cdcMoves gathers the change logs to copy with ranges that move, by table
+// cdcMoves gathers the CDC logs to copy with ranges that move, by table
 // and by source and destination, so that each log is read once per pair.
 type cdcMoves map[cdcMove][]tokens
 
@@ -852,10 +828,10 @@ type cdcMove struct {
 
 // add notes that the range (start, end] of a table moves.
 func (m cdcMoves) add(t *Table, from, to string, start, end int64) {
-	if t.CDCStorage == 0 {
+	if t.CDCLog == 0 {
 		return
 	}
-	k := cdcMove{t.CDCStorage, from, to}
+	k := cdcMove{t.CDCLog, from, to}
 	if start < end {
 		m[k] = append(m[k], tokens{start + 1, end})
 		return
@@ -872,7 +848,7 @@ func (m cdcMoves) add(t *Table, from, to string, start, end int64) {
 func (m cdcMoves) run(p *proxy) error {
 	for k, ranges := range m {
 		if err := p.moveCDCLog(k, ranges); err != nil {
-			return fmt.Errorf("db: copying a change log from %s to %s: %w", k.from, k.to, err)
+			return fmt.Errorf("db: copying changes from %s to %s: %w", k.from, k.to, err)
 		}
 	}
 	return nil

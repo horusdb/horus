@@ -55,7 +55,10 @@ func TestClusterAccordPowerLoss(t *testing.T) {
 	c.stop(2)
 	c.fs[2] = left
 	c.start(2)
-	require.Equal(t, n, local(c.nodes[2]))
+	// (The last one may not have been in the journal yet, nor acknowledged by
+	// this replica: it gets that from the others.)
+	require.GreaterOrEqual(t, local(c.nodes[2]), n-1)
+	require.Eventually(t, func() bool { return local(c.nodes[2]) == n }, 30*time.Second, 10*time.Millisecond)
 	res := c.ok(2, one, `SELECT p FROM ks.t`).(*message.RowsResult)
 	require.Len(t, res.Data, n)
 }

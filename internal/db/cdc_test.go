@@ -270,25 +270,28 @@ func TestCDCChanges(t *testing.T) {
 	c.checkLogs(1)
 }
 
-// checkLogs checks that every replica holds the same change log, and, if
+// checkLogs checks that every replica holds the same CDC log, and, if
 // min is not 0, at least that many changes.
 func (c *cdcCluster) checkLogs(min int) {
 	c.t.Helper()
 	read := func(d *DB) map[string]string {
 		s := d.schema.Load()
 		tb := s.Keyspaces["ks"].Tables["t"]
-		lt, err := d.engine.Table(tb.CDCStorage)
-		require.NoError(c.t, err)
-		it, err := lt.NewIter(nil, nil)
-		require.NoError(c.t, err)
-		defer it.Close()
 		out := map[string]string{}
-		for ok := it.First(); ok; ok = it.Next() {
-			out[string(it.Key())] = string(it.Value())
-		}
+		require.NoError(c.t, d.engine.ReadLog(tb.CDCLog, nil, nil, func(k, v []byte) bool {
+			out[string(k)] = string(v)
+			return true
+		}))
 		return out
 	}
+	var lacks []string // of the last try that ended
+	defer func() {
+		for _, l := range lacks {
+			c.t.Log(l)
+		}
+	}()
 	require.Eventually(c.t, func() bool {
+		var lack []string
 		all := map[string]map[string]string{}
 		merged := map[string]string{}
 		var p *proxy
@@ -314,12 +317,13 @@ func (c *cdcCluster) checkLogs(min int) {
 			for _, n := range p.ring.Load().Replicas(repl, tok) {
 				if m := all[n.HostID]; m != nil {
 					if _, ok := m[k]; !ok {
-						return false
+						lack = append(lack, fmt.Sprintf("node %s lacks change %x", n.HostID, k))
 					}
 				}
 			}
 		}
-		return true
+		lacks = lack
+		return len(lack) == 0
 	}, 30*time.Second, 200*time.Millisecond, "a replica lacks changes the others have")
 }
 
@@ -466,7 +470,9 @@ func (c *cdcCluster) follow(start changestream.Start, lag float64, ranges ...*ch
 				}
 				f.handle(schema, r)
 				once.Do(func() { close(started) })
-				if rng.Float64() >= f.lag {
+				// (The first is always saved: without one, the latest changes
+				// start again from when it comes back.)
+				if saved == nil || rng.Float64() >= f.lag {
 					saved = r.Position
 				}
 				if f.broken.Swap(false) {
@@ -572,12 +578,14 @@ func (c *cdcCluster) table() map[string]string {
 	return nil
 }
 
-// wait waits until the followers' rows are the table's.
+// wait waits until the followers' rows are the table's. (Read again each
+// time: a write whose client was not answered, its coordinator killed, may
+// be completed after a first read.)
 func (c *cdcCluster) wait(fs ...*follower) {
 	c.t.Helper()
-	want := c.table()
-	deadline := time.Now().Add(60 * time.Second)
+	deadline := time.Now().Add(40 * time.Second)
 	for {
+		want := c.table()
 		got := map[string]string{}
 		copied := true
 		for _, f := range fs {
@@ -661,22 +669,26 @@ func (c *cdcCluster) load(clients int) (stop func() []string) {
 }
 
 // received checks that followers received the state every acknowledged write
-// left.
+// left. (The last may be on their way still when the rows are the table's:
+// a row inserted, then deleted.)
 func (c *cdcCluster) received(acked []string, fs ...*follower) {
 	c.t.Helper()
-	missing := 0
-	for _, a := range acked {
-		if !slices.ContainsFunc(fs, func(f *follower) bool {
-			f.mu.Lock()
-			defer f.mu.Unlock()
-			return f.values[a]
-		}) {
-			if missing++; missing < 10 {
-				c.t.Errorf("no change for the acknowledged write %s", a)
-			}
+	missing := slices.Clone(acked)
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		missing = slices.DeleteFunc(missing, func(a string) bool {
+			return slices.ContainsFunc(fs, func(f *follower) bool {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return f.values[a]
+			})
+		})
+		if len(missing) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			c.t.Fatalf("no change for %d of %d acknowledged writes: %v", len(missing), len(acked), missing[:min(10, len(missing))])
 		}
 	}
-	require.Zero(c.t, missing, "of %d writes", len(acked))
 }
 
 const cdcTestTable = `p int, c int, v int, PRIMARY KEY (p, c)`
@@ -687,7 +699,7 @@ const cdcTestTable = `p int, c int, v int, PRIMARY KEY (p, c)`
 func TestCDCKills(t *testing.T) {
 	c := newCDCCluster(t, 3, nil)
 	c.createTable(3, cdcTestTable)
-	f := c.follow(changestream.Start_START_LATEST, 0.8)
+	f := c.follow(changestream.Start_START_LATEST, 0.95)
 	stop := c.load(6)
 	for round := range 5 {
 		time.Sleep(700 * time.Millisecond)
@@ -746,6 +758,33 @@ func TestCDCCopy(t *testing.T) {
 	require.Equal(t, codes.InvalidArgument, status.Code(err), err)
 }
 
+// TestCDCDrop: the commit log segments with changes stay while their table
+// keeps them, though all it wrote is flushed, and for an hour once the log
+// is no more.
+func TestCDCDrop(t *testing.T) {
+	c := newCDCCluster(t, 3, func(o *ClusterOptions) { o.CDCRetention = 3 * time.Hour })
+	c.createTable(3, cdcTestTable)
+	for i := range 20 {
+		c.ok(0, quorum, fmt.Sprintf(`INSERT INTO ks.t (p, c, v) VALUES (%d, 1, 1)`, i))
+	}
+	c.checkLogs(20)
+	c.kill(1)
+	c.restart(1) // moves on to a new segment
+	c.waitConverged()
+	d := c.nodes[1]
+	kept := func(after time.Duration) bool {
+		require.NoError(t, d.dropCDCSegments(time.Now().Add(after)))
+		return d.engine.LogBytes() > 0
+	}
+	require.Eventually(t, func() bool { return kept(0) }, 10*time.Second, 10*time.Millisecond)
+	require.True(t, kept(3*time.Hour+30*time.Minute))
+	c.checkLogs(20)
+	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = false`)
+	require.Eventually(t, func() bool { return len(d.schema.Load().byCDC) == 0 }, 10*time.Second, 10*time.Millisecond)
+	require.True(t, kept(30*time.Minute))
+	require.Eventually(t, func() bool { return !kept(90 * time.Minute) }, 10*time.Second, 10*time.Millisecond)
+}
+
 // TestCDCMoves: a node joins, another leaves, and a dead one is removed,
 // under writes: the streams go on, and the nodes that take over ranges have
 // their changes.
@@ -783,7 +822,7 @@ func TestCDCMoves(t *testing.T) {
 }
 
 // TestCDCPowerLoss: every node loses power at once, with what it had not
-// synced: the tables' writes and the change logs since the last sync of
+// synced: the tables' writes and the CDC logs since the last sync of
 // the commit log are gone, but the transactions are in Accord's journal,
 // and applied again at the start. A consumer that had received changes of
 // them, and those that had not, go on without a gap.

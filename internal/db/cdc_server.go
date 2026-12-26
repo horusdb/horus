@@ -220,10 +220,10 @@ func (c *ChangeStreamServer) Stream(req *changestream.StreamRequest, srv changes
 	if err := s.allowed(t); err != nil {
 		return err
 	}
-	if t.CDCStorage == 0 {
+	if t.CDCLog == 0 {
 		return status.Errorf(codes.FailedPrecondition, "table %s.%s does not capture its changes: set cdc = true", req.Keyspace, req.Table)
 	}
-	s.storage, s.log = t.Storage, t.CDCStorage
+	s.storage, s.log = t.Storage, t.CDCLog
 	ranges := []tokens{{math.MinInt64, math.MaxInt64}}
 	if len(req.Ranges) > 0 {
 		ranges = nil
@@ -242,7 +242,7 @@ func (c *ChangeStreamServer) Stream(req *changestream.StreamRequest, srv changes
 		if err != nil {
 			return status.Error(codes.InvalidArgument, "the position is not one of a change stream")
 		}
-		if tok.storage != t.Storage || tok.log != t.CDCStorage {
+		if tok.storage != t.Storage || tok.log != t.CDCLog {
 			return s.gone()
 		}
 		var covered bool
@@ -308,7 +308,7 @@ type cdcStream struct {
 }
 
 func (s *cdcStream) gone() error {
-	return status.Errorf(codes.FailedPrecondition, "the position is of a change log of %s.%s that no longer exists (the table was truncated or created again, or cdc turned off and on): start again without a position, with a copy", s.keyspace, s.table)
+	return status.Errorf(codes.FailedPrecondition, "the position is from before the changes of %s.%s were recorded anew (the table was truncated or created again, or cdc turned off and on): start again without a position, with a copy", s.keyspace, s.table)
 }
 
 func (s *cdcStream) allowed(t *Table) error {
@@ -511,12 +511,9 @@ func (s *cdcStream) send(ctx context.Context, r *cdcResult) error {
 	changes := make([]*cdcChange, len(r.records))
 	if !r.copied {
 		for i, rec := range r.records {
-			v, err := row.Decode(rec.Value)
-			if err != nil || len(v.Cells) != 1 {
-				return status.Error(codes.Internal, "corrupt change log")
-			}
-			if changes[i], err = decodeCDCChange(v.Cells[0].Value); err != nil {
-				return status.Error(codes.Internal, "corrupt change log")
+			var err error
+			if changes[i], err = decodeCDCChange(rec.Value); err != nil {
+				return status.Error(codes.Internal, "corrupt change record")
 			}
 			epoch = max(epoch, changes[i].epoch)
 		}
@@ -544,7 +541,7 @@ func (s *cdcStream) send(ctx context.Context, r *cdcResult) error {
 			ch, err = changeOf(t, rec.Key, changes[i])
 		}
 		if err != nil {
-			return status.Errorf(codes.Internal, "corrupt change log: %v", err)
+			return status.Errorf(codes.Internal, "corrupt change record: %v", err)
 		}
 		if ch != nil {
 			resp.Changes = append(resp.Changes, ch)
@@ -685,7 +682,7 @@ func (r *cdcReader) run(ctx context.Context) {
 
 // ---- changes as clients see them ----
 
-// changeOf is a record of the change log.
+// changeOf is a record of the CDC log.
 func changeOf(t *Table, key []byte, c *cdcChange) (*changestream.Change, error) {
 	hlc, _, pk, err := parseCDCKey(key)
 	if err != nil {

@@ -17,8 +17,9 @@ var errCorruptBatch = errors.New("lsm: corrupt batch")
 
 // Batch is a set of writes, possibly to several tables, applied atomically by
 // Engine.Apply. Every write is a row fragment (a Pebble MERGE entry) that is
-// reconciled with the row's other fragments by the engine's Merger. Its
-// encoding is also the WAL record format:
+// reconciled with the row's other fragments by the engine's Merger, or a log
+// record (a Pebble LOGDATA entry), which only the WAL gets. Its encoding is
+// also the WAL record format:
 //
 //	header: seqnum uint64 | count uint32
 //	entry:  kind byte | uvarint table | uvarint keyLen | key | uvarint valueLen | value
@@ -41,16 +42,20 @@ var batchPool = sync.Pool{New: func() any { return NewBatch() }}
 // (tombstone cells or a row deletion); Pebble's DELETE kinds are never used
 // for user data, because they shadow by arrival order, not by timestamp.
 func (b *Batch) Put(table TableID, key, value []byte) {
-	b.data = append(b.data, byte(pebble.InternalKeyKindMerge))
+	b.appendEntry(pebble.InternalKeyKindMerge, table, key, value)
+	if !slices.Contains(b.tables, table) {
+		b.tables = append(b.tables, table)
+	}
+}
+
+func (b *Batch) appendEntry(kind pebble.InternalKeyKind, table TableID, key, value []byte) {
+	b.data = append(b.data, byte(kind))
 	b.data = binary.AppendUvarint(b.data, uint64(table))
 	b.data = binary.AppendUvarint(b.data, uint64(len(key)))
 	b.data = append(b.data, key...)
 	b.data = binary.AppendUvarint(b.data, uint64(len(value)))
 	b.data = append(b.data, value...)
 	b.count++
-	if !slices.Contains(b.tables, table) {
-		b.tables = append(b.tables, table)
-	}
 }
 
 // Count returns the number of entries in the batch.
@@ -109,7 +114,7 @@ func (r *batchReader) next() (e batchEntry, ok bool, err error) {
 	}
 	e.table = TableID(table)
 	r.data = r.data[n:]
-	if e.kind != pebble.InternalKeyKindMerge {
+	if e.kind != pebble.InternalKeyKindMerge && e.kind != pebble.InternalKeyKindLogData {
 		return batchEntry{}, false, errCorruptBatch
 	}
 	if e.key, err = r.readBytes(); err != nil {
@@ -129,4 +134,25 @@ func (r *batchReader) readBytes() ([]byte, error) {
 	b := r.data[w : w+int(n)]
 	r.data = r.data[w+int(n):]
 	return b, nil
+}
+
+// eachEntry calls fn with every entry of an encoded batch (none for a sync
+// marker, an empty record) and its sequence number.
+func eachEntry(data []byte, fn func(seq uint64, ent batchEntry) error) error {
+	if len(data) == 0 {
+		return nil
+	}
+	br, err := newBatchReader(data)
+	if err != nil {
+		return err
+	}
+	for seq := br.seq; ; seq++ {
+		ent, ok, err := br.next()
+		if err != nil || !ok {
+			return err
+		}
+		if err := fn(seq, ent); err != nil {
+			return err
+		}
+	}
 }

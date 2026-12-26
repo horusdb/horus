@@ -5,14 +5,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"sort"
 	"time"
 
 	"github.com/pbonard/cassandra-room/internal/accord"
 	"github.com/pbonard/cassandra-room/internal/cql"
-	"github.com/pbonard/cassandra-room/internal/storage/lsm"
 	"github.com/pbonard/cassandra-room/internal/storage/row"
 	"github.com/pbonard/cassandra-room/internal/types"
 )
@@ -50,7 +48,7 @@ const (
 
 var (
 	// accordCDCChanged is the result of a transaction that wrote nothing
-	// because the table started another change log after it was made.
+	// because the table started another CDC log after it was made.
 	accordCDCChanged = []byte(`{"CDCChanged":true}`)
 	// accordTooManyChanges is the result of one that would change more than
 	// maxCDCRows rows of a partition.
@@ -73,15 +71,15 @@ func cdcOutcome(out []byte, err error) ([]byte, error) {
 	return out, nil
 }
 
-// planCDC starts or stops a table's change log as its definition changes
+// planCDC starts or stops a table's CDC log as its definition changes
 // from old (nil if created) to nt.
 func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
 	if !nt.Params.CDC {
-		nt.CDCStorage, nt.CDCRetention = 0, 0
+		nt.CDCLog, nt.CDCRetention = 0, 0
 		return nil
 	}
 	full := nt.Params.TransactionalMode == txnModeFull
-	if nt.CDCStorage != 0 {
+	if nt.CDCLog != 0 {
 		if !full {
 			return invalidf("cdc needs transactional_mode 'full': set cdc = false first")
 		}
@@ -100,7 +98,7 @@ func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
 	case nt.IsCounter():
 		return invalidf("cdc = true is not supported on counter tables")
 	}
-	nt.CDCStorage = next.newStorageID()
+	nt.CDCLog = next.newStorageID()
 	nt.CDCRetention = max(1, int64(d.proxy.opts.CDCRetention/time.Second))
 	return nil
 }
@@ -111,7 +109,7 @@ func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
 // changes missing.
 func cdcReplicationConflict(k *Keyspace) error {
 	for _, t := range k.Tables {
-		if t.CDCStorage != 0 {
+		if t.CDCLog != 0 {
 			return invalidf("Table %s.%s has cdc enabled: set cdc = false, change the replication, repair the keyspace, set cdc = true again and restart its change streams from a new copy", k.Name, t.Name)
 		}
 	}
@@ -124,7 +122,7 @@ func cdcTableOf(sc *Schema, k accord.Key) *Table {
 	if err != nil || sc == nil {
 		return nil
 	}
-	if t := sc.byStorage[id]; t != nil && t.CDCStorage != 0 {
+	if t := sc.byStorage[id]; t != nil && t.CDCLog != 0 {
 		return t
 	}
 	return nil
@@ -140,7 +138,7 @@ func capturing(sc *Schema, txn *accord.Txn, k accord.Key) *Table {
 }
 
 // cdcSuperseded reports whether a table a transaction writes, made with the
-// schema sc, has another change log at the epoch it executes in: it would
+// schema sc, has another CDC log at the epoch it executes in: it would
 // write without recording its changes there. Streams start at positions of
 // the epoch the log was created in or later, so that a transaction either
 // is of an earlier epoch, and any copy includes it, or records its changes.
@@ -164,7 +162,7 @@ func (d *DB) cdcSuperseded(sc *Schema, txn *accord.Txn, epoch int64) bool {
 		if now == nil {
 			continue
 		}
-		if made := cdcTableOf(sc, k); made == nil || made.CDCStorage != now.CDCStorage {
+		if made := cdcTableOf(sc, k); made == nil || made.CDCLog != now.CDCLog {
 			return true
 		}
 	}
@@ -467,11 +465,7 @@ func captureChanges(sc *Schema, txn *accord.Txn, at accord.Timestamp, all map[st
 		}
 		for i, c := range changes {
 			c.epoch = u.SchemaEpoch
-			r := &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}, Cells: []row.Cell{{
-				Column: 1, Timestamp: at.HLC, Value: c.encode(),
-				TTL: uint32(min(t.CDCRetention+cdcSlack, math.MaxInt32)), LocalDeletionTime: u.NowSec + t.CDCRetention + cdcSlack,
-			}}}
-			ws = append(ws, write{table: t.CDCStorage, key: cdcKey(at, pk, i), value: row.Append(nil, r), token: k.Token})
+			ws = append(ws, write{table: t.CDCLog, key: cdcKey(at, pk, i), value: c.encode(), token: k.Token})
 		}
 		writes[ks] = encodeWrites(ws)
 	}
@@ -578,23 +572,16 @@ func (im *images) changes(t *Table, p []byte, writes []write, nowSec int64) ([]*
 	return out, nil
 }
 
-// capturedWrites returns the writes of a key's transaction to apply here
-// (not those to a change log dropped since), and whether some are change
-// records.
-func (d *DB) capturedWrites(k accord.Key, writes []write) (out []write, captured bool) {
+// splitRecords separates the change records among the writes of a key's
+// transaction from those to its table.
+func splitRecords(k accord.Key, writes []write) (rows, records []write) {
 	base, _, err := splitAccordKey(k)
-	if err != nil || !slices.ContainsFunc(writes, func(w write) bool { return w.table != base }) {
-		return writes, false
+	if err != nil {
+		return writes, nil
 	}
-	out = writes[:0]
-	for _, w := range writes {
-		if w.table != base {
-			if _, err := d.engine.Table(w.table); errors.Is(err, lsm.ErrUnknownTable) {
-				continue
-			}
-			captured = true
-		}
-		out = append(out, w)
+	i := slices.IndexFunc(writes, func(w write) bool { return w.table != base })
+	if i < 0 {
+		return writes, nil
 	}
-	return out, captured
+	return writes[:i], writes[i:] // (captureChanges adds them last)
 }

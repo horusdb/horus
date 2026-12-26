@@ -11,11 +11,16 @@ import (
 	"github.com/pbonard/cassandra-room/internal/storage/row"
 )
 
-// The change log of a table: a storage table of its own (Table.CDCStorage),
-// of one row per change, in the order of the changes:
+// The changes of the tables that capture them are records in the commit log
+// (lsm.Batch.Log): each is written with the rows of its transaction, in the
+// same entry, and nowhere else. Nodes read them from the segments, which the
+// engine keeps in the data directory's cdc_raw for that, as Cassandra does,
+// until dropCDCSegments finds their changes too old. Those of one table,
+// between two points at which it starts again (truncated, or cdc set), are
+// its CDC log, and have an id of their own (Table.CDCLog):
 //
 //	key   := position of its transaction | token (8 bytes, sign bit flipped) | escaped partition key | number (4 bytes)
-//	value := a row of one cell, that expires: the change (cdcChange.encode)
+//	value := the change (cdcChange.encode)
 //
 // where a transaction's position is the timestamp of its writes:
 //
@@ -23,11 +28,18 @@ import (
 //
 // The key is the change's position in the stream: compared as bytes, the
 // positions of a row's changes are in the order they were made, and every
-// replica has the same.
+// replica has the same. It is not the order of the commit log, in which each
+// replica writes them as they come, some twice (after a crash, or when a
+// range moves): Engine.ReadLog reads them in order, once.
 
-// cdcSlack is how many seconds longer than its retention the log keeps a
-// change: a reader is refused before what it has yet to read may be gone.
-const cdcSlack = 3600
+const (
+	// cdcSlack is how many seconds longer than its retention the log keeps
+	// a change: a reader is refused before what it has yet to read may be
+	// gone.
+	cdcSlack = 3600
+	// cdcDropInterval is how often segments are dropped.
+	cdcDropInterval = time.Minute
+)
 
 // cdcPosition is the position of a timestamp: every change of a transaction
 // writing at a lower one is below it, and the others above.
@@ -119,12 +131,32 @@ func decodeCDCChange(b []byte) (*cdcChange, error) {
 	return c, r.err
 }
 
-// cdcLogOptions are the storage options of a table's change log: changes
-// are written once and all kept as long, so it is cut in time windows, each
-// dropped whole once expired.
-func cdcLogOptions(t *Table) lsm.TableOptions {
-	window := time.Duration(t.CDCRetention) * time.Second / 24
-	return lsm.TableOptions{GCGraceSeconds: -1, TimeWindow: max(window, time.Minute), UnsafeAggressiveExpiration: true}
+// dropCDCSegments deletes the commit log segments whose changes are all
+// older than their tables keep them, or of logs that are no more.
+func (d *DB) dropCDCSegments(now time.Time) error {
+	sc := d.schema.Load()
+	return d.engine.DropLogs(func(log lsm.TableID, last []byte) bool {
+		keep := int64(cdcSlack) // (a log of a definition still to come here)
+		if t := sc.byCDC[log]; t != nil {
+			keep += t.CDCRetention
+		}
+		hlc, err := cdcPositionHLC(last)
+		return err != nil || hlc < now.Add(-time.Duration(keep)*time.Second).UnixMicro()
+	})
+}
+
+func (p *proxy) dropCDCSegmentsLoop() {
+	defer p.wg.Done()
+	t := time.NewTicker(cdcDropInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			_ = p.d.dropCDCSegments(p.d.opts.Now()) // what fails is tried again
+		case <-p.stopCh:
+			return
+		}
+	}
 }
 
 // unmarshalUpdate decodes a part of a transaction's update.

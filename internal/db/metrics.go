@@ -132,6 +132,7 @@ var (
 	compacted     = desc("compacted_bytes_total", "Bytes written by compactions.")
 	writeAmp      = desc("write_amplification", "(flushed + compacted) / flushed bytes.")
 	hintsBytes    = desc("hints_bytes", "Hints stored on this node for nodes that missed writes.")
+	cdcBytes      = desc("cdc_commitlog_bytes", "Commit log segments kept for the changes in them (change data capture), with everything else they hold.")
 	nodes         = desc("cluster_nodes", "Nodes of the cluster by data center, status and liveness, as this node sees them.", "datacenter", "status", "up")
 	epoch         = desc("cluster_metadata_epoch", "The cluster metadata's epoch on this node.")
 	dropped       = desc("messages_dropped_total", "Internode requests dropped because they expired, by verb.", "verb")
@@ -169,6 +170,7 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 		gauge(ch, tableRepair, float64(rs.PendingBytes), t.Keyspace, t.Name, "pending")
 	}
 	em := d.engine.Metrics()
+	gauge(ch, cdcBytes, float64(d.engine.LogBytes()))
 	counter(ch, flushes, float64(em.Flushes))
 	counter(ch, compactions, float64(em.Compactions))
 	counter(ch, anticompacted, float64(em.Anticompactions))

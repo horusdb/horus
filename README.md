@@ -132,8 +132,8 @@ schema tables for these objects (`system_schema.indexes`, `functions`,
   accepted and ignored.
 - Row, key and counter caches: the `caching` option is accepted and
   ignored.
-- Cassandra's change data capture (commit log segments in `cdc_raw`). The
-  `cdc` option streams a table's changes over gRPC instead
+- Cassandra's way of consuming changes (reading the commit log segments in
+  `cdc_raw`). The `cdc` option streams a table's changes over gRPC instead
   ([docs/cdc.md](docs/cdc.md)), and needs `transactional_mode = 'full'`.
 - Other ignored table options: `bloom_filter_fp_chance`,
   `crc_check_chance`, `min_index_interval`, `max_index_interval`,

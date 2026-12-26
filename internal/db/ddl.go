@@ -249,8 +249,8 @@ func (s *ddlStmt) plan(e *execCtx, next *Schema) (res message.Message, changed b
 		// Truncation switches the table to new, empty storage.
 		nt := *t
 		nt.Storage = next.newStorageID()
-		if nt.CDCStorage != 0 {
-			nt.CDCStorage = next.newStorageID()
+		if nt.CDCLog != 0 {
+			nt.CDCLog = next.newStorageID()
 		}
 		nt.index()
 		next.Keyspaces[ksName].Tables[st.Table] = &nt
@@ -543,8 +543,5 @@ func (s *Schema) newStorageID() lsm.TableID {
 
 // storageIDs are the storage tables of a table.
 func (t *Table) storageIDs() []lsm.TableID {
-	if t.CDCStorage != 0 {
-		return []lsm.TableID{t.Storage, t.CDCStorage}
-	}
 	return []lsm.TableID{t.Storage}
 }

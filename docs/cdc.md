@@ -1,21 +1,22 @@
 # Change data capture
 
-A table with `cdc = true` keeps a log of its changes, and any node streams
-them to clients as they happen: every row inserted, updated or deleted, as it
+A table with `cdc = true` has its changes recorded in the commit log, and any
+node streams them to clients as they happen: every row inserted, updated or deleted, as it
 was before and as it is after. A stream can begin with a copy of the table.
 
 - **Pushed.** The stream is a gRPC call that stays open. Changes are sent
-  when they become safe to send; nothing scans the log on a timer.
+  when they become safe to send; nothing polls for them.
 - **At least once, and once per change.** A change is not repeated for each
   replica, as Cassandra's CDC does. After a failure, a client goes on from
   the last position it saved, and may receive again what followed it: the
   same changes, at the same positions.
 - **In order for each row.**
 
-The model is Vitess's VStream. Cassandra's CDC hard-links each replica's
-commit log segments instead: a consumer reads the files on every node,
-receives each write once per replica, in each replica's order, and gets what
-was written, not the rows.
+The model is Vitess's VStream, which reads MySQL's binlog. Cassandra's CDC
+also keeps commit log segments (`cdc_raw`), but leaves reading them to the
+consumer: it polls the files on every node, receives each write once per
+replica, in each replica's order, and gets what was written, not the rows.
+Here the nodes read their segments themselves.
 
 ## Use
 
@@ -37,7 +38,7 @@ go run ./cmd/cdc-client -addrs 10.0.0.1:9142,10.0.0.2:9142 -table shop.orders -p
 | Flag | |
 | --- | --- |
 | `-change-stream-addr` | Where a node serves streams. Empty (the default): it serves none. |
-| `-cdc-retention` | How long the log keeps changes, 24 h by default: how late a client may resume. It is fixed in a table when its `cdc` is turned on through the node. |
+| `-cdc-retention` | How long the commit log keeps changes, 24 h by default: how late a client may resume. It is fixed in a table when its `cdc` is turned on through the node. |
 | `-cdc-delay` | How far streams stay behind at least, 10 ms by default: about a message's time between the nodes. Raise it across data centers. |
 
 `-client-cert`, `-client-key` and `-client-ca` apply to the streams as they
@@ -61,6 +62,10 @@ A response holds changes and the **position** after them. A client handles
 the changes, then saves the position. Responses without changes (heartbeats)
 move it on when nothing changes.
 
+Save the first position of a `START_LATEST` stream before anything else: a
+client that reconnects without one starts from now on again, and misses what
+changed in between.
+
 A change has its operation, key, the whole row `before` and `after`, a
 timestamp and its own position. The definition of the table comes before the
 first change it describes, and again when it is altered.
@@ -74,8 +79,8 @@ the last one is all there is to keep. Static columns are changes of their own
 | Error | Meaning |
 | --- | --- |
 | `UNAVAILABLE` | The node stops, or no replica of a range answers: try again, on any node. |
-| `OUT_OF_RANGE` | The position is older than what the log keeps. Changes may have been missed: start again with a copy. Never skipped silently. |
-| `FAILED_PRECONDITION` | The table does not capture changes, or the position is of a log that is gone (the table was truncated, or `cdc` turned off and on). |
+| `OUT_OF_RANGE` | The position is older than the changes kept. Changes may have been missed: start again with a copy. Never skipped silently. |
+| `FAILED_PRECONDITION` | The table does not capture changes, or the position is from before they started anew (the table was truncated, or `cdc` turned off and on). |
 | `UNIMPLEMENTED` | The server does not speak this protocol version. |
 | `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND`, `INVALID_ARGUMENT` | As they say. |
 
@@ -86,11 +91,19 @@ received: raise it, as `Consumer` does.
 
 ### Why only `transactional_mode = 'full'`
 
-In the other modes replicas receive plain writes on their own, in different
-orders, and some never do until a repair. There is no order of changes that
-replicas agree on, and "the row before" depends on which one is asked. With
-`full`, every write is an Accord transaction: the replicas execute the same
-ones in the same order for each key. `cdc = true` is refused on the others.
+With `full`, every write is an Accord transaction: the replicas execute the
+same ones in the same order for each key, and hold the same rows when they do.
+
+- With `off`, replicas receive plain writes on their own, in different orders,
+  and some never do until a repair. There is no order of changes that replicas
+  agree on, and "the row before" depends on which one is asked.
+- With `mixed_reads`, writes are Accord transactions too, so their order is
+  the same everywhere. But plain reads repair replicas outside Accord, which
+  can give one a value before the transaction that wrote it executes there:
+  "the row before" could then be wrong. It could be supported, with care for
+  that, but is not.
+
+`cdc = true` is refused on both.
 
 ### Capture
 
@@ -109,10 +122,29 @@ When `cdc` is turned on, transactions made just before could execute just
 after, without capturing. They write nothing then, and are made again with
 the new definition (`cdcSuperseded`).
 
-### The log
+### In the commit log
 
-Each table has its own (`cdc_log.go`), a table of the storage engine that
-drops whole files as they expire. A record's key is
+The changes are written nowhere else. A transaction's changes are records in
+the same commit log entry as its rows (`lsm.Batch.Log`), so that a crash keeps
+both or neither. The memtables and sstables never get them.
+
+A commit log segment is normally deleted, or reused, once its rows are
+flushed. One with changes is first hard-linked into `cdc_raw` in the data
+directory, and stays there until all its changes are older than their tables
+keep them (`-cdc-retention`, and an hour more).
+
+Replicas write the same changes in different orders, and some twice, after a
+crash or when a range moves. A stream needs them in the order of their keys
+(`internal/storage/lsm/logstore.go`):
+
+- the changes of the segment being written are also in memory, sorted, where
+  streams that keep up read them;
+- each older segment has a small index beside it with the keys of its
+  changes. A stream that resumes reads the segments that have some after its
+  position, sorts each in memory, and merges them. The last ones read stay in
+  memory (64 MiB). A lost index is made again.
+
+A record's key is
 
 ```
 epoch (8) | HLC (8) | node | 0 | token (8) | partition key | n
@@ -159,22 +191,29 @@ copy interrupted goes on from the last row.
 
 ### Nodes joining, leaving, replaced
 
-A node that receives a range receives its log too, after the rows and the sync
-point that Accord takes before moving them, so that the changes from before it
-came can still be streamed from it. Replication settings cannot be altered
+A node that receives a range is also sent its changes, after the rows and the
+sync point that Accord takes before moving them, and writes them to its own
+commit log: the changes from before it came can still be streamed from it. Replication settings cannot be altered
 while a table of the keyspace has `cdc`.
 
 ### Crashes
 
-The rows and the log are synced with the commit log, every 10 seconds by
-default. Accord's journal, synced before each answer, has the writes since,
+The commit log is synced every 10 seconds by default. Accord's journal, synced before each answer, has the writes since,
 and a node applies them again before it starts (docs/accord.md).
 
 ## What it costs
 
 - A write needs a read of the rows it changes, at one replica, before it is
   computed: one more phase than a plain write to a `full` table.
-- The log holds each changed row twice, for the retention.
+- Each changed row is in the commit log twice, as it was and as it is, besides
+  the write itself.
+- Disk: segments are kept whole, with the writes of every other table in them.
+  A node that writes 10 MB/s to its commit log, a little of it to a table with
+  `cdc`, keeps up to about 900 GB for a retention of 24 hours. The metric
+  `cassandra_room_cdc_commitlog_bytes` has what is kept now. There is no limit
+  by size (Cassandra has `cdc_total_space`): choose the retention to fit the
+  disk.
+- Resuming from an old position reads those segments again.
 
 ## Limits
 
@@ -183,7 +222,7 @@ and a node applies them again before it starts (docs/accord.md).
 - Not captured: rows that expire by their TTL, `TRUNCATE` (which ends the
   stream with an error), and rows imported or restored from snapshots.
 - A statement or transaction may touch 10,000 rows or 16 MiB of a partition.
-- Repairs do not copy the log. A node whose data was lost or restored from a
+- Repairs do not copy changes. A node whose data was lost or restored from a
   snapshot must be replaced, not restarted.
 - A range without a quorum stops, and goes on when it has one.
 - Only on clusters, and once every node runs a version with it.
@@ -198,7 +237,9 @@ and a node applies them again before it starts (docs/accord.md).
   after it, with messages lost and nodes crashing.
 - `internal/db/cdc_test.go`: what each statement records, copies under
   writes, nodes killed, losing power, joining, leaving and replaced; streams
-  resumed at the same positions, and replicas' logs compared.
+  resumed at the same positions, and replicas' changes compared.
+- `internal/storage/lsm/logstore_test.go`: the records of the commit log are
+  read in order and once, across segments, restarts, crashes and lost indexes.
 - `cmd/cdc-kill-test` does it with real processes: it writes, kills nodes
   with SIGKILL, crashes the consumers, and checks that every acknowledged
   write has its change, that repeats are the same at the same positions, and

@@ -123,9 +123,9 @@ func tableFingerprint(t *Table) uint64 {
 	for _, c := range t.AllColumns() {
 		fmt.Fprintf(h, "|%s:%s:%d:%d:%d:%t", c.Name, c.Type, c.Kind, c.Position, c.ID, c.Desc)
 	}
-	if t.CDCStorage != 0 {
+	if t.CDCLog != 0 {
 		// Capturing changes to one log or another is another execution.
-		fmt.Fprintf(h, "|cdc:%d:%d", t.CDCStorage, t.CDCRetention)
+		fmt.Fprintf(h, "|cdc:%d:%d", t.CDCLog, t.CDCRetention)
 	}
 	return h.Sum64()
 }
@@ -709,11 +709,11 @@ func (a accordData) Apply(k accord.Key, _ accord.Timestamp, _ *accord.Txn, w []b
 	if err != nil {
 		return err
 	}
-	writes, captured := a.d.capturedWrites(k, writes)
-	if err := a.d.applyLocal(writes); err != nil {
+	rows, records := splitRecords(k, writes)
+	if err := a.d.applyLogged(rows, records); err != nil {
 		return err
 	}
-	if captured && a.cdc != nil {
+	if len(records) > 0 && a.cdc != nil {
 		a.cdc.applied(k)
 	}
 	return nil

@@ -72,7 +72,7 @@ type ClusterOptions struct {
 	MaxHintWindow time.Duration
 	HintThrottle  int64
 	DisableHints  bool
-	// CDCRetention is how long a table's change log keeps changes (24 h by
+	// CDCRetention is how long the commit log keeps a table's changes (24 h by
 	// default), recorded in a table when its cdc option is turned on there:
 	// how late a consumer may resume.
 	CDCRetention time.Duration
@@ -124,7 +124,7 @@ type proxy struct {
 	accord *accord.Node
 	// accordJournal is closed after the node stops.
 	accordJournal *accord.SegmentJournal
-	// cdc is what the node serves of the tables' change logs.
+	// cdc is what the node serves of the tables' CDC logs.
 	cdc  *cdcHub
 	lats sync.Map // lsm.TableID -> *readLatency, for speculative retry
 	// initialCMS are the metadata service's members before the metadata
@@ -344,8 +344,9 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 		p.stop()
 		return err
 	}
-	p.wg.Add(2)
+	p.wg.Add(3)
 	go p.background()
+	go p.dropCDCSegmentsLoop()
 	go p.repairJanitor()
 	return nil
 }

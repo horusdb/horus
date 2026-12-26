@@ -56,7 +56,11 @@ type Table struct {
 
 // immMemTable is a memtable waiting to be flushed.
 type immMemTable struct {
-	mem *memTable
+	// logged, if set, is a sync of the WAL up to the memtable's last entry,
+	// which its flush waits for: a crash must not keep the rows without the
+	// log records written with them, which only the WAL has.
+	logged *pendingSync
+	mem    *memTable
 	// boundary is the last sequence number assigned when the memtable was
 	// rotated: every entry of the table at or below it is in this memtable or
 	// an older one.

@@ -56,13 +56,20 @@ func (l localStorage) source(t *Table, id lsm.TableID, _ primitive.ConsistencyLe
 }
 
 // applyLocal applies writes to this node's engine in one batch.
-func (d *DB) applyLocal(writes []write) error {
-	if len(writes) == 0 {
+func (d *DB) applyLocal(writes []write) error { return d.applyLogged(writes, nil) }
+
+// applyLogged applies writes to this node's tables, and with them, in the
+// same commit log entry and nowhere else, change records (see cdc_log.go).
+func (d *DB) applyLogged(writes, records []write) error {
+	if len(writes)+len(records) == 0 {
 		return nil
 	}
 	b := lsm.NewBatch()
 	for _, w := range writes {
 		b.Put(w.table, w.key, w.value)
+	}
+	for _, r := range records {
+		b.Log(r.table, r.key, r.value)
 	}
 	d.tableMu.RLock()
 	err := d.engine.Apply(b, d.wo)

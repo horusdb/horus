@@ -48,7 +48,7 @@ const (
 	// VerbReadRangeReverse reads a key range from its end down (reversed
 	// queries).
 	VerbReadRangeReverse
-	// VerbCDC reads, and moves, change logs (change data capture).
+	// VerbCDC reads, and moves, CDC logs (change data capture).
 	VerbCDC
 	numVerbs
 )
