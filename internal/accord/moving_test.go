@@ -493,6 +493,52 @@ func TestBootstrapSyncPointSkipsPending(t *testing.T) {
 	require.Less(t, time.Since(start), time.Second)
 }
 
+// TestSyncPointPendingElsewhere: a sync point over several ranges, as a
+// leaving node takes, applies at a replica of one of them that is pending
+// on another without the transactions on the latter, which it never got
+// (it fetched them one by one, for longer than the decommission waited).
+func TestSyncPointPendingElsewhere(t *testing.T) {
+	c := newSimCluster(t, 3, 2, 2)
+	low, high := Range{Lo: math.MinInt64, Hi: c.keys[0].Token}, Range{Lo: c.keys[0].Token + 1, Hi: math.MaxInt64}
+	// n1 is a replica of both; n0 of the low range only, n2 of the high.
+	place := func(low []NodeID, high []NodeID) func(Key) []NodeID {
+		return func(k Key) []NodeID {
+			if k.Token <= c.keys[0].Token {
+				return low
+			}
+			return high
+		}
+	}
+	// Before, every node was a replica of everything (epoch 1).
+	first := &Topology{Epoch: 2, Nodes: c.ids, Replicas: place([]NodeID{"n0", "n1"}, []NodeID{"n1", "n2"})}
+	first.RangeReplicas = func(r Range) []RangeShard {
+		return []RangeShard{{Range: r, Nodes: first.Replicas(Key{Token: r.Lo})}}
+	}
+	for i := range 3 {
+		c.node(i).SetTopology(first)
+		c.node(i).advanceSynced(2)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	for i := range 200 {
+		_, err := c.node(1).Coordinate(ctx, appendTxn(t, c.keys[1], i))
+		require.NoError(t, err)
+	}
+	// n1 leaves: n0 takes the high range over, n2 the low one.
+	leaving := &Topology{Epoch: 3, Nodes: c.ids, Replicas: first.Replicas, Pending: place([]NodeID{"n2"}, []NodeID{"n0"})}
+	leaving.RangeReplicas = func(r Range) []RangeShard {
+		return []RangeShard{{Range: r, Nodes: leaving.Replicas(Key{Token: r.Lo}), Pending: leaving.Pending(Key{Token: r.Lo})}}
+	}
+	for i := range 3 {
+		c.node(i).SetTopology(leaving)
+		c.node(i).advanceSynced(3)
+	}
+	start := time.Now()
+	_, _, _, err := c.node(1).syncPoint(ctx, []Range{low, high}, syncOpts{})
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 100*time.Millisecond)
+}
+
 // epochWithRanges gives nodes epoch 2, whose one range shard (every key)
 // has every node as a replica, and marks it synchronised (no leader runs
 // epoch synchronisation here); stuck, if not -1, does not learn it: it

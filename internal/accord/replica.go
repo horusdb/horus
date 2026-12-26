@@ -848,7 +848,7 @@ func (s *store) apply(ctx context.Context, r *applyReq) (*applyReply, error) {
 		c.Status, c.ExecuteAt, c.UniqueHLC, c.Writes, c.Result = PreApplied, r.ExecuteAt, r.UniqueHLC, r.Writes, r.Result
 		c.Deps, c.Scope = s.partialDeps(r.Deps, r.Scope, r.Txn, nil)
 		if r.Txn.Kind == SyncPoint {
-			s.syncOwnedLocked(c)
+			s.syncOwnedLocked(c, r)
 		}
 		s.witnessLocked(c, c.writeAt())
 		if err := s.saveLocked(c); err != nil {

@@ -357,6 +357,19 @@ func (n *Node) ownedIn(keys []Key, from, to int64) []Key {
 	return out
 }
 
+// replicated returns the keys this node is a (not pending) replica of at
+// some epoch from from on.
+func (n *Node) replicated(keys []Key, from int64) []Key {
+	var out []Key
+	for _, s := range n.topologies(keys, from, n.epoch()).Shards {
+		if slices.Contains(s.Nodes, n.cfg.ID) {
+			out = append(out, s.Keys...)
+		}
+	}
+	slices.SortFunc(out, Key.Compare)
+	return slices.Compact(out)
+}
+
 // votesOn reports whether this node is a (not pending) replica of a key: a
 // joining node is no member of the fast path's electorate, so it does not
 // coordinate as a privileged replica.
@@ -558,6 +571,16 @@ type applyReq struct {
 	// outcome answers once it applied it; one that does not answers
 	// insufficient, and is sent the full Apply.
 	Minimal bool `json:",omitempty"`
+	// Replicas: a sync point its coordinator does not wait for pending
+	// replicas with. A node may be a replica of one of its ranges and
+	// pending on another: it applies it once it has the transactions on
+	// the former, not those on the latter, which it was never sent (their
+	// data is about to stream to it). It is a replica if it was at an
+	// epoch from From on, those whose quorums the coordinator counts: one
+	// that gave a range up before, and is about to receive it again, lacks
+	// the transactions since.
+	Replicas bool  `json:",omitempty"`
+	From     int64 `json:",omitempty"`
 }
 
 type applyReply struct {

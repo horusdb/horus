@@ -82,15 +82,20 @@ func (s *store) syncProposeLocked2(r *syncReq) (*syncReply, error) {
 }
 
 // syncOwnedLocked sets the keys a sync point waits on here: those of its
-// dependencies this replica owns.
-func (s *store) syncOwnedLocked(c *command) {
+// dependencies this replica owns; not those it is only pending on, if
+// it is applied by replicas only (applyReq.Replicas).
+func (s *store) syncOwnedLocked(c *command, r *applyReq) {
 	var keys []Key
 	for ks := range c.Deps {
 		if k, ok := parseKeyString(ks); ok {
 			keys = append(keys, k)
 		}
 	}
-	c.owned = s.mine(s.n.owned(keys, 0))
+	if r.Replicas {
+		c.owned = s.mine(s.n.replicated(keys, r.From))
+	} else {
+		c.owned = s.mine(s.n.owned(keys, 0))
+	}
 	if c.owned == nil {
 		c.owned = []Key{}
 	}
@@ -216,6 +221,7 @@ type syncOpts struct {
 // It returns once it applied as opts say, with the nodes it applied at by
 // then and the largest HLC applied on their ranges.
 func (n *Node) syncPoint(ctx context.Context, ranges []Range, opts syncOpts) (TxnID, []NodeID, int64, error) {
+	from := min(n.synced.Load(), n.epoch()) // before rangeTopologies reads it: no epoch it counts is left out
 	ts := &Topologies{}
 	for _, r := range ranges {
 		ts.Shards = append(ts.Shards, n.rangeTopologies(r).Shards...)
@@ -255,7 +261,7 @@ func (n *Node) syncPoint(ctx context.Context, ranges []Range, opts syncOpts) (Tx
 	if opts.universal && opts.pending {
 		applyTargets = ts.applyNodes()
 	}
-	req := &applyReq{ID: id, ExecuteAt: id.Timestamp, Deps: deps, Txn: txn, Writes: Writes{}}
+	req := &applyReq{ID: id, ExecuteAt: id.Timestamp, Deps: deps, Txn: txn, Writes: Writes{}, Replicas: !opts.pending, From: from}
 	applied := map[NodeID]bool{}
 	maxHLC := id.HLC
 	tr = newTracker(ts, (*Shard).slowQuorum)
