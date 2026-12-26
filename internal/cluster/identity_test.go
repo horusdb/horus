@@ -45,6 +45,32 @@ func TestIdentityCheck(t *testing.T) {
 	}
 }
 
+// TestIdentitySeedNames checks that a new node knows its seeds, given by name,
+// by the IP they connect from.
+func TestIdentitySeedNames(t *testing.T) {
+	for _, c := range []struct {
+		seed, peer string
+		ok         bool
+	}{
+		{"localhost:7000", "127.0.0.1:7000", true},
+		{"127.0.0.1:7000", "localhost:7000", true},
+		{"localhost:7000", "localhost:7000", true},
+		{"localhost:7000", "127.0.0.1:7001", false},
+		{"localhost:7000", "10.1.2.3:7000", false},
+		{"nowhere.invalid:7000", "127.0.0.1:7000", false},
+	} {
+		i := NewIdentity("c", "", []string{c.seed})
+		err := i.check(c.peer, "c", "x")
+		if c.ok {
+			require.NoError(t, err, c)
+			require.Equal(t, "x", i.ID())
+		} else {
+			require.ErrorIs(t, err, ErrOtherCluster, c)
+			require.Empty(t, i.ID())
+		}
+	}
+}
+
 // TestOtherClusterRefused checks that no request passes between nodes of two
 // clusters, whichever side refuses, nor a stream.
 func TestOtherClusterRefused(t *testing.T) {

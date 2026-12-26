@@ -158,10 +158,28 @@ refusal is logged, at most once a minute for each peer.
   keeps it in its `schema.json`.
 - A new node has no id until it joins. It takes the one of the first seed it
   talks to, and until then refuses nodes of a cluster that are not its seeds.
+  Seeds given by name are compared by the addresses the names resolve to.
 - Every node needs the same `-cluster-name`: nodes with different ones do not
   connect. As in Cassandra, a cluster cannot be renamed one node at a time.
 - Nodes of the previous messaging version are not checked, so the check is
   complete once every node is upgraded.
+
+### Upgrading from a version without the check
+
+Nodes can be upgraded one at a time, with one exception: transactional tables
+whose partition keys are not valid UTF-8 as bytes, such as `uuid`, `blob`, or
+an `int` that is negative or above 127. The earlier version did not send these
+keys intact between nodes. A write was acknowledged and stored on some of the
+replicas only, often just the coordinator, and reads could fail or miss it.
+That goes on for as long as nodes of both versions run. Text keys are not
+affected.
+
+1. Stop writing to those tables, if you can, until every node is upgraded.
+2. Upgrade the nodes.
+3. Then repair their keyspaces on every node (`POST /api/v1/repair` with
+   `{"keyspace": "..."}`): it copies the rows, also those written before the
+   upgrade, to the replicas that lack them. A conditional write that missed a
+   row meanwhile is not undone.
 
 ## Coordination (StorageProxy)
 

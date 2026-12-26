@@ -1,12 +1,14 @@
 package cluster
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"math"
+	"net"
 	"slices"
 	"sync"
 	"time"
@@ -65,6 +67,8 @@ func (i *Identity) check(peer, name, id string) error {
 	if name != i.name {
 		return fmt.Errorf("%w: %s is in cluster %q, this node in %q", ErrOtherCluster, peer, name, i.name)
 	}
+	// (Without the lock: it may ask the DNS.)
+	seed := i.ID() == "" && id != "" && slices.ContainsFunc(i.seeds, func(s string) bool { return sameAddress(s, peer) })
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	switch {
@@ -72,11 +76,39 @@ func (i *Identity) check(peer, name, id string) error {
 		return nil
 	case i.id != "":
 		return fmt.Errorf("%w: %s is in the cluster %q with id %s, this node in the one with id %s", ErrOtherCluster, peer, name, id, i.id)
-	case !slices.Contains(i.seeds, peer):
+	case !seed:
 		return fmt.Errorf("%w: %s is in the cluster %q with id %s; this node has not joined one yet, and %s is not among its seeds", ErrOtherCluster, peer, name, id, peer)
 	}
 	i.id = id
 	return nil
+}
+
+// sameAddress reports whether two host:port are the same node: seeds are
+// often given by name, and a peer that connects says its address, an IP.
+func sameAddress(a, b string) bool {
+	if a == b {
+		return true
+	}
+	aHost, aPort, err1 := net.SplitHostPort(a)
+	bHost, bPort, err2 := net.SplitHostPort(b)
+	if err1 != nil || err2 != nil || aPort != bPort {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	ips := func(host string) []net.IP {
+		if ip := net.ParseIP(host); ip != nil {
+			return []net.IP{ip}
+		}
+		addrs, _ := net.DefaultResolver.LookupIPAddr(ctx, host)
+		var out []net.IP
+		for _, x := range addrs {
+			out = append(out, x.IP)
+		}
+		return out
+	}
+	of := ips(bHost)
+	return slices.ContainsFunc(ips(aHost), func(x net.IP) bool { return slices.ContainsFunc(of, x.Equal) })
 }
 
 // SetIdentity makes the messaging check that its peers are in this node's
