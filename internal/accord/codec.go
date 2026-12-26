@@ -217,6 +217,7 @@ const (
 	fStores
 	// fWaits: Waits is set (nil and empty differ).
 	fWaits
+	fWitnessed
 )
 
 func (e *encoder) command(c *Command) {
@@ -248,6 +249,7 @@ func (e *encoder) command(c *Command) {
 	set(fStore, c.Store != 0)
 	set(fStores, c.Stores != 0)
 	set(fWaits, c.Waits != nil)
+	set(fWitnessed, c.Witnessed)
 	e.txnID(c.ID)
 	e.uvarint(uint64(c.Status))
 	e.uvarint(f)
@@ -526,6 +528,7 @@ func (d *decoder) command() *Command {
 		c.LocalDeps = d.deps()
 	}
 	c.FastVote = f&fFastVote != 0
+	c.Witnessed = f&fWitnessed != 0
 	c.Execute = f&fExecute != 0
 	if f&fWrites != 0 {
 		n := d.count()

@@ -363,7 +363,9 @@ journal when needed (`AccordCommandStore.loadCommand`).
      refusal for a proof invalidated committed transactions at the other
      replicas, when the coordinator was killed right after a barrier; its
      own replica then never finished them, nor anything after them on the
-     same keys. `TestRecoverRefused`.)
+     same keys. `TestRecoverRefused`.) A replica that pre-accepted `T`
+     before the barrier, on the slow path, refused nothing: it remembers
+     that (`Command.Witnessed`), and the sync point has `T` from it.
   2. **Wait and retry (`simpleWait`, `rep.Wait`):** if an earlier
      transaction (`O.TxnID = 50 < T.TxnID (100)`) is only `Accepted` at
      `ExecuteAt = 200` without `T`, seeing `O (50)` before `T (100)` did
@@ -642,7 +644,12 @@ journal when needed (`AccordCommandStore.loadCommand`).
     again before it starts, and syncs its commit log before it adopts a
     bound, which has it forget them.
   - **Late messages:** a late message about a forgotten transaction is
-    refused (PreAccept, Accept), and its recovery reports it durable.
+    refused (PreAccept, Accept, also an outdated recovery's), and its
+    recovery reports it durable. Were a recovery's Accept taken, forgetting
+    having lost the ballot promised since, the transaction would apply again
+    after later ones. If only some replicas forgot it and the others never
+    decided it, it is invalidated: those that said they forgot it count as
+    agreeing.
   - **Unknown dependencies:** below the bound they count as applied.
   - **Missed bounds:** a replica that missed a bound and waits on a
     transaction the others forgot learns the bound from their status reply
@@ -771,6 +778,13 @@ journal when needed (`AccordCommandStore.loadCommand`).
     part claims every key, so a sync point's status is its least advanced
     store's, with every store's dependencies: another replica adopts it
     whole only once every store holds its part.
+  - **Gained keys:** when a new epoch gives the node keys of a transaction in
+    a store that does not hold it, the store gets a copy of another store's
+    command (`rescan`, `adopt`). A store that had such keys at the
+    transaction's own epoch does not, except of an invalidation: if it holds
+    nothing, it refused the transaction, or a crash came before it recorded
+    it. A copy would turn the refusal into a vote, or count writes as
+    applied here that were not (`TestRestartPartStores`).
   - **Waiting stores:** a store whose commands wait on a transaction gets
     every message about it, whatever keys the message names. An
     invalidation fetched from replicas that hold it under another store's

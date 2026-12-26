@@ -180,6 +180,9 @@ type simCluster struct {
 	agents map[NodeID]Agent
 	// cmdStores is the number of command stores of each node.
 	cmdStores int
+	// data, where set, is what a node started from then on uses for its
+	// store (one wrapping c.stores').
+	data map[NodeID]DataStore
 }
 
 func newSimCluster(t *testing.T, nodes, rf, keys int) *simCluster {
@@ -236,7 +239,11 @@ func (c *simCluster) start(i int) {
 	if a := c.agents[id]; a != nil {
 		agent = a
 	}
-	n, err := NewNode(Config{ID: id, Transport: &simTransport{net: c.net, from: id}, Data: c.stores[id], Agent: agent,
+	var data DataStore = c.stores[id]
+	if d := c.data[id]; d != nil {
+		data = d
+	}
+	n, err := NewNode(Config{ID: id, Transport: &simTransport{net: c.net, from: id}, Data: data, Agent: agent,
 		Journal: c.jours[id], ProgressInterval: 20 * time.Millisecond, RecoverAfter: 500 * time.Millisecond,
 		RequestTimeout: time.Second, RetainApplied: time.Hour, Alive: c.net.up, CommandStores: c.cmdStores})
 	require.NoError(c.t, err)

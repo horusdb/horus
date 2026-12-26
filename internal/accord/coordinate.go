@@ -919,7 +919,11 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 		// there before the sync point's barrier, which refuses it. It can
 		// never commit (forgetOneLocked's reasoning): invalidated, not left
 		// pre-accepted elsewhere, where later transactions wait on it.
-		return n.invalidate(ctx, ballot, ts, id, keys)
+		forgot := map[NodeID]bool{}
+		for node, r := range oks {
+			forgot[node] = r.Status == Truncated || r.Redundant
+		}
+		return n.invalidate(ctx, ballot, ts, id, keys, forgot)
 	}
 	switch {
 	case best.Status == Invalidated:
@@ -967,7 +971,7 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 		_, err := n.propose(ctx, ballot, id, txn, best.ExecuteAt, deps, false)
 		return err
 	case best.Status == AcceptedInvalidate || txn == nil:
-		return n.invalidate(ctx, ballot, ts, id, keys)
+		return n.invalidate(ctx, ballot, ts, id, keys, nil)
 	}
 	// Nothing accepted: was the fast path possible?
 	rejects := false
@@ -1018,7 +1022,7 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 		}
 	}
 	if rejects {
-		return n.invalidate(ctx, ballot, ts, id, keys)
+		return n.invalidate(ctx, ballot, ts, id, keys, nil)
 	}
 	if unsettled {
 		// Neither excluded: the replicas that did not answer either voted
@@ -1161,8 +1165,12 @@ func phase(r *recoverReply) int {
 	return 1
 }
 
-// invalidate makes sure a transaction never executes (Invalidate).
-func (n *Node) invalidate(ctx context.Context, ballot Ballot, ts *Topologies, id TxnID, keys []Key) error {
+// invalidate makes sure a transaction never executes (Invalidate). forgot
+// are the replicas which told this recovery that they forgot it: they accept
+// nothing for it any more, which is as good as their acceptance. One that
+// did not, and answers so now, may have forgotten it since, applied: another
+// recovery completed it.
+func (n *Node) invalidate(ctx context.Context, ballot Ballot, ts *Topologies, id TxnID, keys []Key, forgot map[NodeID]bool) error {
 	n.metrics.invalidations.Add(1)
 	req := &acceptReq{ID: id, Ballot: ballot, Keys: keys, Invalidate: true}
 	ch := broadcast[acceptReply](ctx, n, ts.nodes(), mAccept, func(NodeID) any { return req })
@@ -1177,6 +1185,8 @@ func (n *Node) invalidate(ctx context.Context, ballot Ballot, ts *Topologies, id
 		switch {
 		case r.err != nil:
 			tr.failure(r.from)
+		case r.reply.Outcome == redundant && forgot[r.from]:
+			tr.success(r.from)
 		case r.reply.Outcome != ok:
 			return errPreempted
 		default:

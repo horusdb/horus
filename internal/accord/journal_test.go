@@ -51,7 +51,7 @@ func randDeps(r *rand.Rand) Deps {
 
 func randCommand(r *rand.Rand) *Command {
 	c := &Command{ID: randID(r), Status: Status(r.IntN(10)), Promised: randTS(r), Accepted: randTS(r), ExecuteAt: randTS(r),
-		UniqueHLC: r.Int64N(100), HLCBallot: randTS(r), Deps: randDeps(r), LocalDeps: randDeps(r), FastVote: r.IntN(2) == 0,
+		UniqueHLC: r.Int64N(100), HLCBallot: randTS(r), Deps: randDeps(r), LocalDeps: randDeps(r), FastVote: r.IntN(2) == 0, Witnessed: r.IntN(2) == 0,
 		Result: randBytes(r), Execute: r.IntN(2) == 0, Durable: r.IntN(2) == 0, Redundant: r.IntN(2) == 0, Bootstrap: r.IntN(2) == 0, SyncedEpoch: r.Int64N(3)}
 	if r.IntN(2) == 0 {
 		c.Txn = &Txn{Kind: Kind(r.IntN(3)), Read: randBytes(r), Update: randBytes(r), Blind: r.IntN(2) == 0}

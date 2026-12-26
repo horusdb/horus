@@ -648,7 +648,7 @@ type recoverReply struct {
 	// so it cannot have taken the fast path (supersedingRejects).
 	Rejects bool
 	// Refused: a sync point's or a watermark's barrier here is above it,
-	// and this replica did not vote for its fast path. That is one vote
+	// and this replica had not witnessed it before the barrier. That is one vote
 	// against it, not the proof that it was not taken (Rejects): the others
 	// may be a fast quorum.
 	Refused bool `json:",omitempty"`

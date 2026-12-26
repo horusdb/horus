@@ -38,15 +38,16 @@ func (s *lateStore) Apply(k Key, at Timestamp, txn *Txn, w []byte) error {
 // restarting from their journals.
 func TestWatermark(t *testing.T) {
 	c := newSimCluster(t, 3, 3, 6)
+	stores := map[NodeID]*lateStore{}
+	c.data = map[NodeID]DataStore{}
+	for i, id := range c.ids {
+		stores[id] = &lateStore{listStore: c.stores[id], low: map[Range]Timestamp{}}
+		c.data[id] = stores[id]
+		c.crash(i)
+		c.start(i)
+	}
 	c.setRanges(true, 50*time.Millisecond)
 	c.net.drop = 0.01
-	stores := map[NodeID]*lateStore{}
-	c.net.mu.Lock()
-	for id, n := range c.net.nodes {
-		stores[id] = &lateStore{listStore: c.stores[id], low: map[Range]Timestamp{}}
-		n.cfg.Data = stores[id]
-	}
-	c.net.mu.Unlock()
 	ranges := []Range{{Lo: 0, Hi: 2}, {Lo: 3, Hi: 5}}
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
@@ -82,10 +83,13 @@ func TestWatermark(t *testing.T) {
 		}()
 	}
 	c.run(6, 300, func(step int) {
-		switch step % 8 {
-		case 3:
+		// Two short restarts, then up for longer than RecoverAfter: a replica
+		// asks for what it missed after that long, and would otherwise only
+		// fall behind.
+		switch step % 40 {
+		case 3, 11:
 			c.crash(2)
-		case 6:
+		case 6, 14:
 			c.start(2)
 			c.net.mu.Lock()
 			n := c.net.nodes[c.ids[2]]

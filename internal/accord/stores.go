@@ -670,6 +670,15 @@ func (cs *commandStores) replay(recs []*Command) error {
 // gained) is copied there: as a single store's command grows with the
 // keys, so that commands there on those keys do not wait for it forever
 // (its writes there come with the data the node receives for them).
+//
+// Only for keys gained since: a store that had keys of the transaction from
+// its epoch on answered for itself. If it holds nothing, it refused it, or a
+// crash came between the stores. The other's fast vote would then hide the
+// refusal from a recovery, which could commit the transaction below a
+// barrier, and the other's Applied would stand for writes never applied to
+// this store's keys, or its PreApplied apply them without the dependencies
+// they follow there. It learns the outcome as a replica that missed it does,
+// but for an invalidation, which holds for the whole transaction.
 func (cs *commandStores) rescan() {
 	type spread struct {
 		to  *store
@@ -684,9 +693,15 @@ func (cs *commandStores) rescan() {
 				if c.Status == NotDefined || len(c.Keys) == 0 || c.ID.Kind == SyncPoint {
 					continue
 				}
+				var had []*store
+				if c.Status != Invalidated {
+					for _, k := range cs.n.ownedIn(c.Keys, c.ID.Epoch, c.ID.Epoch) {
+						had = append(had, cs.all[storeIndex(k, len(cs.all))])
+					}
+				}
 				for _, k := range cs.n.owned(c.Keys, c.ID.Epoch) {
 					to := cs.all[storeIndex(k, len(cs.all))]
-					if to != s && !slices.ContainsFunc(moves, func(m spread) bool { return m.to == to && m.cmd.ID == c.ID }) {
+					if to != s && !slices.Contains(had, to) && !slices.ContainsFunc(moves, func(m spread) bool { return m.to == to && m.cmd.ID == c.ID }) {
 						s.reloadLocked(c) // copied in full
 						moves = append(moves, spread{to, c.Command})
 					}

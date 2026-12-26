@@ -81,6 +81,10 @@ type Command struct {
 	// FastVote: this replica pre-accepted the transaction at its TxnID in
 	// the original coordinator's round.
 	FastVote bool `json:",omitempty"`
+	// Witnessed: this replica pre-accepted the transaction while no barrier
+	// was above it, so every sync point after knows of it. (Not set in the
+	// records of older versions.)
+	Witnessed bool `json:",omitempty"`
 	// Execute: this replica computes the writes itself once it can
 	// execute (replica-side execution, at UniqueHLC).
 	Execute bool   `json:",omitempty"`
@@ -474,6 +478,7 @@ func (s *store) readyLocked(c *command, deps Deps) bool {
 func (s *store) preAcceptLocked(c *command, txn *Txn, recovering bool) error {
 	c.Txn = txn
 	s.registerLocked(c, txn.Keys)
+	c.Witnessed = !s.belowBarrierLocked(c.ID, txn.Keys)
 	// The fast path also needs the transaction's epoch to be current here:
 	// otherwise it executes in the newer topology.
 	// The fast path needs a strictly higher HLC than every conflict, not
@@ -503,6 +508,19 @@ func (s *store) accept(r *acceptReq) (*acceptReply, error) {
 // accept accepts a proposal (Commands.accept) and returns the dependencies
 // this replica knows before the proposed timestamp.
 func (s *store) acceptLocked2(r *acceptReq) (*acceptReply, error) {
+	if !r.Ballot.IsZero() && s.forgottenLocked(r.ID, r.Keys) {
+		// A late recovery of a transaction forgotten below the redundancy
+		// bound. The ballot promised for it is forgotten too, so nothing
+		// else would refuse an outdated one: it would be executed again,
+		// below what applied since. (The original coordinator's proposal is
+		// below the bound's barrier: "stale", further on.)
+		if r.Recompute {
+			// Decided: only the dependencies are asked for (nothing changes).
+			c := &command{Command: Command{ID: r.ID}, owned: s.mine(s.n.owned(r.Keys, r.ID.Epoch))}
+			return &acceptReply{Outcome: ok, Deps: s.depsLocked(c, r.ExecuteAt)}, nil
+		}
+		return &acceptReply{Outcome: redundant}, nil
+	}
 	c := s.get(r.ID)
 	if r.Recompute && c.Status.decided() {
 		// Decided here: only the dependencies it executes after are asked
@@ -1063,7 +1081,7 @@ func (s *store) beginRecoveryLocked2(r *recoverReq) (*recoverReply, error) {
 		return nil, err
 	}
 	rep := &recoverReply{Outcome: ok, Status: c.Status, Accepted: c.Accepted, ExecuteAt: c.ExecuteAt, UniqueHLC: c.UniqueHLC, HLCBallot: c.HLCBallot, Deps: c.Deps, Scope: c.Scope,
-		LocalDeps: c.LocalDeps, FastVote: c.FastVote, Txn: c.Txn, Writes: c.Writes, Result: c.Result, Refused: !c.FastVote && s.belowBarrierLocked(r.ID, r.Keys)}
+		LocalDeps: c.LocalDeps, FastVote: c.FastVote, Txn: c.Txn, Writes: c.Writes, Result: c.Result, Refused: !c.FastVote && !c.Witnessed && s.belowBarrierLocked(r.ID, r.Keys)}
 	if c.Status >= Accepted {
 		return rep, nil
 	}
@@ -1587,8 +1605,6 @@ func (s *store) belowBarrierLocked(id TxnID, keys []Key) bool {
 	return false
 }
 
-// belowRedundantLocked reports whether a transaction's id is below the
-// redundancy bound on all of its keys here.
 // forgottenLocked reports whether a transaction this replica does not
 // know is below its redundancy bound (so it was forgotten here).
 func (s *store) forgottenLocked(id TxnID, keys []Key) bool {
@@ -1598,6 +1614,8 @@ func (s *store) forgottenLocked(id TxnID, keys []Key) bool {
 	return id.Kind != SyncPoint && len(keys) > 0 && s.belowRedundantLocked(id, keys)
 }
 
+// belowRedundantLocked reports whether a transaction's id is below the
+// redundancy bound on all of its keys here.
 func (s *store) belowRedundantLocked(id TxnID, keys []Key) bool {
 	owned := s.mine(s.n.owned(keys, id.Epoch))
 	if len(s.redundant) == 0 || len(owned) == 0 {
