@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/pbonard/cassandra-room/internal/accord"
+	"github.com/horusdb/horus/internal/accord"
 
 	"github.com/stretchr/testify/require"
 )

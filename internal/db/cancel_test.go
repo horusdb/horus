@@ -8,7 +8,7 @@ import (
 	"github.com/datastax/go-cassandra-native-protocol/message"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pbonard/cassandra-room/internal/cluster"
+	"github.com/horusdb/horus/internal/cluster"
 )
 
 // addDeadNode commits a node in a range movement that is not running (it

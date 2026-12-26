@@ -16,8 +16,8 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"github.com/pbonard/cassandra-room/internal/cql"
-	"github.com/pbonard/cassandra-room/internal/types"
+	"github.com/horusdb/horus/internal/cql"
+	"github.com/horusdb/horus/internal/types"
 )
 
 // Native scalar functions of Cassandra 5.0 usable in selections and in

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pbonard/cassandra-room/internal/storage/row"
+	"github.com/horusdb/horus/internal/storage/row"
 
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/stretchr/testify/require"

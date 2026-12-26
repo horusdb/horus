@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/pbonard/cassandra-room/internal/types"
+	"github.com/horusdb/horus/internal/types"
 )
 
 // decimal is a Java BigDecimal: unscaled × 10^-scale.

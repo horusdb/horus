@@ -2,7 +2,6 @@
 .github
 **/*.test
 data
-# The server binary built at the root (go build ./cmd/cassandra-room) and
-# operator/bin: the images build their own.
-/cassandra-room
-/operator/bin
+# The server binary built at the root (go build ./cmd/horus): the image
+# builds its own.
+/horus

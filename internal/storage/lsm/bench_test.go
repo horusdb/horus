@@ -20,7 +20,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/sstable/tablefilters/bloom"
 	"github.com/cockroachdb/pebble/vfs"
-	"github.com/pbonard/cassandra-room/internal/storage/row"
+	"github.com/horusdb/horus/internal/storage/row"
 )
 
 func benchKey(i int) []byte { return []byte(fmt.Sprintf("key%012d", i)) }

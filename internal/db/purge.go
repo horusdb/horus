@@ -5,8 +5,8 @@ import (
 	"encoding/binary"
 	"slices"
 
-	"github.com/pbonard/cassandra-room/internal/storage/lsm"
-	"github.com/pbonard/cassandra-room/internal/storage/row"
+	"github.com/horusdb/horus/internal/storage/lsm"
+	"github.com/horusdb/horus/internal/storage/row"
 )
 
 // Purging partition deletions and range tombstones. Both are stored as

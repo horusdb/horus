@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pbonard/cassandra-room/internal/cluster"
+	"github.com/horusdb/horus/internal/cluster"
 	"github.com/stretchr/testify/require"
 )
 

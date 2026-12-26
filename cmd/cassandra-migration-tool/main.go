@@ -1,5 +1,5 @@
 // cassandra-migration-tool copies keyspaces from one cluster to another, such as from Apache Cassandra to
-// cassandra-room: the tables, as the source's system_schema has them, then every row, each cell with its write
+// horus: the tables, as the source's system_schema has them, then every row, each cell with its write
 // timestamp and the TTL it has left, so last-write-wins and expiry go on as before. The elements of a set keep their
 // own timestamps and TTLs too. Each table is then compared on both sides.
 //
@@ -410,7 +410,7 @@ func notCopied(ctx context.Context, s *gocql.Session, ks string) ([]string, erro
 		iter := s.Query(q.query, ks).IterContext(ctx)
 		var table, name string
 		for iter.Scan(&table, &name) {
-			out = append(out, fmt.Sprintf("%s.%s: the %s %s isn't copied (cassandra-room has none; create it yourself on another destination)", ks, table, q.what, name))
+			out = append(out, fmt.Sprintf("%s.%s: the %s %s isn't copied (horus has none; create it yourself on another destination)", ks, table, q.what, name))
 		}
 		if err := iter.Close(); err != nil {
 			return nil, fmt.Errorf("%s: reading %ss: %w", ks, q.what, err)
@@ -640,7 +640,7 @@ func asInt64(v any) int64 {
 }
 
 // selectAll selects the keys, scalars and sets, then writetime and ttl of each scalar, then, with setMeta, of each set
-// (a list, one per element: Cassandra 5 has them, cassandra-room doesn't).
+// (a list, one per element: Cassandra 5 has them, horus doesn't).
 func (t *table) selectAll(setMeta bool) string {
 	var sel []string
 	for _, c := range t.columns() {
@@ -748,7 +748,7 @@ func snapshot(ctx context.Context, s *gocql.Session, t *table) (map[string]rowSn
 }
 
 // compareTable compares every row on both sides: values, the scalars' write timestamps, and their TTLs, which may have
-// gone down by the time the copy took and a few seconds more. Sets are compared by value: cassandra-room has no
+// gone down by the time the copy took and a few seconds more. Sets are compared by value: horus has no
 // writetime or ttl of a set's elements.
 func compareTable(ctx context.Context, src, dst *gocql.Session, t *table, took time.Duration) (srcRows, dstRows int, diffs []string, err error) {
 	a, err := snapshot(ctx, src, t)

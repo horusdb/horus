@@ -24,12 +24,12 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 
-	"github.com/pbonard/cassandra-room/changestream"
-	"github.com/pbonard/cassandra-room/internal/cluster"
-	"github.com/pbonard/cassandra-room/internal/db"
-	"github.com/pbonard/cassandra-room/internal/manage"
-	"github.com/pbonard/cassandra-room/internal/server"
-	"github.com/pbonard/cassandra-room/internal/tlsfiles"
+	"github.com/horusdb/horus/changestream"
+	"github.com/horusdb/horus/internal/cluster"
+	"github.com/horusdb/horus/internal/db"
+	"github.com/horusdb/horus/internal/manage"
+	"github.com/horusdb/horus/internal/server"
+	"github.com/horusdb/horus/internal/tlsfiles"
 )
 
 func main() {
@@ -166,7 +166,7 @@ func main() {
 	}()
 
 	srv := server.New(database)
-	database.Registry().MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Namespace: "cassandra_room",
+	database.Registry().MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Namespace: "horus",
 		Name: "native_connections", Help: "Client connections open (native transport)."},
 		func() float64 { return float64(srv.Connections()) }))
 	if *maxConcurrentRequests > 0 {
@@ -226,7 +226,7 @@ func main() {
 		go serveAdmin(*adminAddress, h, cfg)
 	}
 	serving.Store(true)
-	log.Printf("cassandra-room listening for CQL v3/v4/v5 connections on %s", ln.Addr())
+	log.Printf("horus listening for CQL v3/v4/v5 connections on %s", ln.Addr())
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -340,7 +340,7 @@ func serveChangeStreams(d *db.DB, addr, certFile, keyFile, caFile string) (*grpc
 			log.Printf("change streams: %v", err)
 		}
 	}()
-	log.Printf("cassandra-room serving change streams on %s", ln.Addr())
+	log.Printf("horus serving change streams on %s", ln.Addr())
 	return s, nil
 }
 

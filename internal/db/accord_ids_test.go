@@ -7,8 +7,8 @@ import (
 	"github.com/datastax/go-cassandra-native-protocol/message"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pbonard/cassandra-room/internal/accord"
-	"github.com/pbonard/cassandra-room/internal/cluster"
+	"github.com/horusdb/horus/internal/accord"
+	"github.com/horusdb/horus/internal/cluster"
 )
 
 // casApplied runs a conditional write at a node and requires it applied.

@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pbonard/cassandra-room/internal/cluster"
-	"github.com/pbonard/cassandra-room/internal/storage/lsm"
+	"github.com/horusdb/horus/internal/cluster"
+	"github.com/horusdb/horus/internal/storage/lsm"
 )
 
 // Incremental repair (nodetool repair without --full, Cassandra 4's

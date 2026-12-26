@@ -27,7 +27,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
-	"github.com/pbonard/cassandra-room/changestream"
+	"github.com/horusdb/horus/changestream"
 )
 
 // cdcCluster is a cluster whose nodes serve change streams.

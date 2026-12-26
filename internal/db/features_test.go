@@ -194,7 +194,7 @@ func TestMapElementRestriction(t *testing.T) {
 	s.fails("CREATE INDEX ON ks.m (attrs)", "not supported")
 }
 
-// TestUnsupportedByDesign: features cassandra-room does not support, by
+// TestUnsupportedByDesign: features horus does not support, by
 // design, are refused with an error naming the feature.
 func TestUnsupportedByDesign(t *testing.T) {
 	s := openTest(t, nil)
@@ -209,10 +209,10 @@ func TestUnsupportedByDesign(t *testing.T) {
 		"CREATE TABLE ks.vec (k int PRIMARY KEY, e vector<float, 3>)":                                           "vector types are not supported",
 		"CREATE FUNCTION ks.f (a int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return a;'":            "user-defined functions",
 		"CREATE OR REPLACE FUNCTION ks.f (a int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return a;'": "user-defined functions",
-		"DROP FUNCTION ks.f":                                                                                    "DROP FUNCTION: user-defined functions",
-		"CREATE AGGREGATE ks.a (int) SFUNC f STYPE int":                                                         "user-defined aggregates",
-		"CREATE OR REPLACE AGGREGATE ks.a (int) SFUNC f STYPE int":                                              "user-defined aggregates",
-		"DROP AGGREGATE ks.a":                                                                                   "user-defined aggregates",
+		"DROP FUNCTION ks.f":                                       "DROP FUNCTION: user-defined functions",
+		"CREATE AGGREGATE ks.a (int) SFUNC f STYPE int":            "user-defined aggregates",
+		"CREATE OR REPLACE AGGREGATE ks.a (int) SFUNC f STYPE int": "user-defined aggregates",
+		"DROP AGGREGATE ks.a":                                      "user-defined aggregates",
 		"CREATE MATERIALIZED VIEW ks.mv AS SELECT * FROM ks.t WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k)": "materialized views",
 		"ALTER MATERIALIZED VIEW ks.mv WITH comment = 'x'":                                                              "materialized views",
 		"DROP MATERIALIZED VIEW ks.mv":                                                                                  "materialized views",

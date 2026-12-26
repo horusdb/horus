@@ -8,7 +8,7 @@ import (
 	"github.com/datastax/go-cassandra-native-protocol/message"
 	"github.com/datastax/go-cassandra-native-protocol/primitive"
 
-	"github.com/pbonard/cassandra-room/internal/cluster"
+	"github.com/horusdb/horus/internal/cluster"
 )
 
 // Topology and status events (the native protocol's TOPOLOGY_CHANGE and

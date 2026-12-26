@@ -9,7 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/pbonard/cassandra-room/internal/storage/row"
+	"github.com/horusdb/horus/internal/storage/row"
 )
 
 // TestReplicaReadsShadowed: a replica answers row and range reads, forward

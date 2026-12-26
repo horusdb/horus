@@ -5,7 +5,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/pbonard/cassandra-room/internal/storage/row"
+	"github.com/horusdb/horus/internal/storage/row"
 )
 
 // Purger is implemented by Mergers that support purging and per-file

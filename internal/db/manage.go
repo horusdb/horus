@@ -10,9 +10,9 @@ import (
 
 	"github.com/datastax/go-cassandra-native-protocol/primitive"
 
-	"github.com/pbonard/cassandra-room/internal/cluster"
-	"github.com/pbonard/cassandra-room/internal/storage/lsm"
-	"github.com/pbonard/cassandra-room/internal/storage/row"
+	"github.com/horusdb/horus/internal/cluster"
+	"github.com/horusdb/horus/internal/storage/lsm"
+	"github.com/horusdb/horus/internal/storage/row"
 )
 
 // Operations for the management API (what Cassandra's Management API and

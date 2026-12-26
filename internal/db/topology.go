@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/datastax/go-cassandra-native-protocol/message"
-	"github.com/pbonard/cassandra-room/internal/accord"
-	"github.com/pbonard/cassandra-room/internal/cluster"
-	"github.com/pbonard/cassandra-room/internal/storage/lsm"
+	"github.com/horusdb/horus/internal/accord"
+	"github.com/horusdb/horus/internal/cluster"
+	"github.com/horusdb/horus/internal/storage/lsm"
 )
 
 // Topology changes: bootstrap (BootStrapper, RangeStreamer), decommission

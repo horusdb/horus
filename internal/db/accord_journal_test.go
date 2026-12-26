@@ -6,9 +6,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/pbonard/cassandra-room/internal/accord"
-	"github.com/pbonard/cassandra-room/internal/storage/lsm"
-	"github.com/pbonard/cassandra-room/internal/storage/row"
+	"github.com/horusdb/horus/internal/accord"
+	"github.com/horusdb/horus/internal/storage/lsm"
+	"github.com/horusdb/horus/internal/storage/row"
 	"github.com/stretchr/testify/require"
 )
 

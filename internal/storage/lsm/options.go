@@ -1,4 +1,4 @@
-// Package lsm is cassandra-room's LSM storage engine. See
+// Package lsm is horus's LSM storage engine. See
 // docs/storage-engine.md for the design.
 package lsm
 
@@ -10,7 +10,7 @@ import (
 
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
-	"github.com/pbonard/cassandra-room/internal/storage/row"
+	"github.com/horusdb/horus/internal/storage/row"
 )
 
 var (

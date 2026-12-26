@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/pbonard/cassandra-room/internal/cluster"
+	"github.com/horusdb/horus/internal/cluster"
 	"reflect"
 	"slices"
 	"time"
 
 	"github.com/datastax/go-cassandra-native-protocol/message"
-	"github.com/pbonard/cassandra-room/internal/storage/lsm"
+	"github.com/horusdb/horus/internal/storage/lsm"
 )
 
 // Cluster metadata changes (Transactional Cluster Metadata, CEP-21): every

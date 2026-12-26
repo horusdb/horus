@@ -4,8 +4,8 @@
 // table's changes meanwhile, with consumers that crash too and go on from
 // the position they saved last.
 //
-//	go build -o /tmp/cassandra-room ./cmd/cassandra-room
-//	go run ./cmd/cdc-kill-test -server /tmp/cassandra-room -duration 1m
+//	go build -o /tmp/horus ./cmd/horus
+//	go run ./cmd/cdc-kill-test -server /tmp/horus -duration 1m
 //
 // It fails if
 //   - a write that was acknowledged has no change in the stream,
@@ -41,7 +41,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
-	"github.com/pbonard/cassandra-room/changestream"
+	"github.com/horusdb/horus/changestream"
 )
 
 type config struct {
@@ -54,7 +54,7 @@ type config struct {
 
 func main() {
 	var cfg config
-	flag.StringVar(&cfg.server, "server", "", "The cassandra-room binary")
+	flag.StringVar(&cfg.server, "server", "", "The horus binary")
 	flag.StringVar(&cfg.dir, "dir", "", "Directory of the nodes' data and logs, kept afterwards (a temporary one, removed on success, if empty)")
 	flag.IntVar(&cfg.nodes, "nodes", 3, "Nodes")
 	flag.IntVar(&cfg.writers, "writers", 8, "Concurrent writers")

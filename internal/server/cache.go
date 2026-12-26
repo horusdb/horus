@@ -4,7 +4,7 @@ import (
 	"container/list"
 	"sync"
 
-	"github.com/pbonard/cassandra-room/internal/db"
+	"github.com/horusdb/horus/internal/db"
 )
 
 const numLRUShards = 64

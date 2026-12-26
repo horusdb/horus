@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/cockroachdb/pebble/sstable"
-	"github.com/pbonard/cassandra-room/internal/storage/row"
+	"github.com/horusdb/horus/internal/storage/row"
 	"math"
 	"math/rand/v2"
 	"slices"

@@ -10,7 +10,7 @@ import (
 
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/datastax/go-cassandra-native-protocol/message"
-	"github.com/pbonard/cassandra-room/internal/db"
+	"github.com/horusdb/horus/internal/db"
 	"github.com/stretchr/testify/require"
 )
 
@@ -104,12 +104,12 @@ func TestManagementAPI(t *testing.T) {
 	resp.Body.Close()
 	m := string(body)
 	for _, want := range []string{
-		`cassandra_room_client_request_duration_seconds_count{consistency="any",request="write"}`,
-		`cassandra_room_client_request_duration_seconds_count{consistency="any",request="read"}`,
-		`cassandra_room_client_request_duration_seconds_count{consistency="any",request="schema"}`,
-		`cassandra_room_table_live_bytes{keyspace="ks",table="kv"}`,
-		`cassandra_room_table_sstables{keyspace="ks",table="kv"}`,
-		`cassandra_room_flushes_total`,
+		`horus_client_request_duration_seconds_count{consistency="any",request="write"}`,
+		`horus_client_request_duration_seconds_count{consistency="any",request="read"}`,
+		`horus_client_request_duration_seconds_count{consistency="any",request="schema"}`,
+		`horus_table_live_bytes{keyspace="ks",table="kv"}`,
+		`horus_table_sstables{keyspace="ks",table="kv"}`,
+		`horus_flushes_total`,
 		`go_goroutines`,
 	} {
 		require.Contains(t, m, want)

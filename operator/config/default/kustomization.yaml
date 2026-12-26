@@ -1,5 +1,0 @@
-# kubectl apply -k config/default
-resources:
-- ../crd
-- ../rbac
-- ../manager

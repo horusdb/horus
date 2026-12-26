@@ -8,9 +8,9 @@ import (
 
 	"github.com/datastax/go-cassandra-native-protocol/message"
 	"github.com/datastax/go-cassandra-native-protocol/primitive"
-	"github.com/pbonard/cassandra-room/internal/cql"
-	"github.com/pbonard/cassandra-room/internal/storage/lsm"
-	"github.com/pbonard/cassandra-room/internal/types"
+	"github.com/horusdb/horus/internal/cql"
+	"github.com/horusdb/horus/internal/storage/lsm"
+	"github.com/horusdb/horus/internal/types"
 )
 
 // ddlStmt is a schema statement (AlterSchemaStatement). It is checked

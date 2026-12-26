@@ -9,8 +9,8 @@ import (
 	"strings"
 
 	"github.com/datastax/go-cassandra-native-protocol/primitive"
-	"github.com/pbonard/cassandra-room/internal/storage/lsm"
-	"github.com/pbonard/cassandra-room/internal/storage/row"
+	"github.com/horusdb/horus/internal/storage/lsm"
+	"github.com/horusdb/horus/internal/storage/row"
 )
 
 // mutation is a set of row fragment writes, applied atomically on each

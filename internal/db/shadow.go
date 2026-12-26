@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"slices"
 
-	"github.com/pbonard/cassandra-room/internal/storage/lsm"
-	"github.com/pbonard/cassandra-room/internal/storage/row"
+	"github.com/horusdb/horus/internal/storage/lsm"
+	"github.com/horusdb/horus/internal/storage/row"
 )
 
 // Replicas answer reads with the rows of a partition less what the

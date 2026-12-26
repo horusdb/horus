@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/pbonard/cassandra-room/internal/tlsfiles"
+	"github.com/horusdb/horus/internal/tlsfiles"
 )
 
 // TLSConfig builds the internode TLS configuration from PEM files

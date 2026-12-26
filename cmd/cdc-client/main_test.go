@@ -17,7 +17,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/pbonard/cassandra-room/internal/tlsfiles"
+	"github.com/horusdb/horus/internal/tlsfiles"
 )
 
 // TestTLSConfig connects to a server set up as a node is with -client-cert,

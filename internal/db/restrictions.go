@@ -6,8 +6,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/pbonard/cassandra-room/internal/cql"
-	"github.com/pbonard/cassandra-room/internal/types"
+	"github.com/horusdb/horus/internal/cql"
+	"github.com/horusdb/horus/internal/types"
 )
 
 // WHERE clause analysis (StatementRestrictions): restrictions on the

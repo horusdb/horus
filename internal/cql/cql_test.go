@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/pbonard/cassandra-room/internal/types"
+	"github.com/horusdb/horus/internal/types"
 	"github.com/stretchr/testify/require"
 )
 
