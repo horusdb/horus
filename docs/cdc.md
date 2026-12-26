@@ -42,7 +42,8 @@ go run ./cmd/cdc-client -addrs 10.0.0.1:9142,10.0.0.2:9142 -table shop.orders -p
 | `-cdc-delay` | How far streams stay behind at least, 10 ms by default: about a message's time between the nodes. Raise it across data centers. |
 
 `-client-cert`, `-client-key` and `-client-ca` apply to the streams as they
-do to CQL. On a cluster with authentication, a client sends basic credentials
+do to CQL. With `-client-ca`, a client presents a certificate: `cdc-client`
+takes `-tls-ca`, `-tls-cert` and `-tls-key`. On a cluster with authentication, a client sends basic credentials
 in the `authorization` metadata, and needs `SELECT` on the table (and
 `UNMASK`, if it has masked columns).
 

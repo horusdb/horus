@@ -10,6 +10,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -28,6 +29,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/pbonard/cassandra-room/changestream"
+	"github.com/pbonard/cassandra-room/internal/tlsfiles"
 	"github.com/pbonard/cassandra-room/internal/types"
 )
 
@@ -38,8 +40,11 @@ func main() {
 	ranges := flag.String("ranges", "", "Only these tokens: comma-separated first:last, both included (all if empty)")
 	positionFile := flag.String("position-file", "", "Keep the position in this file, and go on from it if it exists")
 	user := flag.String("user", "", "User name; the password is read from the CDC_PASSWORD environment variable")
-	useTLS := flag.Bool("tls", false, "Connect with TLS")
-	caFile := flag.String("tls-ca", "", "PEM CA the servers' certificates must chain to (the system's if empty)")
+	useTLS := flag.Bool("tls", false, "Connect with TLS (implied by the -tls- files)")
+	var files tlsfiles.Files
+	flag.StringVar(&files.CAFile, "tls-ca", "", "PEM CA the servers' certificates must chain to (the system's if empty)")
+	flag.StringVar(&files.CertFile, "tls-cert", "", "PEM certificate to present, for nodes that ask for one (-client-ca)")
+	flag.StringVar(&files.KeyFile, "tls-key", "", "Its PEM key")
 	flag.Parse()
 	ks, tb, ok := strings.Cut(*table, ".")
 	if !ok || flag.NArg() > 0 {
@@ -47,14 +52,12 @@ func main() {
 		os.Exit(2)
 	}
 	creds := insecure.NewCredentials()
-	if *useTLS {
-		creds = credentials.NewClientTLSFromCert(nil, "")
-		if *caFile != "" {
-			var err error
-			if creds, err = credentials.NewClientTLSFromFile(*caFile, ""); err != nil {
-				log.Fatal(err)
-			}
+	if *useTLS || files.CAFile != "" || files.CertFile != "" || files.KeyFile != "" {
+		conf, err := tlsConfig(&files)
+		if err != nil {
+			log.Fatal(err)
 		}
+		creds = credentials.NewTLS(conf)
 	}
 	req := &changestream.StreamRequest{Keyspace: ks, Table: tb}
 	if *latest {
@@ -100,6 +103,24 @@ func main() {
 	if err := c.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
 	}
+}
+
+// tlsConfig verifies the servers' names and certificates, and presents the
+// client's, if it has one, read again when its files change: a stream that
+// reconnects after a renewal uses the new one.
+func tlsConfig(files *tlsfiles.Files) (*tls.Config, error) {
+	cert, pool, err := files.Load()
+	if err != nil {
+		return nil, err
+	}
+	conf := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}
+	if cert != nil {
+		conf.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, _, err := files.Load()
+			return cert, err
+		}
+	}
+	return conf, nil
 }
 
 func parseRanges(s string) ([]*changestream.TokenRange, error) {
