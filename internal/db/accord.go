@@ -362,7 +362,10 @@ func (p *proxy) startAccord() error {
 		CacheBytes:         p.opts.AccordCacheBytes,
 		EpochRanges:        p.accordTableRanges,
 		DurabilityInterval: p.opts.AccordDurabilityInterval,
-		Proximity:          p.accordProximity,
+		// The transactions kept are applied again after a crash (Reapply):
+		// at least those the commit log had not synced.
+		RetainApplied: max(time.Minute, 2*d.opts.Engine.WALSyncPeriod),
+		Proximity:     p.accordProximity,
 		// A transaction of an epoch this node does not know yet waits for
 		// it: catch up with the node that knows it.
 		// The failure detector's view: a bootstrap's sync point does not
@@ -685,6 +688,15 @@ func (a accordData) Apply(_ accord.Key, _ accord.Timestamp, _ *accord.Txn, w []b
 		return err
 	}
 	return a.d.applyLocal(writes)
+}
+
+// Sync makes the writes applied so far durable (accord.Syncer): Accord
+// forgets those every replica applied, and could not apply them again.
+func (a accordData) Sync() error {
+	if a.d.wo.Sync {
+		return nil // each write is
+	}
+	return a.d.engine.SyncWAL()
 }
 
 type accordAgent struct{ d *DB }

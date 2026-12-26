@@ -651,6 +651,15 @@ func (s *store) dirty(r Range) bool {
 	return false
 }
 
+// knowsRedundant reports whether the store has redundancy bounds.
+func (s *store) knowsRedundant(bs []bound) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !slices.ContainsFunc(bs, func(b bound) bool {
+		return !slices.ContainsFunc(s.redundant, func(o bound) bool { return o.R == b.R && !o.TS.Less(b.TS) })
+	})
+}
+
 // adoptRedundant records redundancy bounds another replica of the ranges
 // has (a SetShardDurable this replica missed: the sync point applied here
 // too), and wakes the commands waiting on a transaction below them; only

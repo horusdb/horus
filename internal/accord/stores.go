@@ -592,6 +592,11 @@ func (cs *commandStores) syncPropose(r *syncReq) (*syncReply, error) {
 }
 
 func (cs *commandStores) markRedundant(id TxnID, ranges []Range) error {
+	// The sync point applied here, and what it covers before it. (The node
+	// is stores[0]'s: every store's.)
+	if err := cs.all[0].n.syncData(); err != nil {
+		return err
+	}
 	for _, s := range cs.all {
 		if err := s.markRedundant(id, ranges); err != nil {
 			return err
@@ -627,6 +632,9 @@ func (cs *commandStores) dirty(r Range) bool {
 // adoptRedundant adopts bounds in every store; it reports whether none
 // holds the transaction decided.
 func (cs *commandStores) adoptRedundant(id TxnID, bs []bound) bool {
+	if slices.ContainsFunc(cs.all, func(s *store) bool { return !s.knowsRedundant(bs) }) && cs.all[0].n.syncData() != nil {
+		return false
+	}
 	adopted := true
 	for _, s := range cs.all {
 		adopted = s.adoptRedundant(id, bs) && adopted

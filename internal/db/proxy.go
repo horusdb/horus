@@ -297,6 +297,8 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 		p.placeKey = placementKey(s)
 		p.fence.start(s.Epoch)
 	}
+	// What a crash took of Accord's writes, before anything is read here.
+	p.accord.Reapply()
 	m.Start()
 	// A restarted node also contacts the peers it knew: seeds' addresses
 	// may have changed (pods), or be down.

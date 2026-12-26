@@ -33,6 +33,24 @@ type RangeReader interface {
 	ReadRange(r Range, txn *Txn) ([]byte, error)
 }
 
+// Syncer is implemented by DataStores whose Apply returns before what it
+// wrote is durable. The journal keeps the writes, for Reapply after a
+// crash, until they are: before this node forgets transactions because every
+// replica applied them, it syncs its own (RedundantBefore's
+// LOCALLY_DURABLE_TO_DATA_STORE).
+type Syncer interface {
+	// Sync makes every write applied so far durable.
+	Sync() error
+}
+
+// syncData makes the data store's writes durable.
+func (n *Node) syncData() error {
+	if s, ok := n.cfg.Data.(Syncer); ok {
+		return s.Sync()
+	}
+	return nil
+}
+
 // Agent computes a transaction's writes and result from what it read
 // (accord.api.Update and Query); it must be deterministic.
 type Agent interface {
