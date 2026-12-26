@@ -357,7 +357,7 @@ func tableRows(d *DB) []map[string][]byte {
 				"allow_auto_snapshot":         boolV(true),
 				"bloom_filter_fp_chance":      doubleV(p.BloomFilterFPChance),
 				"caching":                     textMapV(p.Caching),
-				"cdc":                         boolV(p.CDC),
+				"cdc":                         boolV(t.CDCStorage != 0),
 				"comment":                     textV(p.Comment),
 				"compaction":                  textMapV(p.Compaction),
 				"compression":                 textMapV(p.Compression),

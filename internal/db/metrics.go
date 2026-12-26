@@ -30,6 +30,10 @@ type dbMetrics struct {
 	// repairedMismatches counts the ranges where a preview repair found
 	// replicas' repaired data different.
 	repairedMismatches prometheus.Counter
+	// changeStreams are the change streams being served, changesSent the
+	// changes sent on them.
+	changeStreams prometheus.Gauge
+	changesSent   prometheus.Counter
 }
 
 func newMetrics(d *DB) *dbMetrics {
@@ -45,7 +49,11 @@ func newMetrics(d *DB) *dbMetrics {
 		[]string{"direction", "path"})
 	m.repairedMismatches = prometheus.NewCounter(prometheus.CounterOpts{Namespace: ns, Name: "repaired_data_mismatches_total",
 		Help: "Ranges where a preview repair of repaired data found replicas that differ (RepairedDataInconsistencies): repaired data was lost, corrupted or repaired inconsistently."})
-	m.reg.MustRegister(m.latency, m.errors, m.streamed, m.repairedMismatches, &collector{d: d},
+	m.changeStreams = prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "change_streams",
+		Help: "Change streams open on this node (change data capture)."})
+	m.changesSent = prometheus.NewCounter(prometheus.CounterOpts{Namespace: ns, Name: "change_stream_changes_total",
+		Help: "Changes and copied rows sent on this node's change streams."})
+	m.reg.MustRegister(m.latency, m.errors, m.streamed, m.repairedMismatches, m.changeStreams, m.changesSent, &collector{d: d},
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }

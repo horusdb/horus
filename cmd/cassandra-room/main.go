@@ -20,7 +20,11 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 
+	"github.com/pbonard/cassandra-room/changestream"
 	"github.com/pbonard/cassandra-room/internal/cluster"
 	"github.com/pbonard/cassandra-room/internal/db"
 	"github.com/pbonard/cassandra-room/internal/manage"
@@ -68,6 +72,9 @@ func main() {
 		adminCA               = flag.String("admin-ca", "", "PEM CA the management API's clients must present a certificate from (except for GET /api/v1/health, /api/v1/ready and /metrics)")
 		_                     = flag.String("flags-file", "", "File of further flags, one per line (\"-name=value\"); the command line overrides them")
 		adminAddress          = flag.String("admin-address", "", "HTTP address of the management API (/api/v1/...: nodes, ring, repair, cleanup, decommission, snapshots...; see docs/cluster.md)")
+		changeStreamAddr      = flag.String("change-stream-addr", "", "gRPC address change streams (change data capture) are served at, on a cluster's node (docs/cdc.md); empty serves none. -client-cert, -client-key and -client-ca encrypt it as they do client connections")
+		cdcRetention          = flag.Duration("cdc-retention", 24*time.Hour, "How long the change log of a table keeps changes, set in a table when its cdc option is turned on through this node: how late a consumer may resume its stream")
+		cdcDelay              = flag.Duration("cdc-delay", 10*time.Millisecond, "How far change streams stay behind (at least): about the time messages take between the nodes of the cluster, across data centers")
 		accordCacheSize       = flag.String("accord-cache-size", "auto", "Memory Accord keeps its commands' full state in, past which finished commands are read back from its journal when needed (accord.cache_size): auto (10% of the container's memory limit), 0 (no limit), or a size such as 64MiB")
 		pprofEnabled          = flag.Bool("pprof", false, "Serve Go's runtime profiles at /debug/pprof/ on the management API (-admin-address), behind -admin-ca like the rest of it, and record mutex and block profiles")
 	)
@@ -112,7 +119,7 @@ func main() {
 	opts.DataCenter, opts.Rack = *dataCenter, *rack
 	if *listenAddress != "" {
 		opts.Cluster = &db.ClusterOptions{ListenAddress: *listenAddress, NumTokens: *numTokens, ReplaceAddress: *replaceAddress,
-			BroadcastAddress: resolveHostPort(*broadcastAddress), PreferLocal: *preferLocal}
+			BroadcastAddress: resolveHostPort(*broadcastAddress), PreferLocal: *preferLocal, CDCRetention: *cdcRetention, CDCDelay: *cdcDelay}
 		if lh, _, err := net.SplitHostPort(*listenAddress); err != nil {
 			log.Fatalf("invalid -listen-address %q: %v", *listenAddress, err)
 		} else if lip := net.ParseIP(lh); (lh == "" || lip != nil && lip.IsUnspecified()) && *broadcastAddress == "" {
@@ -178,6 +185,17 @@ func main() {
 			log.Fatal(err)
 		}
 		srv.SetTLS(cfg, *clientTLSOptional)
+	}
+
+	if *changeStreamAddr != "" {
+		if *listenAddress == "" {
+			log.Fatal("-change-stream-addr needs a cluster's node (-listen-address)")
+		}
+		gs, err := serveChangeStreams(database, *changeStreamAddr, *clientCert, *clientKey, *clientCA)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer gs.Stop()
 	}
 
 	ln, err := net.Listen("tcp", *addr)
@@ -293,6 +311,37 @@ func serveAdmin(addr string, h http.Handler, cfg *tls.Config) {
 		err = srv.ListenAndServe()
 	}
 	log.Printf("management API: %v", err)
+}
+
+// serveChangeStreams serves the database's change streams over gRPC, with TLS
+// if there is a certificate.
+func serveChangeStreams(d *db.DB, addr, certFile, keyFile, caFile string) (*grpc.Server, error) {
+	// Pings find clients that are gone behind an idle stream, and may be as
+	// frequent from clients.
+	opts := []grpc.ServerOption{
+		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 20 * time.Second}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
+	}
+	if certFile != "" {
+		cfg, err := serverTLS(certFile, keyFile, caFile, tls.RequireAndVerifyClientCert)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, grpc.Creds(credentials.NewTLS(cfg)))
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to listen for change streams on %s: %w", addr, err)
+	}
+	s := grpc.NewServer(opts...)
+	changestream.RegisterChangeStreamServer(s, d.ChangeStreams())
+	go func() {
+		if err := s.Serve(ln); err != nil {
+			log.Printf("change streams: %v", err)
+		}
+	}()
+	log.Printf("cassandra-room serving change streams on %s", ln.Addr())
+	return s, nil
 }
 
 // withFlagsFile puts the flags of the -flags-file named in args (one per

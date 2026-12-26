@@ -147,7 +147,7 @@ func TestTransactionSchemaPinned(t *testing.T) {
 	_, changed, err = s.d.pinnedSchema(txn)
 	require.NoError(t, err)
 	require.True(t, changed)
-	r, err := accordData{s.d}.Read(key, accord.Timestamp{}, txn)
+	r, err := accordData{d: s.d}.Read(key, accord.Timestamp{}, txn)
 	require.NoError(t, err)
 	require.Equal(t, accordSchemaChanged, r)
 	w, res, err = accordAgent{s.d}.Execute(txn, accord.Timestamp{Epoch: 1, HLC: 1}, map[string][]byte{"x": r})

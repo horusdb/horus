@@ -1,0 +1,135 @@
+package changestream
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+// ProtocolVersion is the version of the protocol of this package.
+const ProtocolVersion = 1
+
+// Consumer reads a table's change stream for as long as it can: when the
+// stream breaks (its node stops, or the network does), it goes on from the
+// last response handled on another node.
+type Consumer struct {
+	// Addrs are the nodes' change stream addresses (-change-stream-addr).
+	Addrs []string
+	// Dial are the options of the connections: their transport credentials
+	// at least.
+	Dial []grpc.DialOption
+	// User and Password log in, on clusters with authentication.
+	User, Password string
+	// Request is the stream: its keyspace and table, where it begins, and
+	// its ranges. Run advances its Position.
+	Request *StreamRequest
+	// Handle handles a response, whose changes schema describes. When it
+	// returns nil the changes are done with: the stream goes on from the
+	// response's position, which it saves if the consumer is to survive its
+	// own restarts. Its error ends Run.
+	Handle func(schema *Schema, r *StreamResponse) error
+	// Broken, if set, is told each time the stream broke, with what the
+	// next attempt goes on after.
+	Broken func(addr string, err error)
+}
+
+// handleError is an error of the Consumer's own Handle.
+type handleError struct{ error }
+
+func (e handleError) Unwrap() error { return e.error }
+
+// Run consumes the stream until ctx is done, Handle fails, or the server
+// refuses it for a reason that trying again does not change: the position
+// is too old (codes.OutOfRange) or of a table truncated since
+// (codes.FailedPrecondition), among others.
+func (c *Consumer) Run(ctx context.Context) error {
+	if len(c.Addrs) == 0 {
+		return errors.New("changestream: no address")
+	}
+	const minWait, maxWait = 50 * time.Millisecond, 5 * time.Second
+	wait := minWait
+	for i := rand.IntN(len(c.Addrs)); ; i++ {
+		addr := c.Addrs[i%len(c.Addrs)]
+		progress, err := c.stream(ctx, addr)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var h handleError
+		if errors.As(err, &h) {
+			return h.error
+		}
+		switch status.Code(err) {
+		case codes.InvalidArgument, codes.NotFound, codes.FailedPrecondition, codes.OutOfRange, codes.Unimplemented,
+			codes.Unauthenticated, codes.PermissionDenied:
+			return err
+		}
+		if c.Broken != nil {
+			c.Broken(addr, err)
+		}
+		if progress {
+			wait = minWait
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+		if i%len(c.Addrs) == len(c.Addrs)-1 {
+			wait = min(2*wait, maxWait) // every node was tried
+		}
+	}
+}
+
+// stream consumes the stream of one node until it breaks, and reports
+// whether anything came.
+func (c *Consumer) stream(ctx context.Context, addr string) (progress bool, err error) {
+	opts := append([]grpc.DialOption{
+		// A node that vanished without closing the connection is found out.
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 15 * time.Second, Timeout: 10 * time.Second}),
+		// A response may hold one huge partition's row, before and after.
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(256 << 20)),
+	}, c.Dial...)
+	cc, err := grpc.NewClient(addr, opts...)
+	if err != nil {
+		return false, err
+	}
+	defer cc.Close()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if c.User != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, "authorization",
+			"Basic "+base64.StdEncoding.EncodeToString([]byte(c.User+":"+c.Password)))
+	}
+	c.Request.ProtocolVersion = ProtocolVersion
+	s, err := NewChangeStreamClient(cc).Stream(ctx, c.Request)
+	if err != nil {
+		return false, err
+	}
+	var schema *Schema
+	for {
+		r, err := s.Recv()
+		if err != nil {
+			return progress, err
+		}
+		if r.Schema != nil {
+			schema = r.Schema
+		}
+		if schema == nil || len(r.Position) == 0 {
+			return progress, fmt.Errorf("changestream: %s sent changes without a schema or position", addr)
+		}
+		if err := c.Handle(schema, r); err != nil {
+			return progress, handleError{err}
+		}
+		c.Request.Position = r.Position
+		progress = true
+	}
+}

@@ -8,7 +8,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/cassandra-room ./c
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/cassandra-room /usr/local/bin/cassandra-room
-# CQL, internode, management API
-EXPOSE 9042 7000 7199
+# CQL, internode, management API, change streams (-change-stream-addr)
+EXPOSE 9042 7000 7199 9142
 VOLUME /var/lib/cassandra-room
 ENTRYPOINT ["/usr/local/bin/cassandra-room", "-data-dir=/var/lib/cassandra-room"]

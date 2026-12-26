@@ -470,6 +470,7 @@ const (
 	mBootstrapped  msgType = "SetBootstrapped"
 	mGetSynced     msgType = "GetSyncedEpoch"
 	mDecideHLC     msgType = "DecideUniqueHlc"
+	mWatermark     msgType = "Watermark"
 )
 
 type envelope struct {
@@ -669,6 +670,9 @@ type ephemeralReq struct {
 	Ranges []Range `json:",omitempty"`
 	Deps   Deps
 	Txn    *Txn
+	// bootstrapped: a dependency from before this node received the data of
+	// its range counts as applied (a watermark; never sent).
+	bootstrapped bool
 }
 
 type ephemeralReply struct {
@@ -823,6 +827,14 @@ func (n *Node) handle(ctx context.Context, from NodeID, payload []byte) ([]byte,
 		if err = json.Unmarshal(env.B, &r); err == nil {
 			err = n.s.setBootstrapped(r.Points)
 		}
+	case mWatermark:
+		var r watermarkReq
+		if err = json.Unmarshal(env.B, &r); err == nil {
+			if err = n.awaitEpochFrom(ctx, from, r.At.Epoch); err != nil {
+				break
+			}
+			reply, err = n.s.watermark(&r)
+		}
 	case mMajority:
 		var r syncReq
 		if err = json.Unmarshal(env.B, &r); err == nil {
@@ -952,6 +964,8 @@ type metrics struct {
 	// replicaExecuted counts the transactions this node coordinated whose
 	// replicas executed them; executedHere those this replica executed.
 	replicaExecuted, executedHere atomic.Int64
+	// watermarks counts those this node took (watermark.go).
+	watermarks atomic.Int64
 	// lateOwned counts transactions applied here without a key this node
 	// owned at the epoch they executed at (an invariant: always 0).
 	lateOwned atomic.Int64
@@ -986,7 +1000,9 @@ type Stats struct {
 	// LateOwned counts transactions applied without a key this node owned
 	// at the epoch they executed at: their writes there are lost (always 0
 	// unless a bug).
-	LateOwned          int64
+	LateOwned int64
+	// Watermarks counts the watermarks this node took, for change streams.
+	Watermarks         int64
 	Epoch, SyncedEpoch int64
 }
 
@@ -998,7 +1014,7 @@ func (n *Node) Stats() Stats {
 		RangeReads: m.rangeReads.Load(), SyncPoints: m.syncPoints.Load(), DurabilityRounds: m.durableRounds.Load(), MajorityRounds: m.majorityRounds.Load(), PersistShed: m.persistShed.Load(),
 		Preempted: m.preempted.Load(), Stale: m.stale.Load(), Timeouts: m.timeouts.Load(), EpochSyncs: m.epochSyncs.Load(), JournalErrors: m.journalErrors.Load(), LateOwned: m.lateOwned.Load(),
 		ReplicaExecuted: m.replicaExecuted.Load(), ExecutedHere: m.executedHere.Load(), Shrunk: m.shrunk.Load(), Reloaded: m.reloaded.Load(),
-		Epoch: n.epoch(), SyncedEpoch: n.synced.Load()}
+		Watermarks: m.watermarks.Load(), Epoch: n.epoch(), SyncedEpoch: n.synced.Load()}
 	// Commands are counted once; bounds are kept by every store (the
 	// largest count).
 	n.s.lockAll()

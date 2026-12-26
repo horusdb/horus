@@ -123,11 +123,16 @@ func tableFingerprint(t *Table) uint64 {
 	for _, c := range t.AllColumns() {
 		fmt.Fprintf(h, "|%s:%s:%d:%d:%d:%t", c.Name, c.Type, c.Kind, c.Position, c.ID, c.Desc)
 	}
+	if t.CDCStorage != 0 {
+		// Capturing changes to one log or another is another execution.
+		fmt.Fprintf(h, "|cdc:%d:%d", t.CDCStorage, t.CDCRetention)
+	}
 	return h.Sum64()
 }
 
-// pin records the schema a transaction over these tables is made with.
-func (d *DB) pin(u *accordUpdate, storages ...lsm.TableID) {
+// pin records the schema a transaction over these tables is made with, and
+// returns it.
+func (d *DB) pin(u *accordUpdate, storages ...lsm.TableID) *Schema {
 	s := d.schema.Load()
 	u.SchemaEpoch = s.Epoch
 	for _, id := range storages {
@@ -138,17 +143,18 @@ func (d *DB) pin(u *accordUpdate, storages ...lsm.TableID) {
 			u.Tables[strconv.FormatUint(uint64(id), 10)] = tableFingerprint(t)
 		}
 	}
+	return s
 }
 
 // pinKeys pins the schema of the tables of keys.
-func (d *DB) pinKeys(u *accordUpdate, keys []accord.Key) {
+func (d *DB) pinKeys(u *accordUpdate, keys []accord.Key) *Schema {
 	var ids []lsm.TableID
 	for _, k := range keys {
 		if id, _, err := splitAccordKey(k); err == nil && !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}
 	}
-	d.pin(u, ids...)
+	return d.pin(u, ids...)
 }
 
 // schemaHistory keeps the latest metadata snapshots, and the addresses
@@ -353,7 +359,7 @@ func (p *proxy) startAccord() error {
 		ID:        p.accordSelf(),
 		Now:       d.opts.Now,
 		Transport: accordTransport{p},
-		Data:      accordData{d},
+		Data:      accordData{d: d, cdc: p.cdc},
 		Agent:     accordAgent{d},
 		Journal:   journal,
 		// Durability rounds (RedundantBefore) and nearest-first reads.
@@ -623,15 +629,31 @@ func (d *DB) accordMods(sc *Schema, txn *accord.Txn) ([]boundModification, *acco
 	return mods, &u, nil
 }
 
-type accordData struct{ d *DB }
+type accordData struct {
+	d *DB
+	// cdc is told of the changes applied. (Not reached through d.proxy: the
+	// journal's transactions apply before that is set.)
+	cdc *cdcHub
+}
 
-// Read reads, from this replica's data, the current row of each
-// conditional statement on the partition.
-func (a accordData) Read(k accord.Key, _ accord.Timestamp, txn *accord.Txn) ([]byte, error) {
+// Read reads, from this replica's data, what a transaction needs of a
+// partition: its statements' reads and, of a table that captures its
+// changes, the rows it may change as they are before it (cdc.go).
+func (a accordData) Read(k accord.Key, at accord.Timestamp, txn *accord.Txn) ([]byte, error) {
 	sc, changed, err := a.d.pinnedSchema(txn)
 	if err != nil || changed {
 		return accordSchemaChanged, err
 	}
+	out, err := a.read(sc, k, txn)
+	if t := capturing(sc, txn, k); err == nil && t != nil {
+		return a.d.readImages(sc, t, txn, k, at, out)
+	}
+	return out, err
+}
+
+// read reads the rows of a transaction's statements on a partition: of each
+// conditional one, the current row.
+func (a accordData) read(sc *Schema, k accord.Key, txn *accord.Txn) ([]byte, error) {
 	var mode struct{ Mode string }
 	if err := json.Unmarshal(txn.Update, &mode); err != nil {
 		return nil, err
@@ -682,12 +704,19 @@ func (a accordData) Read(k accord.Key, _ accord.Timestamp, txn *accord.Txn) ([]b
 }
 
 // Apply applies a transaction's writes to this replica.
-func (a accordData) Apply(_ accord.Key, _ accord.Timestamp, _ *accord.Txn, w []byte) error {
+func (a accordData) Apply(k accord.Key, _ accord.Timestamp, _ *accord.Txn, w []byte) error {
 	writes, err := decodeWrites(w)
 	if err != nil {
 		return err
 	}
-	return a.d.applyLocal(writes)
+	writes, captured := a.d.capturedWrites(k, writes)
+	if err := a.d.applyLocal(writes); err != nil {
+		return err
+	}
+	if captured && a.cdc != nil {
+		a.cdc.applied(k)
+	}
+	return nil
 }
 
 // Sync makes the writes applied so far durable (accord.Syncer): Accord
@@ -701,8 +730,6 @@ func (a accordData) Sync() error {
 
 type accordAgent struct{ d *DB }
 
-// Execute checks the conditions against the rows read and computes the
-// writes, timestamped with the execution timestamp.
 // ExecuteAtReplica computes a plain write's mutations on a replica
 // (replica-side execution). Only with the schema the transaction was made
 // with: a replica without it fetches the outcome another computed.
@@ -710,6 +737,10 @@ func (a accordAgent) ExecuteAtReplica(txn *accord.Txn, executeAt accord.Timestam
 	sc, changed, err := a.d.pinnedSchema(txn)
 	if err != nil || changed {
 		return nil, nil, false, err
+	}
+	// Capturing the changes takes the rows before them, which it reads.
+	if slices.ContainsFunc(txn.Keys, func(k accord.Key) bool { return capturing(sc, txn, k) != nil }) || a.d.cdcSuperseded(sc, txn, executeAt.Epoch) {
+		return nil, nil, false, nil
 	}
 	// Not one each replica would compute differently (as prepared here: the
 	// coordinator only marks blind those that are not).
@@ -726,6 +757,9 @@ func (a accordAgent) ExecuteAtReplica(txn *accord.Txn, executeAt accord.Timestam
 	return w, res, err == nil, err
 }
 
+// Execute checks the conditions against the rows read and computes the
+// writes, timestamped with the execution timestamp, and the changes they
+// make to the tables that capture theirs.
 func (a accordAgent) Execute(txn *accord.Txn, executeAt accord.Timestamp, reads map[string][]byte) (accord.Writes, []byte, error) {
 	// The outcome is decided from the reads: a replica whose table changed
 	// read nothing, and the transaction writes nothing.
@@ -741,6 +775,24 @@ func (a accordAgent) Execute(txn *accord.Txn, executeAt accord.Timestamp, reads 
 	if changed {
 		return accord.Writes{}, accordSchemaChanged, nil
 	}
+	if a.d.cdcSuperseded(sc, txn, executeAt.Epoch) {
+		return accord.Writes{}, accordCDCChanged, nil
+	}
+	reads, images, err := splitImages(sc, txn, reads)
+	switch {
+	case errors.Is(err, errTooManyChanges):
+		return accord.Writes{}, accordTooManyChanges, nil
+	case err != nil:
+		return nil, nil, err
+	}
+	writes, result, err := a.execute(sc, txn, executeAt, reads)
+	if err == nil && len(images) > 0 {
+		err = captureChanges(sc, txn, executeAt, images, writes)
+	}
+	return writes, result, err
+}
+
+func (a accordAgent) execute(sc *Schema, txn *accord.Txn, executeAt accord.Timestamp, reads map[string][]byte) (accord.Writes, []byte, error) {
 	var mode struct{ Mode string }
 	if err := json.Unmarshal(txn.Update, &mode); err != nil {
 		return nil, nil, err
@@ -927,7 +979,19 @@ func (p *proxy) accordCoordinate(u *accordUpdate, keys []accord.Key, kind accord
 	if err := p.accordAvailable(keys); err != nil {
 		return nil, err
 	}
-	p.d.pinKeys(u, keys)
+	for try := 0; ; try++ {
+		sc := p.d.pinKeys(u, keys)
+		if slices.ContainsFunc(keys, func(k accord.Key) bool { return cdcTableOf(sc, k) != nil }) {
+			u.blind = false // capturing its changes reads
+		}
+		out, err := p.accordCoordinateOnce(u, keys, kind)
+		if err != nil || try == cdcTries || !bytes.Equal(out, accordCDCChanged) {
+			return cdcOutcome(out, err)
+		}
+	}
+}
+
+func (p *proxy) accordCoordinateOnce(u *accordUpdate, keys []accord.Key, kind accord.Kind) ([]byte, error) {
 	b, err := json.Marshal(u)
 	if err != nil {
 		return nil, err
@@ -1019,25 +1083,34 @@ func (p *proxy) accordCAS(mods []boundModification, t *Table, pk []byte) (messag
 		}
 		u.Stmts = append(u.Stmts, st)
 	}
-	p.d.pin(&u, t.Storage)
-	b, err := json.Marshal(u)
-	if err != nil {
-		return nil, err
-	}
 	key := accordKey(t.Storage, pk)
 	if err := p.accordAvailable([]accord.Key{key}); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*p.opts.WriteTimeout)
-	defer cancel()
-	out, err := p.accord.Coordinate(ctx, &accord.Txn{Kind: accord.Write, Keys: []accord.Key{key}, Update: b})
-	switch {
-	case errors.Is(err, accord.ErrTimeout), errors.Is(err, accord.ErrInvalidated):
-		return nil, &timeoutError{write: true, cas: true, cl: primitive.ConsistencyLevelSerial}
-	case err != nil:
+	var out []byte
+	for try := 0; ; try++ {
+		p.d.pin(&u, t.Storage)
+		b, err := json.Marshal(u)
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*p.opts.WriteTimeout)
+		out, err = p.accord.Coordinate(ctx, &accord.Txn{Kind: accord.Write, Keys: []accord.Key{key}, Update: b})
+		cancel()
+		switch {
+		case errors.Is(err, accord.ErrTimeout), errors.Is(err, accord.ErrInvalidated):
+			return nil, &timeoutError{write: true, cas: true, cl: primitive.ConsistencyLevelSerial}
+		case err != nil:
+			return nil, err
+		case bytes.Equal(out, accordSchemaChanged):
+			return nil, errAccordSchemaChanged
+		}
+		if try == cdcTries || !bytes.Equal(out, accordCDCChanged) {
+			break
+		}
+	}
+	if _, err := cdcOutcome(out, nil); err != nil {
 		return nil, err
-	case bytes.Equal(out, accordSchemaChanged):
-		return nil, errAccordSchemaChanged
 	}
 	var res accordResult
 	if err := json.Unmarshal(out, &res); err != nil {
@@ -1263,7 +1336,7 @@ func accordStatRows(d *DB) []map[string][]byte {
 	}{
 		{"fast_path", st.FastPath}, {"medium_path", st.MediumPath}, {"slow_path", st.SlowPath},
 		{"recoveries", st.Recoveries}, {"invalidations", st.Invalidations}, {"ephemeral_reads", st.EphemeralReads},
-		{"range_reads", st.RangeReads}, {"sync_points", st.SyncPoints}, {"durability_rounds", st.DurabilityRounds},
+		{"range_reads", st.RangeReads}, {"sync_points", st.SyncPoints}, {"watermarks", st.Watermarks}, {"durability_rounds", st.DurabilityRounds},
 		{"preempted", st.Preempted}, {"stale_epoch_or_barrier", st.Stale}, {"timeouts", st.Timeouts},
 		{"majority_rounds", st.MajorityRounds}, {"journal_errors", st.JournalErrors},
 		{"replica_executed", st.ReplicaExecuted}, {"executed_here", st.ExecutedHere}, {"persist_shed", st.PersistShed},

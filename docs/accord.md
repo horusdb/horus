@@ -616,6 +616,11 @@ journal when needed (`AccordCommandStore.loadCommand`).
     retried at every tick they piled up by the thousand an hour.
   - **Forgetting:** below the bound, applied and invalidated records are
     forgotten (with their journal records).
+  - **Crashes** (`reapply.go`): the commit log is synced every 10 seconds
+    by default, so a crash loses the last writes of the tables, though the
+    journal says they applied. A node applies the writes its journal has
+    again before it starts, and syncs its commit log before it adopts a
+    bound, which has it forget them.
   - **Late messages:** a late message about a forgotten transaction is
     refused (PreAccept, Accept), and its recovery reports it durable.
   - **Unknown dependencies:** below the bound they count as applied.

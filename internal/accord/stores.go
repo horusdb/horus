@@ -794,7 +794,7 @@ func (cs *commandStores) compactJournal() {
 			s.reloadLocked(c) // the journal is rewritten from these
 			all = append(all, &c.Command)
 		}
-		for _, rec := range []*Command{s.bootstrapRec, s.syncedRec} {
+		for _, rec := range []*Command{s.bootstrapRec, s.syncedRec, s.watermarkRec} {
 			if rec != nil {
 				all = append(all, rec)
 			}

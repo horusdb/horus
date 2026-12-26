@@ -146,6 +146,9 @@ func (s *ddlStmt) plan(e *execCtx, next *Schema) (res message.Message, changed b
 		// old replication is checked before the keyspace is replaced.
 		moved := !maps.Equal(k.Replication, nk.Replication)
 		if moved {
+			if err := cdcReplicationConflict(k); err != nil {
+				return nil, false, err
+			}
 			if err := replicationChangeConflict(next, st.Keyspace); err != nil {
 				return nil, false, err
 			}
@@ -191,6 +194,9 @@ func (s *ddlStmt) plan(e *execCtx, next *Schema) (res message.Message, changed b
 		}
 		copy(t.ID[:], newTimeUUID(e.now))
 		t.Storage = next.newStorageID()
+		if err := e.d.planCDC(next, nil, t, st.Properties); err != nil {
+			return nil, false, err
+		}
 		next.Keyspaces[ksName].Tables[st.Table] = t
 		res = schemaChange(primitive.SchemaChangeTypeCreated, ksName, st.Table)
 	case *cql.AlterTable:
@@ -211,6 +217,9 @@ func (s *ddlStmt) plan(e *execCtx, next *Schema) (res message.Message, changed b
 		}
 		if nt == nil {
 			return &message.VoidResult{}, false, nil
+		}
+		if err := e.d.planCDC(next, t, nt, st.Properties); err != nil {
+			return nil, false, err
 		}
 		next.Keyspaces[ksName].Tables[st.Table] = nt
 		res = schemaChange(primitive.SchemaChangeTypeUpdated, ksName, st.Table)
@@ -240,6 +249,9 @@ func (s *ddlStmt) plan(e *execCtx, next *Schema) (res message.Message, changed b
 		// Truncation switches the table to new, empty storage.
 		nt := *t
 		nt.Storage = next.newStorageID()
+		if nt.CDCStorage != 0 {
+			nt.CDCStorage = next.newStorageID()
+		}
 		nt.index()
 		next.Keyspaces[ksName].Tables[st.Table] = &nt
 		res = &message.VoidResult{}
@@ -530,4 +542,9 @@ func (s *Schema) newStorageID() lsm.TableID {
 }
 
 // storageIDs are the storage tables of a table.
-func (t *Table) storageIDs() []lsm.TableID { return []lsm.TableID{t.Storage} }
+func (t *Table) storageIDs() []lsm.TableID {
+	if t.CDCStorage != 0 {
+		return []lsm.TableID{t.Storage, t.CDCStorage}
+	}
+	return []lsm.TableID{t.Storage}
+}

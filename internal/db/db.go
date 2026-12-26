@@ -250,6 +250,9 @@ func (d *DB) engineTableOptions(id lsm.TableID) lsm.TableOptions {
 		if s == nil {
 			continue
 		}
+		if t, ok := s.byCDC[id]; ok {
+			return cdcLogOptions(t)
+		}
 		if t, ok := s.byStorage[id]; ok {
 			o, err := compactionOptions(t.Params.Compaction, t.Params.GCGraceSeconds)
 			if err == nil {

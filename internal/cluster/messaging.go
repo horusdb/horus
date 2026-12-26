@@ -48,12 +48,14 @@ const (
 	// VerbReadRangeReverse reads a key range from its end down (reversed
 	// queries).
 	VerbReadRangeReverse
+	// VerbCDC reads, and moves, change logs (change data capture).
+	VerbCDC
 	numVerbs
 )
 
 var verbNames = [numVerbs]string{"", "GOSSIP", "MUTATION", "READ_ROW", "READ_RANGE", "REPAIR", "PING", "PING_REQ", "BROADCAST",
 	"PAXOS_PREPARE", "PAXOS_ACCEPT", "METADATA_FETCH", "METADATA_PUSH", "STREAM_PUSH", "READ_DIGEST", "COUNTER_MUTATION",
-	"STREAM_FILE", "METADATA_SYNC", "ACCORD", "READ_RANGE_REVERSE"}
+	"STREAM_FILE", "METADATA_SYNC", "ACCORD", "READ_RANGE_REVERSE", "CDC"}
 
 // String names a verb.
 func (v Verb) String() string {
@@ -212,7 +214,7 @@ func classOf(v Verb, size int) int {
 	switch {
 	case size > largeMessage:
 		return classLarge
-	case v == VerbStreamPush || v == VerbStreamFile || v == VerbReadRange || v == VerbReadRangeReverse || v == VerbRepair:
+	case v == VerbStreamPush || v == VerbStreamFile || v == VerbReadRange || v == VerbReadRangeReverse || v == VerbRepair || v == VerbCDC:
 		return classLarge
 	case v == VerbGossip || v == VerbPing || v == VerbPingReq || v == VerbBroadcast ||
 		v == VerbPaxosPrepare || v == VerbPaxosAccept || v == VerbMetadataFetch || v == VerbMetadataPush ||
@@ -231,10 +233,11 @@ const (
 	stageStreaming
 	stageAntiEntropy
 	stageAccord
+	stageCDC
 	numStages
 )
 
-var stageWorkers = [numStages]int{stageRead: 64, stageMutation: 64, stageGossip: 16, stageMetadata: 8, stageStreaming: 4, stageAntiEntropy: 32, stageAccord: 128}
+var stageWorkers = [numStages]int{stageRead: 64, stageMutation: 64, stageGossip: 16, stageMetadata: 8, stageStreaming: 4, stageAntiEntropy: 32, stageAccord: 128, stageCDC: 1024}
 
 func stageOf(v Verb) int {
 	switch v {
@@ -249,6 +252,9 @@ func stageOf(v Verb) int {
 	case VerbAccord:
 		// Accord requests may wait for dependencies to apply.
 		return stageAccord
+	case VerbCDC:
+		// A poll holds its worker until there are changes to send.
+		return stageCDC
 	case VerbMetadataSync:
 		// It fetches from another node's metadata stage: not from its own.
 		return stageAntiEntropy
@@ -395,7 +401,7 @@ type StageStat struct {
 	Dropped       uint64
 }
 
-var stageNames = [numStages]string{"ReadStage", "MutationStage", "GossipStage", "MetadataStage", "StreamingStage", "AntiEntropyStage", "AccordStage"}
+var stageNames = [numStages]string{"ReadStage", "MutationStage", "GossipStage", "MetadataStage", "StreamingStage", "AntiEntropyStage", "AccordStage", "CDCStage"}
 
 // Stages returns the stages' activity.
 func (m *Messaging) Stages() []StageStat {

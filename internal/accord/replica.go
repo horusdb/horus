@@ -178,6 +178,10 @@ type store struct {
 	// with a lower id is refused there. redundant are the bounds below
 	// which every transaction is durable or never commits.
 	barriers, redundant []bound
+	// watermarks are the barriers of watermarks (also in barriers), and
+	// watermarkRec their journal record.
+	watermarks   []bound
+	watermarkRec *Command
 	// majority are bounds below which every transaction applied at a
 	// majority of the replicas (or never commits): not kept across restarts.
 	majority []bound
@@ -1187,6 +1191,15 @@ func (s *store) replayOneLocked(saved *Command, now time.Time) {
 		}
 		return
 	}
+	if saved.ID == watermarkRecordID {
+		s.watermarkRec = saved
+		s.watermarks = slices.Clone(saved.Bounds)
+		for _, b := range saved.Bounds {
+			s.barriers = addBound(s.barriers, b.R, b.TS)
+			s.n.clock.Observe(b.TS.HLC)
+		}
+		return
+	}
 	if saved.SyncedEpoch > 0 {
 		s.syncedRec = saved
 		s.n.synced.Store(max(s.n.synced.Load(), saved.SyncedEpoch))
@@ -1326,6 +1339,9 @@ func (s *store) ephemeralWait(ctx context.Context, r *ephemeralReq) *ephemeralRe
 					continue // forgotten: durable
 				}
 				if c.Status < PreAccepted && id.Timestamp.Less(boundFor(s.bootstrapped, k)) {
+					if r.bootstrapped {
+						continue // its writes came with the data
+					}
 					// From before this node joined: another replica reads.
 					s.missingLocked([]TxnID{id}, []Key{k}, nil)
 					s.mu.Unlock()
