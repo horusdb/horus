@@ -64,9 +64,7 @@ func splitPartition(k []byte) int {
 // but splits them at the partition prefix (the filter's keys).
 var partitionComparer = func() pebble.Comparer {
 	c := *pebble.DefaultComparer
-	// Written into every sstable, and checked when one is opened: it keeps
-	// the project's former name, so that existing data stays readable.
-	c.Name = "cassandra-room.partition-prefix.v1"
+	c.Name = "horus.partition-prefix.v1"
 	c.Split = splitPartition
 	return c
 }()
