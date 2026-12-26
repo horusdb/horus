@@ -113,6 +113,9 @@ type DB struct {
 	// cluster's coordinator.
 	store storage
 	proxy *proxy
+	// identity is what this node tells its peers of its cluster, and
+	// checks theirs against; nil without a cluster.
+	identity *cluster.Identity
 	// metaLog holds the recent entries of the metadata log, in a
 	// cluster (guarded by ddlMu).
 	metaLog []cluster.Entry
@@ -125,6 +128,9 @@ type localState struct {
 	NextStorageID uint64 `json:",omitempty"`
 	Bootstrapped  bool
 	Tokens        []int64 `json:",omitempty"`
+	// ClusterID is the id of the cluster this node is in (see clusterID),
+	// kept from when it joined.
+	ClusterID string `json:",omitempty"`
 }
 
 // schemaFile is the durable form of the schema.

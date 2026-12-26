@@ -95,6 +95,9 @@ type Engine struct {
 		anticompactions              atomic.Int64
 	}
 
+	// logs are the batches' log records (Batch.Log), in the WAL segments.
+	logs *logStore
+
 	// The periodic WAL syncer (WALSyncPeriod).
 	syncStop, syncDone chan struct{}
 }
@@ -102,6 +105,8 @@ type Engine struct {
 type walSegment struct {
 	num  uint64
 	size int64 // final size; the current segment's size is in mu.wal
+	// kept: it is linked elsewhere for its log records, so it is not reused.
+	kept bool
 }
 
 type flushJob struct {
@@ -157,6 +162,7 @@ func Open(dir string, opts *Options) (*Engine, error) {
 	if err := e.recover(); err != nil {
 		return fail(err)
 	}
+	e.logs.indexAll()
 	e.mu.Lock()
 	e.maybeScheduleCompactionsLocked()
 	e.mu.Unlock()
@@ -237,6 +243,12 @@ func (e *Engine) recover() error {
 		}
 	}
 	slices.Sort(wals)
+	if e.logs, err = openLogStore(e.fs, e.fs.PathJoin(e.dir, logDirName)); err != nil {
+		return err
+	}
+	for _, g := range e.logs.segs {
+		bump(g.num)
+	}
 	tableDirs, err := e.fs.List(e.tablesDir)
 	if err != nil {
 		return err
@@ -266,6 +278,7 @@ func (e *Engine) recover() error {
 	recovered := map[TableID]*memTable{}
 	var scratch atomic.Int64
 	for _, num := range wals {
+		logs := false
 		err := replayWAL(e.fs, e.fs.PathJoin(e.dir, walFileName(num)), num, func(data []byte) error {
 			if len(data) == 0 {
 				return nil // a periodic sync marker
@@ -283,6 +296,10 @@ func (e *Engine) recover() error {
 					break
 				}
 				lastSeq = max(lastSeq, seq)
+				if ent.kind == pebble.InternalKeyKindLogData {
+					logs = true
+					continue
+				}
 				t := e.mu.tables[ent.table]
 				if t == nil || seq <= t.flushedSeq {
 					continue
@@ -298,6 +315,22 @@ func (e *Engine) recover() error {
 		})
 		if err != nil {
 			return err
+		}
+		if logs && !e.logs.has(num) {
+			// What was read may not have been synced before the crash.
+			f, err := e.fs.Open(e.fs.PathJoin(e.dir, walFileName(num)))
+			if err != nil {
+				return err
+			}
+			if err := errors.Join(f.Sync(), f.Close()); err != nil {
+				return err
+			}
+			if err := e.logs.link(e.dir, num); err != nil {
+				return err
+			}
+			if err := e.logs.open(num); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -619,6 +652,10 @@ func (e *Engine) Apply(b *Batch, wo *WriteOptions) error {
 		if !ok {
 			break
 		}
+		if ent.kind == pebble.InternalKeyKindLogData {
+			e.logs.add(ent, s)
+			continue
+		}
 		for _, tg := range targets {
 			if tg.id == ent.table {
 				tg.mem.add(ent.key, makeTrailer(s, ent.kind), ent.value)
@@ -843,6 +880,16 @@ func (e *Engine) rotateWALLocked() error {
 			return e.mu.bgErr
 		}
 	}
+	if e.logs.holds() {
+		// Before anything may delete it.
+		seg := &e.mu.walSegs[len(e.mu.walSegs)-1]
+		if err := e.logs.link(e.dir, seg.num); err != nil {
+			e.setBackgroundErrorLocked(fmt.Errorf("lsm: keeping WAL: %w", err))
+			return e.mu.bgErr
+		}
+		seg.kept = true
+		e.logs.rotate(seg.num, closed)
+	}
 	e.closedWALBytes.Add(closed)
 	e.mu.walSegs = append(e.mu.walSegs, walSegment{num: num})
 	e.mu.wal = wal
@@ -857,6 +904,14 @@ func (e *Engine) rotateLocked(t *Table) {
 		return
 	}
 	im := &immMemTable{mem: t.mem, boundary: e.lastSeq}
+	if e.logs.holds() {
+		// (Those of older segments were synced when these were closed.)
+		im.logged = &pendingSync{}
+		if err := e.mu.wal.add(nil, im.logged); err != nil {
+			e.setBackgroundErrorLocked(fmt.Errorf("lsm: WAL sync failed: %w", err))
+			return
+		}
+	}
 	t.imm = append(t.imm, im)
 	t.mem = newMemTable(&e.memUsed)
 	e.immBytes.Add(im.mem.approximateSize())
@@ -925,6 +980,11 @@ func (e *Engine) flushOne() error {
 	job := e.mu.flushQueue[0]
 	t, im := job.t, job.imm
 	e.mu.Unlock()
+	if im.logged != nil {
+		if err := im.logged.wait(); err != nil {
+			return err
+		}
+	}
 
 	alloc := func() uint64 {
 		e.mu.Lock()
@@ -1057,7 +1117,7 @@ const walRecycleLimit = 2
 // and deletes any left over.
 func (e *Engine) deleteObsoleteWALLocked(minWAL uint64) {
 	for len(e.mu.walSegs) > 1 && e.mu.walSegs[0].num < minWAL {
-		if len(e.mu.recycledWAL) < walRecycleLimit && e.opts.WALArchiveDir == "" {
+		if len(e.mu.recycledWAL) < walRecycleLimit && e.opts.WALArchiveDir == "" && !e.mu.walSegs[0].kept {
 			e.mu.recycledWAL = append(e.mu.recycledWAL, e.mu.walSegs[0].num)
 		} else {
 			_ = e.fs.Remove(e.fs.PathJoin(e.dir, walFileName(e.mu.walSegs[0].num)))
@@ -1118,6 +1178,7 @@ func (e *Engine) Close() error {
 	e.manifestMu.Unlock()
 	e.flushWG.Wait()
 	e.compactWG.Wait()
+	e.logs.close()
 	e.manifestMu.Lock()
 
 	e.mu.Lock()

@@ -192,6 +192,8 @@ type execCtx struct {
 	tokenBounds *[2]int64
 	// txnRefs are the LET rows of a transaction being evaluated.
 	txnRefs map[string]map[string][]byte
+	// usedRef is set when a term takes its value from a LET row.
+	usedRef bool
 	// trace records the request's events, if traced.
 	trace *Trace
 }

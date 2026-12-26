@@ -57,6 +57,7 @@ type refTerm struct {
 }
 
 func (r *refTerm) bind(e *execCtx) ([]byte, valState, error) {
+	e.usedRef = true
 	row := e.txnRefs[r.tuple]
 	if row == nil || row[r.column] == nil {
 		return nil, vNull, nil

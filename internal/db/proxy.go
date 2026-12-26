@@ -72,6 +72,18 @@ type ClusterOptions struct {
 	MaxHintWindow time.Duration
 	HintThrottle  int64
 	DisableHints  bool
+	// CDCRetention is how long the commit log keeps a table's changes (24 h by
+	// default), recorded in a table when its cdc option is turned on there:
+	// how late a consumer may resume.
+	CDCRetention time.Duration
+	// CDCHeartbeat is how often a change stream's position moves on when
+	// nothing changes (5 s by default).
+	CDCHeartbeat time.Duration
+	// CDCDelay is how old the watermarks of change streams are when they are
+	// taken (10 ms by default): about the time messages take between the
+	// nodes, as replicas refuse a transaction older than one they saw, and
+	// it is coordinated again.
+	CDCDelay time.Duration
 	// Messaging configures internode encryption and compression.
 	Messaging cluster.MessagingOptions
 	// Membership tunes failure detection and gossip (memberlist's LAN
@@ -112,7 +124,9 @@ type proxy struct {
 	accord *accord.Node
 	// accordJournal is closed after the node stops.
 	accordJournal *accord.SegmentJournal
-	lats          sync.Map // lsm.TableID -> *readLatency, for speculative retry
+	// cdc is what the node serves of the tables' CDC logs.
+	cdc  *cdcHub
+	lats sync.Map // lsm.TableID -> *readLatency, for speculative retry
 	// initialCMS are the metadata service's members before the metadata
 	// records any.
 	initialCMS []string
@@ -202,6 +216,15 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	if o.MaxHintWindow <= 0 {
 		o.MaxHintWindow = 3 * time.Hour
 	}
+	if o.CDCRetention <= 0 {
+		o.CDCRetention = 24 * time.Hour
+	}
+	if o.CDCHeartbeat <= 0 {
+		o.CDCHeartbeat = 5 * time.Second
+	}
+	if o.CDCDelay <= 0 {
+		o.CDCDelay = 10 * time.Millisecond
+	}
 	if o.HintThrottle <= 0 {
 		o.HintThrottle = 1 << 20
 	}
@@ -227,6 +250,13 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 		return err
 	}
 	p := &proxy{d: d, m: m, opts: *o, self: m.Addr(), stopCh: make(chan struct{}), started: time.Now(), streamed: d.metrics.streamed}
+	p.cdc = newCDCHub(p)
+	d.identity = cluster.NewIdentity(d.opts.ClusterName, d.local.ClusterID, o.Seeds)
+	m.SetIdentity(d.identity)
+	if err := d.saveClusterID(); err != nil {
+		m.Close()
+		return err
+	}
 	if o.PreferLocal {
 		m.SetDialAddress(p.dialAddress)
 	}
@@ -244,6 +274,7 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	m.Handle(cluster.VerbStreamFile, p.handleStreamFile)
 	m.HandleStream(p.serveStream)
 	m.Handle(cluster.VerbCounterMutation, p.handleCounterMutation)
+	m.Handle(cluster.VerbCDC, p.handleCDC)
 	p.g = cluster.NewGossiper(m, cluster.EndpointState{HostID: d.local.HostID, Epoch: d.schema.Load().Epoch, AccordHostIDs: true}, o.Seeds)
 	if o.Membership != nil {
 		p.g.SetConfig(*o.Membership)
@@ -297,6 +328,8 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 		p.placeKey = placementKey(s)
 		p.fence.start(s.Epoch)
 	}
+	// What a crash took of Accord's writes, before anything is read here.
+	p.accord.Reapply()
 	m.Start()
 	// A restarted node also contacts the peers it knew: seeds' addresses
 	// may have changed (pods), or be down.
@@ -317,8 +350,9 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 		p.stop()
 		return err
 	}
-	p.wg.Add(2)
+	p.wg.Add(3)
 	go p.background()
+	go p.dropCDCSegmentsLoop()
 	go p.repairJanitor()
 	return nil
 }
@@ -738,6 +772,7 @@ func (p *proxy) disseminate(epoch int64) {
 
 func (p *proxy) stop() {
 	close(p.stopCh)
+	p.cdc.stop()
 	p.wg.Wait()
 	if p.accord != nil {
 		p.accord.Stop()

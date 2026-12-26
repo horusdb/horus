@@ -48,12 +48,14 @@ const (
 	// VerbReadRangeReverse reads a key range from its end down (reversed
 	// queries).
 	VerbReadRangeReverse
+	// VerbCDC reads, and moves, CDC logs (change data capture).
+	VerbCDC
 	numVerbs
 )
 
 var verbNames = [numVerbs]string{"", "GOSSIP", "MUTATION", "READ_ROW", "READ_RANGE", "REPAIR", "PING", "PING_REQ", "BROADCAST",
 	"PAXOS_PREPARE", "PAXOS_ACCEPT", "METADATA_FETCH", "METADATA_PUSH", "STREAM_PUSH", "READ_DIGEST", "COUNTER_MUTATION",
-	"STREAM_FILE", "METADATA_SYNC", "ACCORD", "READ_RANGE_REVERSE"}
+	"STREAM_FILE", "METADATA_SYNC", "ACCORD", "READ_RANGE_REVERSE", "CDC"}
 
 // String names a verb.
 func (v Verb) String() string {
@@ -95,6 +97,10 @@ type Messaging struct {
 	// streamHandler serves stream connections (nil: refused).
 	streamHandler atomic.Pointer[StreamHandler]
 	opts          MessagingOptions
+	// identity, if set, is the cluster this node is in: peers of another
+	// are refused.
+	identity *Identity
+	refusals refusalLog
 	// blocked, in tests, fails the verbs it reports, sent and received,
 	// as if the node were cut off for them.
 	blocked atomic.Pointer[func(Verb) bool]
@@ -156,9 +162,15 @@ type MessagingOptions struct {
 
 const (
 	// ProtocolVersion is this node's messaging version; MinProtocolVersion
-	// the oldest it can talk to: only its own (no mixed-version clusters).
-	ProtocolVersion    = 5
-	MinProtocolVersion = ProtocolVersion
+	// the oldest it can talk to. Version 6 added the exchange of the
+	// clusters' identities to the handshake, and nothing else: nodes of
+	// version 5 are talked to without it, so that a cluster can be upgraded
+	// one node at a time.
+	ProtocolVersion    = 6
+	MinProtocolVersion = 5
+	// versionIdentity is the first version whose handshake goes on with the
+	// identities.
+	versionIdentity = 6
 
 	kindRequest  = 1
 	kindResponse = 2
@@ -212,7 +224,7 @@ func classOf(v Verb, size int) int {
 	switch {
 	case size > largeMessage:
 		return classLarge
-	case v == VerbStreamPush || v == VerbStreamFile || v == VerbReadRange || v == VerbReadRangeReverse || v == VerbRepair:
+	case v == VerbStreamPush || v == VerbStreamFile || v == VerbReadRange || v == VerbReadRangeReverse || v == VerbRepair || v == VerbCDC:
 		return classLarge
 	case v == VerbGossip || v == VerbPing || v == VerbPingReq || v == VerbBroadcast ||
 		v == VerbPaxosPrepare || v == VerbPaxosAccept || v == VerbMetadataFetch || v == VerbMetadataPush ||
@@ -231,10 +243,11 @@ const (
 	stageStreaming
 	stageAntiEntropy
 	stageAccord
+	stageCDC
 	numStages
 )
 
-var stageWorkers = [numStages]int{stageRead: 64, stageMutation: 64, stageGossip: 16, stageMetadata: 8, stageStreaming: 4, stageAntiEntropy: 32, stageAccord: 128}
+var stageWorkers = [numStages]int{stageRead: 64, stageMutation: 64, stageGossip: 16, stageMetadata: 8, stageStreaming: 4, stageAntiEntropy: 32, stageAccord: 128, stageCDC: 1024}
 
 func stageOf(v Verb) int {
 	switch v {
@@ -249,6 +262,9 @@ func stageOf(v Verb) int {
 	case VerbAccord:
 		// Accord requests may wait for dependencies to apply.
 		return stageAccord
+	case VerbCDC:
+		// A poll holds its worker until there are changes to send.
+		return stageCDC
 	case VerbMetadataSync:
 		// It fetches from another node's metadata stage: not from its own.
 		return stageAntiEntropy
@@ -395,7 +411,7 @@ type StageStat struct {
 	Dropped       uint64
 }
 
-var stageNames = [numStages]string{"ReadStage", "MutationStage", "GossipStage", "MetadataStage", "StreamingStage", "AntiEntropyStage", "AccordStage"}
+var stageNames = [numStages]string{"ReadStage", "MutationStage", "GossipStage", "MetadataStage", "StreamingStage", "AntiEntropyStage", "AccordStage", "CDCStage"}
 
 // Stages returns the stages' activity.
 func (m *Messaging) Stages() []StageStat {
@@ -715,6 +731,14 @@ func (m *Messaging) serve(c net.Conn) {
 	}
 	if _, werr := c.Write(reply); werr != nil || err != nil {
 		return
+	}
+	if v >= versionIdentity {
+		_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if err := m.acceptIdentity(c, r, from); err != nil {
+			m.refusals.log(from, err)
+			return
+		}
+		_ = c.SetWriteDeadline(time.Time{})
 	}
 	_ = c.SetReadDeadline(time.Time{})
 	m.mu.Lock()
@@ -1046,6 +1070,12 @@ func (m *Messaging) dial(to string, class int) (net.Conn, error) {
 	peer := binary.BigEndian.Uint16(reply[4:])
 	if reply[6] != 1 {
 		return fail(fmt.Errorf("cluster: %s refused messaging version %d (it speaks %d)", to, ProtocolVersion, peer))
+	}
+	if peer >= versionIdentity {
+		if err := m.offerIdentity(c, to); err != nil {
+			m.refusals.log(to, err)
+			return fail(err)
+		}
 	}
 	_ = c.SetDeadline(time.Time{})
 	m.mu.Lock()

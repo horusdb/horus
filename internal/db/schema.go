@@ -59,6 +59,12 @@ type Table struct {
 	NextColumnID   uint32
 	Params         TableParams
 	HasStatic      bool
+	// CDCLog identifies the table's change records in the commit log, while
+	// it captures its changes (cdc = true): a new id each time it starts to,
+	// and when the table is truncated. CDCRetention is how many seconds a
+	// change is kept (see cdc.go).
+	CDCLog       lsm.TableID
+	CDCRetention int64
 
 	// virtual tables (system keyspaces) generate their rows on reads.
 	virtual func(db *DB) []map[string][]byte
@@ -211,6 +217,8 @@ type Schema struct {
 	logDetail string // describes the change being planned, for Log
 	Version   [16]byte
 	byStorage map[lsm.TableID]*Table
+	// byCDC are the tables that capture their changes, by CDCLog.
+	byCDC map[lsm.TableID]*Table
 	// elems are the elements encoded, with their digests (see metalog.go).
 	elems *metaElems
 	// storage holds every storage table in use: tables' and indexes'.
@@ -273,11 +281,15 @@ func (s *Schema) finishWith(el *metaElems) {
 	s.elems = el
 	s.byStorage = map[lsm.TableID]*Table{}
 	s.storage = map[lsm.TableID]bool{}
+	s.byCDC = map[lsm.TableID]*Table{}
 	for _, k := range s.Keyspaces {
 		for _, t := range k.Tables {
 			if t.virtual == nil {
 				s.byStorage[t.Storage] = t
 				s.storage[t.Storage] = true
+				if t.CDCLog != 0 {
+					s.byCDC[t.CDCLog] = t
+				}
 			}
 		}
 	}
@@ -967,6 +979,8 @@ type tableJSON struct {
 	Columns        []columnJSON
 	NextColumnID   uint32
 	Params         TableParams
+	CDCLog         uint64 `json:",omitempty"`
+	CDCRetention   int64  `json:",omitempty"`
 }
 
 type columnJSON struct {
@@ -980,7 +994,7 @@ type columnJSON struct {
 
 func marshalTable(t *Table) ([]byte, error) {
 	j := tableJSON{Keyspace: t.Keyspace, Name: t.Name, ID: types.FormatUUID(t.ID[:]), Storage: uint64(t.Storage),
-		NextColumnID: t.NextColumnID, Params: t.Params}
+		NextColumnID: t.NextColumnID, Params: t.Params, CDCLog: uint64(t.CDCLog), CDCRetention: t.CDCRetention}
 	conv := func(cs []*Column) []columnJSON {
 		var out []columnJSON
 		for _, c := range cs {
@@ -1001,7 +1015,8 @@ func unmarshalTable(b []byte, resolve func(string) (*types.Type, error)) (*Table
 	if err != nil {
 		return nil, err
 	}
-	t := &Table{Keyspace: j.Keyspace, Name: j.Name, ID: id, Storage: lsm.TableID(j.Storage), NextColumnID: j.NextColumnID, Params: j.Params}
+	t := &Table{Keyspace: j.Keyspace, Name: j.Name, ID: id, Storage: lsm.TableID(j.Storage), NextColumnID: j.NextColumnID, Params: j.Params,
+		CDCLog: lsm.TableID(j.CDCLog), CDCRetention: j.CDCRetention}
 	conv := func(cs []columnJSON, kind ColumnKind) ([]*Column, error) {
 		var out []*Column
 		for i, c := range cs {

@@ -1,0 +1,140 @@
+// The change stream API: every change of a table's rows, pushed to the
+// client as it happens (docs/cdc.md).
+syntax = "proto3";
+
+package cassandraroom.changestream.v1;
+
+option go_package = "github.com/pbonard/cassandra-room/changestream";
+option java_multiple_files = true;
+option java_package = "io.github.pbonard.cassandraroom.changestream.v1";
+
+service ChangeStream {
+  // Stream sends a table's changes until the client cancels it or it fails.
+  // After a failure, call it again, on any node, with the position of the
+  // last response handled.
+  rpc Stream(StreamRequest) returns (stream StreamResponse);
+}
+
+message StreamRequest {
+  // The version of this protocol the client speaks: 1. A server that does
+  // not know it answers UNIMPLEMENTED.
+  uint32 protocol_version = 1;
+  string keyspace = 2;
+  string table = 3;
+  // Where to resume: StreamResponse.position of the last response handled.
+  // Empty: a new stream, which begins as start says.
+  bytes position = 4;
+  // Where a new stream begins (ignored with a position).
+  Start start = 5;
+  // Only these tokens (all of them if empty), so that several clients can
+  // share a table. With a position, they select a part of its ranges and
+  // must lie within them.
+  repeated TokenRange ranges = 6;
+}
+
+enum Start {
+  // Copy the table's rows, then send every change since the copy began.
+  START_COPY = 0;
+  // Only the changes from now on.
+  START_LATEST = 1;
+}
+
+// Murmur3 tokens first to last, both included.
+message TokenRange {
+  sint64 first = 1;
+  sint64 last = 2;
+}
+
+message StreamResponse {
+  // Changes, in order for each row: handle them all, then save position.
+  repeated Change changes = 1;
+  // The table's definition: in the first response, and in the first one
+  // after it changed. It describes the changes of this response and of the
+  // following ones.
+  Schema schema = 2;
+  // The position after these changes: opaque, to send back as
+  // StreamRequest.position. Always set. A response without changes (a
+  // heartbeat) only moves it.
+  bytes position = 3;
+  // Whether some ranges are still being copied at position. Once false it
+  // stays false: the client then has the whole table.
+  bool copying = 4;
+}
+
+message Change {
+  Operation operation = 1;
+  // The row's primary key columns (of a static change, the partition key's
+  // only).
+  Row key = 2;
+  // The whole row before and after the change, with its key columns.
+  // before is not set if the row did not exist (or is copied), after if it
+  // does not any more.
+  Row before = 3;
+  Row after = 4;
+  // When the change was made (microseconds since 1970): it grows with every
+  // change of a row, and is its cells' WRITETIME. Of a copied row, the
+  // newest of its cells'.
+  int64 timestamp = 5;
+  // Identifies the change: the same every time it is sent, by any node.
+  // Compared as bytes, it grows with every change of a row. Of a copied
+  // row, the position its range's copy began at.
+  bytes position = 6;
+  // The change is of the partition's static columns, not of a row.
+  bool static = 7;
+}
+
+enum Operation {
+  OPERATION_UNSPECIFIED = 0;
+  INSERT = 1;
+  UPDATE = 2;
+  DELETE = 3;
+  // A row that was there when the copy read it.
+  COPY = 4;
+}
+
+// A row's columns that are not null.
+message Row {
+  repeated Value values = 1;
+}
+
+message Value {
+  // The column, by its index in Schema.columns.
+  uint32 column = 1;
+  // Its value, as the native protocol (v5) encodes its type.
+  bytes value = 2;
+}
+
+message Schema {
+  string keyspace = 1;
+  string table = 2;
+  // Changes whenever the definition does.
+  uint64 version = 3;
+  // Partition key, clustering columns, then the others by name.
+  repeated Column columns = 4;
+  // The user-defined types the columns use, each after those it uses.
+  repeated UserType user_types = 5;
+}
+
+message UserType {
+  string name = 1;
+  repeated Field fields = 2;
+
+  message Field {
+    string name = 1;
+    string type = 2;
+  }
+}
+
+message Column {
+  string name = 1;
+  // The CQL type, such as "map<text, frozen<list<int>>>".
+  string type = 2;
+  Kind kind = 3;
+
+  enum Kind {
+    REGULAR = 0;
+    PARTITION_KEY = 1;
+    CLUSTERING = 2;
+    STATIC = 3;
+  }
+}

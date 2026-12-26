@@ -834,6 +834,13 @@ func (n *Node) awaitOutcome(ctx context.Context, id TxnID, keys []Key) ([]byte, 
 // recover completes or invalidates a transaction whose coordinator may
 // have failed (Recover). txn may be nil when only its keys are known.
 func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) error {
+	return n.recoverFrom(ctx, id, txn, keys, false)
+}
+
+// recoverFrom recovers a transaction from the answers of a quorum of each
+// shard, or, if wide, of as many replicas as settle one that some refused
+// (see its end).
+func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, wide bool) error {
 	if txn != nil {
 		keys = txn.Keys
 	}
@@ -845,7 +852,14 @@ func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) erro
 	}
 	req := &recoverReq{ID: id, Ballot: ballot, Txn: txn, Keys: keys}
 	ch := broadcast[recoverReply](ctx, n, ts.nodes(), mRecover, func(NodeID) any { return req })
-	tr := newTracker(ts, (*Shard).slowQuorum)
+	fq := n.fastQuorumOf(id)
+	quorum := (*Shard).slowQuorum
+	if wide {
+		quorum = func(s *Shard) int {
+			return min(len(s.Nodes), max(s.slowQuorum(), 2*len(s.Nodes)-s.slowQuorum()-fq(s)+1))
+		}
+	}
+	tr := newTracker(ts, quorum)
 	oks := map[NodeID]*recoverReply{}
 	for i := 0; i < len(ts.nodes()) && !tr.done(); i++ {
 		var r response[recoverReply]
@@ -878,7 +892,7 @@ func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) erro
 		// transaction's: decide only from its own shards' votes. A shard it
 		// does not touch has no votes for it, which would read as "no fast
 		// path" and could invalidate a transaction decided on the fast path.
-		return n.recover(ctx, id, txn, txn.Keys)
+		return n.recoverFrom(ctx, id, txn, txn.Keys, wide)
 	}
 	// The most advanced state found (by phase, then ballot).
 	var best *recoverReply
@@ -905,7 +919,11 @@ func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) erro
 		// there before the sync point's barrier, which refuses it. It can
 		// never commit (forgetOneLocked's reasoning): invalidated, not left
 		// pre-accepted elsewhere, where later transactions wait on it.
-		return n.invalidate(ctx, ballot, ts, id, keys)
+		forgot := map[NodeID]bool{}
+		for node, r := range oks {
+			forgot[node] = r.Status == Truncated || r.Redundant
+		}
+		return n.invalidate(ctx, ballot, ts, id, keys, forgot)
 	}
 	switch {
 	case best.Status == Invalidated:
@@ -953,7 +971,7 @@ func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) erro
 		_, err := n.propose(ctx, ballot, id, txn, best.ExecuteAt, deps, false)
 		return err
 	case best.Status == AcceptedInvalidate || txn == nil:
-		return n.invalidate(ctx, ballot, ts, id, keys)
+		return n.invalidate(ctx, ballot, ts, id, keys, nil)
 	}
 	// Nothing accepted: was the fast path possible?
 	rejects := false
@@ -971,7 +989,7 @@ func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) erro
 		// promised our ballot, so it can no longer take the fast path.
 		rejects = true
 	}
-	fq := n.fastQuorumOf(id)
+	unsettled := false
 	for _, s := range ts.Shards {
 		if s.Epoch > id.Epoch {
 			// Only the epochs it was pre-accepted in decide whether a fast
@@ -979,12 +997,24 @@ func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) erro
 			// voted.
 			continue
 		}
-		votesAgainst := 0
+		votesAgainst, refusals, witnesses := 0, 0, 0
 		for _, node := range s.Nodes {
-			if r := oks[node]; r != nil && !r.FastVote {
+			r := oks[node]
+			if r != nil && !r.FastVote {
 				votesAgainst++
 			}
+			switch {
+			case r != nil && r.Refused:
+				refusals++
+			case r != nil || id.Privileged && node == n.coordinator(id):
+				witnesses++ // the privileged coordinator is its first witness
+			}
 		}
+		// Refused by some replica, for a sync point that may not know of it:
+		// it then must not commit. Every sync point knows of it if the
+		// replicas that witnessed it before any barrier intersect every
+		// quorum.
+		unsettled = unsettled || refusals > 0 && witnesses <= len(s.Nodes)-s.slowQuorum()
 		// A privileged coordinator outside the recovery quorum is assumed
 		// to have voted for the fast path.
 		if votesAgainst > len(s.Nodes)-fq(s) {
@@ -992,7 +1022,18 @@ func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) erro
 		}
 	}
 	if rejects {
-		return n.invalidate(ctx, ballot, ts, id, keys)
+		return n.invalidate(ctx, ballot, ts, id, keys, nil)
+	}
+	if unsettled {
+		// Neither excluded: the replicas that did not answer either voted
+		// for the fast path, or may be the quorum of a sync point without
+		// it. Enough of them have to answer to tell; a wide quorum always
+		// does (at most n-fq of its answers are refusals, or there was no
+		// fast path).
+		if wide {
+			return ErrTimeout
+		}
+		return n.recoverFrom(ctx, id, txn, keys, true)
 	}
 	if len(wait) > 0 {
 		// Earlier transactions that may execute after this one have not
@@ -1124,8 +1165,12 @@ func phase(r *recoverReply) int {
 	return 1
 }
 
-// invalidate makes sure a transaction never executes (Invalidate).
-func (n *Node) invalidate(ctx context.Context, ballot Ballot, ts *Topologies, id TxnID, keys []Key) error {
+// invalidate makes sure a transaction never executes (Invalidate). forgot
+// are the replicas which told this recovery that they forgot it: they accept
+// nothing for it any more, which is as good as their acceptance. One that
+// did not, and answers so now, may have forgotten it since, applied: another
+// recovery completed it.
+func (n *Node) invalidate(ctx context.Context, ballot Ballot, ts *Topologies, id TxnID, keys []Key, forgot map[NodeID]bool) error {
 	n.metrics.invalidations.Add(1)
 	req := &acceptReq{ID: id, Ballot: ballot, Keys: keys, Invalidate: true}
 	ch := broadcast[acceptReply](ctx, n, ts.nodes(), mAccept, func(NodeID) any { return req })
@@ -1140,6 +1185,8 @@ func (n *Node) invalidate(ctx context.Context, ballot Ballot, ts *Topologies, id
 		switch {
 		case r.err != nil:
 			tr.failure(r.from)
+		case r.reply.Outcome == redundant && forgot[r.from]:
+			tr.success(r.from)
 		case r.reply.Outcome != ok:
 			return errPreempted
 		default:
@@ -1529,6 +1576,36 @@ func (n *Node) syncEpochs() {
 		}
 		n.advanceSynced(e)
 	}
+}
+
+// AwaitEpochSynced waits until this node knows an epoch is synchronised: no
+// phase asks the replicas of an earlier one any more. A node that leaves
+// waits for the epoch in which it stopped being a replica, or its shutdown
+// could take the quorum of an earlier one with it, and the epochs after
+// would never be synchronised. It returns ErrUnavailable when some shard
+// has had no quorum up for a while, as that is so already.
+func (n *Node) AwaitEpochSynced(ctx context.Context, e int64) error {
+	var down time.Time
+	for n.synced.Load() < e {
+		if n.cfg.EpochRanges != nil && !n.quorumsAlive(n.cfg.EpochRanges()) {
+			if down.IsZero() {
+				down = time.Now()
+			} else if time.Since(down) > 2*n.recoveryTimeout() {
+				return ErrUnavailable
+			}
+		} else {
+			down = time.Time{}
+		}
+		n.askSynced(ctx) // the leader's notice may have been lost
+		select {
+		case <-ctx.Done():
+			return ErrTimeout
+		case <-n.stop:
+			return ErrTimeout
+		case <-time.After(max(n.cfg.ProgressInterval, 100*time.Millisecond)):
+		}
+	}
+	return nil
 }
 
 // syncFailed delays the next synchronisation of epochs: from the progress

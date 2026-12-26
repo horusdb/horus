@@ -75,9 +75,16 @@ type Command struct {
 	// Scope are the keys Deps cover (PartialDeps: a replica is sent the
 	// dependencies of the keys it replicates only); nil covers every key.
 	Scope []Key `json:",omitempty"`
+	// Waits are the keys a sync point being applied waits on here (nil:
+	// not known, from an older version; see syncOwnedLocked).
+	Waits []Key `json:",omitempty"`
 	// FastVote: this replica pre-accepted the transaction at its TxnID in
 	// the original coordinator's round.
 	FastVote bool `json:",omitempty"`
+	// Witnessed: this replica pre-accepted the transaction while no barrier
+	// was above it, so every sync point after knows of it. (Not set in the
+	// records of older versions.)
+	Witnessed bool `json:",omitempty"`
 	// Execute: this replica computes the writes itself once it can
 	// execute (replica-side execution, at UniqueHLC).
 	Execute bool   `json:",omitempty"`
@@ -178,6 +185,10 @@ type store struct {
 	// with a lower id is refused there. redundant are the bounds below
 	// which every transaction is durable or never commits.
 	barriers, redundant []bound
+	// watermarks are the barriers of watermarks (also in barriers), and
+	// watermarkRec their journal record.
+	watermarks   []bound
+	watermarkRec *Command
 	// majority are bounds below which every transaction applied at a
 	// majority of the replicas (or never commits): not kept across restarts.
 	majority []bound
@@ -467,6 +478,7 @@ func (s *store) readyLocked(c *command, deps Deps) bool {
 func (s *store) preAcceptLocked(c *command, txn *Txn, recovering bool) error {
 	c.Txn = txn
 	s.registerLocked(c, txn.Keys)
+	c.Witnessed = !s.belowBarrierLocked(c.ID, txn.Keys)
 	// The fast path also needs the transaction's epoch to be current here:
 	// otherwise it executes in the newer topology.
 	// The fast path needs a strictly higher HLC than every conflict, not
@@ -496,6 +508,19 @@ func (s *store) accept(r *acceptReq) (*acceptReply, error) {
 // accept accepts a proposal (Commands.accept) and returns the dependencies
 // this replica knows before the proposed timestamp.
 func (s *store) acceptLocked2(r *acceptReq) (*acceptReply, error) {
+	if !r.Ballot.IsZero() && s.forgottenLocked(r.ID, r.Keys) {
+		// A late recovery of a transaction forgotten below the redundancy
+		// bound. The ballot promised for it is forgotten too, so nothing
+		// else would refuse an outdated one: it would be executed again,
+		// below what applied since. (The original coordinator's proposal is
+		// below the bound's barrier: "stale", further on.)
+		if r.Recompute {
+			// Decided: only the dependencies are asked for (nothing changes).
+			c := &command{Command: Command{ID: r.ID}, owned: s.mine(s.n.owned(r.Keys, r.ID.Epoch))}
+			return &acceptReply{Outcome: ok, Deps: s.depsLocked(c, r.ExecuteAt)}, nil
+		}
+		return &acceptReply{Outcome: redundant}, nil
+	}
 	c := s.get(r.ID)
 	if r.Recompute && c.Status.decided() {
 		// Decided here: only the dependencies it executes after are asked
@@ -848,7 +873,7 @@ func (s *store) apply(ctx context.Context, r *applyReq) (*applyReply, error) {
 		c.Status, c.ExecuteAt, c.UniqueHLC, c.Writes, c.Result = PreApplied, r.ExecuteAt, r.UniqueHLC, r.Writes, r.Result
 		c.Deps, c.Scope = s.partialDeps(r.Deps, r.Scope, r.Txn, nil)
 		if r.Txn.Kind == SyncPoint {
-			s.syncOwnedLocked(c)
+			s.syncOwnedLocked(c, r)
 		}
 		s.witnessLocked(c, c.writeAt())
 		if err := s.saveLocked(c); err != nil {
@@ -903,6 +928,12 @@ func (s *store) maybeExecuteLocked(c *command) {
 		return
 	}
 	if !c.ready {
+		if c.ID.Kind == SyncPoint && c.owned == nil {
+			// Read back from the journal: it still waits as it did. Were it
+			// applied at once, transactions below it would be forgotten
+			// everywhere, as applied here, when they were not.
+			s.restoreSyncOwnedLocked(c)
+		}
 		if id, blocked := s.blockerLocked(c, c.owned, &c.skipped); blocked {
 			if c.blockedOn == nil || *c.blockedOn != id {
 				c.blockedOn, c.blockedSince = &id, s.n.cfg.Now()
@@ -1037,7 +1068,6 @@ func (s *store) beginRecoveryLocked2(r *recoverReq) (*recoverReply, error) {
 		// Forgotten (or refused) long ago: durable, or never committed.
 		return &recoverReply{Outcome: ok, Status: Truncated}, nil
 	}
-	refused := unknown && s.belowBarrierLocked(r.ID, r.Keys)
 	c.Promised = r.Ballot
 	s.registerLocked(c, r.Keys)
 	if c.Status != NotDefined || r.Txn == nil {
@@ -1051,7 +1081,7 @@ func (s *store) beginRecoveryLocked2(r *recoverReq) (*recoverReply, error) {
 		return nil, err
 	}
 	rep := &recoverReply{Outcome: ok, Status: c.Status, Accepted: c.Accepted, ExecuteAt: c.ExecuteAt, UniqueHLC: c.UniqueHLC, HLCBallot: c.HLCBallot, Deps: c.Deps, Scope: c.Scope,
-		LocalDeps: c.LocalDeps, FastVote: c.FastVote, Txn: c.Txn, Writes: c.Writes, Result: c.Result, Rejects: refused}
+		LocalDeps: c.LocalDeps, FastVote: c.FastVote, Txn: c.Txn, Writes: c.Writes, Result: c.Result, Refused: !c.FastVote && !c.Witnessed && s.belowBarrierLocked(r.ID, r.Keys)}
 	if c.Status >= Accepted {
 		return rep, nil
 	}
@@ -1184,6 +1214,15 @@ func (s *store) replayOneLocked(saved *Command, now time.Time) {
 		s.bootstrapped = slices.Clone(saved.Bounds)
 		for _, b := range saved.Bounds {
 			s.n.clock.Observe(max(b.TS.HLC, b.MaxHLC))
+		}
+		return
+	}
+	if saved.ID == watermarkRecordID {
+		s.watermarkRec = saved
+		s.watermarks = slices.Clone(saved.Bounds)
+		for _, b := range saved.Bounds {
+			s.barriers = addBound(s.barriers, b.R, b.TS)
+			s.n.clock.Observe(b.TS.HLC)
 		}
 		return
 	}
@@ -1326,6 +1365,9 @@ func (s *store) ephemeralWait(ctx context.Context, r *ephemeralReq) *ephemeralRe
 					continue // forgotten: durable
 				}
 				if c.Status < PreAccepted && id.Timestamp.Less(boundFor(s.bootstrapped, k)) {
+					if r.bootstrapped {
+						continue // its writes came with the data
+					}
 					// From before this node joined: another replica reads.
 					s.missingLocked([]TxnID{id}, []Key{k}, nil)
 					s.mu.Unlock()
@@ -1563,8 +1605,6 @@ func (s *store) belowBarrierLocked(id TxnID, keys []Key) bool {
 	return false
 }
 
-// belowRedundantLocked reports whether a transaction's id is below the
-// redundancy bound on all of its keys here.
 // forgottenLocked reports whether a transaction this replica does not
 // know is below its redundancy bound (so it was forgotten here).
 func (s *store) forgottenLocked(id TxnID, keys []Key) bool {
@@ -1574,6 +1614,8 @@ func (s *store) forgottenLocked(id TxnID, keys []Key) bool {
 	return id.Kind != SyncPoint && len(keys) > 0 && s.belowRedundantLocked(id, keys)
 }
 
+// belowRedundantLocked reports whether a transaction's id is below the
+// redundancy bound on all of its keys here.
 func (s *store) belowRedundantLocked(id TxnID, keys []Key) bool {
 	owned := s.mine(s.n.owned(keys, id.Epoch))
 	if len(s.redundant) == 0 || len(owned) == 0 {

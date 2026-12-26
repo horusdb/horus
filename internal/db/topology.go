@@ -159,7 +159,52 @@ func (p *proxy) bootstrap() error {
 			}
 		}
 	}
-	return nil
+	return p.bootstrapCDC(cur, future, applied)
+}
+
+// bootstrapCDC copies to this joining node the CDC logs of the ranges it
+// will own (after their data: a table that started one since is sent every
+// change), from the sources bootstrap streams the data from.
+func (p *proxy) bootstrapCDC(cur, future *cluster.Ring, applied func(*cluster.Node) bool) error {
+	failed := map[string]error{}
+	for {
+		s := p.d.schema.Load()
+		moves := cdcMoves{}
+		for _, t := range s.byCDC {
+			repl := s.Keyspaces[t.Keyspace].Replication
+			for _, r := range future.Ranges() {
+				if !containsAddr(future.Replicas(repl, r[1]), p.self) {
+					continue
+				}
+				var src *cluster.Node
+				reps := slices.DeleteFunc(slices.Clone(cur.Replicas(repl, r[1])), func(n *cluster.Node) bool {
+					return n.Addr == p.self || p.replacedNode(n) || applied != nil && !applied(n)
+				})
+				for _, n := range reps {
+					if failed[n.Addr] == nil && (src == nil || p.up(n) && !p.up(src)) {
+						src = n
+					}
+				}
+				switch {
+				case src != nil:
+					moves.add(t, src.Addr, p.self, r[0], r[1])
+				case len(reps) > 0:
+					return fmt.Errorf("db: bootstrap: copying the changes of %s.%s in range (%d, %d]: %w", t.Keyspace, t.Name, r[0], r[1], failed[reps[0].Addr])
+				}
+			}
+		}
+		again := false
+		for k, ranges := range moves {
+			if err := p.moveCDCLog(k, ranges); err != nil {
+				// Another replica of its ranges, if there is one.
+				failed[k.from], again = err, true
+				break
+			}
+		}
+		if !again {
+			return nil
+		}
+	}
 }
 
 // movingRings are the old and future placements of the range movements
@@ -270,6 +315,18 @@ func (d *DB) Decommission() error {
 	if err := p.progressBarrier(d.local.HostID); err != nil {
 		return err
 	}
+	// Nor before Accord is done with the epochs in which this node was a
+	// replica: with two replicas, their quorums include it, and the ranges
+	// would stay unavailable once it is stopped. (Without a quorum already,
+	// waiting does not help.)
+	if p.accord != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		err := p.accord.AwaitEpochSynced(ctx, d.schema.Load().Epoch)
+		cancel()
+		if err != nil && !errors.Is(err, accord.ErrUnavailable) {
+			return fmt.Errorf("db: decommission: waiting for Accord to synchronise the epochs before this node left; retry: %w", err)
+		}
+	}
 	p.replayHints()
 	if err := p.setStatus("FINISH_LEAVE", cluster.StatusLeft); err != nil {
 		return err
@@ -344,6 +401,7 @@ func (p *proxy) unbootstrap() error {
 		return errors.New("db: decommission: the Accord sync point did not apply here before streaming; retry")
 	}
 	mine := movedBy(d.schema.Load(), d.local.HostID)
+	logs := cdcMoves{}
 	for _, t := range d.userTables() {
 		k := d.schema.Load().Keyspaces[t.Keyspace]
 		for _, r := range cur.Ranges() {
@@ -358,6 +416,7 @@ func (p *proxy) unbootstrap() error {
 					// Still leaving: a retry resumes where this stopped.
 					return fmt.Errorf("db: decommission: %s, which takes over a range, is down; retry once it is up", n.Addr)
 				}
+				logs.add(t, p.self, n.Addr, r[0], r[1])
 				for _, kr := range keyRangesOf(r[0], r[1]) {
 					unit := n.HostID + "/" + progressUnit(t.Storage, kr[0], kr[1])
 					if d.progress().done("decommission", unit) {
@@ -372,6 +431,9 @@ func (p *proxy) unbootstrap() error {
 				}
 			}
 		}
+	}
+	if err := logs.run(p); err != nil {
+		return err
 	}
 	handoff()
 	return p.setStatus("MID_LEAVE", cluster.StatusMidLeave)
@@ -828,6 +890,7 @@ func (p *proxy) removeRanges(dead *cluster.Node, op string) error {
 		return fmt.Errorf("db: %s: %w", op, err)
 	}
 	mine := movedBy(d.schema.Load(), dead.HostID)
+	logs := cdcMoves{}
 	for _, t := range d.userTables() {
 		k := d.schema.Load().Keyspaces[t.Keyspace]
 		for _, r := range cur.Ranges() {
@@ -849,6 +912,7 @@ func (p *proxy) removeRanges(dead *cluster.Node, op string) error {
 				if src == nil {
 					return fmt.Errorf("db: no live replica left for range (%d, %d] of %s", r[0], r[1], k.Name)
 				}
+				logs.add(t, src.Addr, n.Addr, r[0], r[1])
 				for _, kr := range keyRangesOf(r[0], r[1]) {
 					unit := n.HostID + "/" + progressUnit(t.Storage, kr[0], kr[1])
 					if d.progress().done(op, unit) {
@@ -863,6 +927,9 @@ func (p *proxy) removeRanges(dead *cluster.Node, op string) error {
 				}
 			}
 		}
+	}
+	if err := logs.run(p); err != nil {
+		return err
 	}
 	handoff()
 	return p.setNodeStatus("MID_REMOVE", dead.HostID, cluster.StatusMidLeave)

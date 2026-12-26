@@ -1,0 +1,587 @@
+package db
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"time"
+
+	"github.com/pbonard/cassandra-room/internal/accord"
+	"github.com/pbonard/cassandra-room/internal/cql"
+	"github.com/pbonard/cassandra-room/internal/storage/row"
+	"github.com/pbonard/cassandra-room/internal/types"
+)
+
+// Change data capture (docs/cdc.md). A table with cdc = true (and
+// transactional_mode = 'full') keeps a log of its changes: each row a
+// transaction inserts, updates or deletes, as it was before and as it is
+// after.
+//
+// The coordinator of a transaction computes its changes where it computes
+// its writes (accordAgent.Execute), from the rows as they were, which the
+// transaction's reads bring along (readImages), and adds them to the writes
+// of their partition. Every replica therefore applies the same change
+// records, at the same positions, atomically with the rows, whichever node
+// executed the transaction, or recovered it.
+//
+// Cassandra's CDC instead hard-links each replica's commit log segments,
+// which hold what was written, not the rows, once per replica and in the
+// order each received it.
+//
+// This file captures; cdc_log.go is the log, cdc_stream.go what a replica
+// serves of it, and cdc_server.go the stream clients see.
+
+const (
+	// maxCDCRows and maxCDCBytes bound the rows of a partition that a
+	// transaction may change in a table that captures its changes: a
+	// partition or range deletion reads them all, and logs one deletion for
+	// each.
+	maxCDCRows  = 10000
+	maxCDCBytes = 16 << 20
+	// cdcTries is how many times a transaction is made again because the
+	// table started capturing changes meanwhile.
+	cdcTries = 3
+)
+
+var (
+	// accordCDCChanged is the result of a transaction that wrote nothing
+	// because the table started another CDC log after it was made.
+	accordCDCChanged = []byte(`{"CDCChanged":true}`)
+	// accordTooManyChanges is the result of one that would change more than
+	// maxCDCRows rows of a partition.
+	accordTooManyChanges = []byte(`{"TooManyChanges":true}`)
+)
+
+var errTooManyChanges = invalidf("A statement or transaction may touch at most %d rows (or %d MiB) of a partition of a table with cdc enabled, as each change is recorded: delete a part of the rows at a time", maxCDCRows, maxCDCBytes>>20)
+
+// cdcOutcome turns the results of transactions that wrote nothing because
+// of change data capture into errors.
+func cdcOutcome(out []byte, err error) ([]byte, error) {
+	switch {
+	case err != nil:
+		return nil, err
+	case bytes.Equal(out, accordTooManyChanges):
+		return nil, errTooManyChanges
+	case bytes.Equal(out, accordCDCChanged):
+		return nil, errAccordSchemaChanged
+	}
+	return out, nil
+}
+
+// planCDC starts or stops a table's CDC log as its definition changes
+// from old (nil if created) to nt.
+func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
+	if !nt.Params.CDC {
+		nt.CDCLog, nt.CDCRetention = 0, 0
+		return nil
+	}
+	full := nt.Params.TransactionalMode == txnModeFull
+	if nt.CDCLog != 0 {
+		if !full {
+			return invalidf("cdc needs transactional_mode 'full': set cdc = false first")
+		}
+		return nil
+	}
+	// (Older versions accepted the option on any table and captured
+	// nothing: such a table captures once cdc is set again.)
+	if !slices.ContainsFunc(props, func(p cql.Property) bool { return p.Name == "cdc" }) {
+		return nil
+	}
+	switch {
+	case d.proxy == nil:
+		return invalidf("cdc = true needs a node of a cluster (-listen-address): a single node runs no Accord transactions")
+	case !full:
+		return invalidf("cdc = true needs transactional_mode 'full': only Accord gives the changes one order on every replica")
+	case nt.IsCounter():
+		return invalidf("cdc = true is not supported on counter tables")
+	}
+	nt.CDCLog = next.newStorageID()
+	nt.CDCRetention = max(1, int64(d.proxy.opts.CDCRetention/time.Second))
+	return nil
+}
+
+// cdcReplicationConflict refuses to change the replication of a keyspace
+// with tables that capture changes: their new replicas get the rows by
+// repair, which does not carry the logs, and would serve streams with
+// changes missing.
+func cdcReplicationConflict(k *Keyspace) error {
+	for _, t := range k.Tables {
+		if t.CDCLog != 0 {
+			return invalidf("Table %s.%s has cdc enabled: set cdc = false, change the replication, repair the keyspace, set cdc = true again and restart its change streams from a new copy", k.Name, t.Name)
+		}
+	}
+	return nil
+}
+
+// cdcTableOf is the table of a key, if it captures its changes in sc.
+func cdcTableOf(sc *Schema, k accord.Key) *Table {
+	id, _, err := splitAccordKey(k)
+	if err != nil || sc == nil {
+		return nil
+	}
+	if t := sc.byStorage[id]; t != nil && t.CDCLog != 0 {
+		return t
+	}
+	return nil
+}
+
+// capturing returns the table of a transaction's key if the transaction,
+// executed with sc, records its changes there.
+func capturing(sc *Schema, txn *accord.Txn, k accord.Key) *Table {
+	if txn.Kind != accord.Write {
+		return nil
+	}
+	return cdcTableOf(sc, k)
+}
+
+// cdcSuperseded reports whether a table a transaction writes, made with the
+// schema sc, has another CDC log at the epoch it executes in: it would
+// write without recording its changes there. Streams start at positions of
+// the epoch the log was created in or later, so that a transaction either
+// is of an earlier epoch, and any copy includes it, or records its changes.
+func (d *DB) cdcSuperseded(sc *Schema, txn *accord.Txn, epoch int64) bool {
+	if txn.Kind != accord.Write {
+		return false
+	}
+	at := d.schema.Load()
+	if at.Epoch > epoch {
+		d.schemas.mu.Lock()
+		for _, s := range slices.Backward(d.schemas.list) {
+			if s.Epoch <= epoch {
+				at = s
+				break
+			}
+		}
+		d.schemas.mu.Unlock()
+	}
+	for _, k := range txn.Keys {
+		now := cdcTableOf(at, k)
+		if now == nil {
+			continue
+		}
+		if made := cdcTableOf(sc, k); made == nil || made.CDCLog != now.CDCLog {
+			return true
+		}
+	}
+	return false
+}
+
+// ---- the rows before a transaction ----
+
+// images are the rows of a partition a transaction may change, as they are
+// before it: live cells, with what could shadow the transaction's own
+// writes (data a client dated in the future, before the table's writes
+// went through Accord).
+type images struct {
+	dels deletions
+	// rows are the encoded rows, by key suffix (what follows the partition
+	// prefix); the static row is under headerSuffix.
+	rows map[string][]byte
+}
+
+const (
+	imagesOK      = 0
+	imagesTooMany = 1
+)
+
+// footprint is the part of a partition a transaction may change.
+type footprint struct {
+	whole  bool
+	ranges []keyRange
+}
+
+// footprintOf returns what a transaction may change of a partition of t.
+func (d *DB) footprintOf(sc *Schema, t *Table, txn *accord.Txn, k accord.Key) (*footprint, error) {
+	st, e, u, err := d.accordStatement(sc, txn)
+	if err != nil {
+		return nil, err
+	}
+	var mods []boundModification
+	if tx, ok := st.(*txnStmt); ok {
+		for _, ms := range tx.allMods() {
+			for _, m := range ms {
+				mods = append(mods, boundModification{m: m, e: e})
+			}
+		}
+	} else if u.Mode != "read" {
+		if mods, _, err = d.accordMods(sc, txn); err != nil {
+			return nil, err
+		}
+	}
+	f := &footprint{}
+	for _, bm := range mods {
+		if bm.m.t.Storage != t.Storage {
+			continue
+		}
+		keys, err := stmtPartitions(bm.e, t, bm.m.where)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(keys, k) || len(t.Clustering) == 0 || bm.m.staticOnly && len(bm.m.where.ck) == 0 {
+			continue
+		}
+		if len(bm.m.where.ck) == 0 && bm.m.where.slice == nil {
+			f.whole = true
+			continue
+		}
+		bm.e.usedRef = false
+		ranges, err := bm.m.where.clusteringRanges(bm.e, t)
+		switch {
+		case bm.e.usedRef:
+			// The rows depend on what the transaction reads.
+			f.whole = true
+		case err != nil:
+			return nil, err
+		}
+		f.ranges = append(f.ranges, ranges...)
+	}
+	return f, nil
+}
+
+// readImages adds to what a transaction read of a partition (out) the rows
+// it may change there.
+func (d *DB) readImages(sc *Schema, t *Table, txn *accord.Txn, k accord.Key, at accord.Timestamp, out []byte) ([]byte, error) {
+	var u struct{ NowSec int64 }
+	if err := unmarshalUpdate(txn, &u); err != nil {
+		return nil, err
+	}
+	b := binary.AppendUvarint(nil, uint64(len(out)))
+	b = append(b, out...)
+	f, err := d.footprintOf(sc, t, txn, k)
+	if err != nil {
+		return nil, err
+	}
+	_, pk, err := splitAccordKey(k)
+	if err != nil {
+		return nil, err
+	}
+	im, err := d.partitionImages(t, partitionPrefix(pk), f, at.HLC, u.NowSec)
+	if errors.Is(err, errTooManyChanges) {
+		return append(b, imagesTooMany), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	b = append(b, imagesOK)
+	b = binary.AppendVarint(b, im.dels.partition)
+	b = binary.AppendUvarint(b, uint64(len(im.dels.ranges)))
+	for _, r := range im.dels.ranges {
+		b = appendBytes(b, r.start)
+		b = appendBytes(b, r.end)
+		b = binary.AppendVarint(b, r.ts)
+	}
+	b = binary.AppendUvarint(b, uint64(len(im.rows)))
+	for suffix, v := range im.rows {
+		b = appendBytes(b, []byte(suffix))
+		b = appendBytes(b, v)
+	}
+	return b, nil
+}
+
+// partitionImages reads the rows of f in the partition of prefix p.
+func (d *DB) partitionImages(t *Table, p []byte, f *footprint, at, nowSec int64) (*images, error) {
+	d.tableMu.RLock()
+	defer d.tableMu.RUnlock()
+	lt, err := d.engine.Table(t.Storage)
+	if err != nil {
+		return nil, err
+	}
+	im := &images{dels: deletions{partition: row.NoTimestamp}, rows: map[string][]byte{}}
+	dels := deletions{partition: row.NoTimestamp}
+	size := 0
+	add := func(suffix, value []byte) error {
+		if _, ok := im.rows[string(suffix)]; ok {
+			return nil
+		}
+		r, err := row.Decode(value)
+		if err != nil {
+			return err
+		}
+		del := r.Deletion.MarkedForDeleteAt
+		switch {
+		case len(suffix) == 0:
+		case suffix[0] == headerSuffix:
+			del = dels.partition
+		default:
+			del = max(del, dels.deletedAt(suffix))
+		}
+		keep := &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}}
+		if r.Deletion.MarkedForDeleteAt >= at {
+			keep.Deletion = r.Deletion
+		}
+		for _, c := range r.Cells {
+			// (deletionColumn: the partition deletion, in the header.)
+			if c.Column == deletionColumn && len(suffix) > 0 && suffix[0] == headerSuffix {
+				continue
+			}
+			if c.Timestamp > del && (c.IsLive(nowSec) || c.Timestamp >= at-1) {
+				keep.Cells = append(keep.Cells, c)
+			}
+		}
+		if len(keep.Cells) == 0 && keep.Deletion.IsLive() {
+			return nil
+		}
+		enc := row.Append(nil, keep)
+		im.rows[string(suffix)] = enc
+		if size += len(enc) + len(suffix); len(im.rows) > maxCDCRows || size > maxCDCBytes {
+			return errTooManyChanges
+		}
+		return nil
+	}
+	scan := func(lo, hi []byte, f func(suffix, value []byte) error) error {
+		it, err := lt.NewIter(append(slices.Clip(p), lo...), append(slices.Clip(p), hi...))
+		if err != nil {
+			return err
+		}
+		defer it.Close()
+		for ok := it.First(); ok; ok = it.Next() {
+			if err := f(it.Key()[len(p):], it.Value()); err != nil {
+				return err
+			}
+		}
+		return it.Error()
+	}
+	if len(t.Clustering) == 0 {
+		return im, scan(nil, []byte{0}, add)
+	}
+	var header []byte
+	if err := scan([]byte{headerSuffix}, []byte{tombstoneSuffix + 1}, func(suffix, value []byte) error {
+		var static []row.Cell
+		if suffix[0] == headerSuffix {
+			if len(suffix) > 1 {
+				return nil
+			}
+			header = slices.Clone(value)
+		}
+		return addPartitionEntry(suffix, value, &static, &dels)
+	}); err != nil {
+		return nil, err
+	}
+	if header != nil {
+		if err := add([]byte{headerSuffix}, header); err != nil {
+			return nil, err
+		}
+	}
+	if dels.partition >= at {
+		im.dels.partition = dels.partition
+	}
+	for _, r := range dels.ranges {
+		if r.ts >= at {
+			im.dels.ranges = append(im.dels.ranges, r)
+		}
+	}
+	if f.whole {
+		return im, scan([]byte{types.LTNext}, []byte{types.GTNext + 1}, add)
+	}
+	for _, r := range f.ranges {
+		hi := r.end
+		if r.point {
+			hi = append(slices.Clone(r.start), 0)
+		}
+		if err := scan(r.start, hi, add); err != nil {
+			return nil, err
+		}
+	}
+	return im, nil
+}
+
+// splitImages separates the reads of a transaction's statements from the
+// images read with them, by key.
+func splitImages(sc *Schema, txn *accord.Txn, reads map[string][]byte) (map[string][]byte, map[string]*images, error) {
+	var out map[string][]byte
+	var all map[string]*images
+	for _, k := range txn.Keys {
+		if capturing(sc, txn, k) == nil {
+			continue
+		}
+		if out == nil {
+			out, all = map[string][]byte{}, map[string]*images{}
+			for ks, b := range reads {
+				out[ks] = b
+			}
+		}
+		ks := accordKeyString(k)
+		b, ok := reads[ks]
+		if !ok {
+			return nil, nil, fmt.Errorf("db: change capture: partition %s was not read", ks)
+		}
+		r := &recordReader{b: b}
+		out[ks] = r.bytes()
+		if len(out[ks]) == 0 {
+			out[ks] = nil
+		}
+		if r.byte() == imagesTooMany && r.err == nil {
+			return nil, nil, errTooManyChanges
+		}
+		im := &images{rows: map[string][]byte{}}
+		im.dels.partition = r.varint()
+		for n := r.uvarint(); n > 0 && r.err == nil; n-- {
+			im.dels.ranges = append(im.dels.ranges, rangeTombstone{start: r.bytes(), end: r.bytes(), ts: r.varint()})
+		}
+		for n := r.uvarint(); n > 0 && r.err == nil; n-- {
+			suffix := string(r.bytes())
+			im.rows[suffix] = r.bytes()
+		}
+		if r.err != nil {
+			return nil, nil, r.err
+		}
+		all[ks] = im
+	}
+	if out == nil {
+		return reads, nil, nil
+	}
+	return out, all, nil
+}
+
+// ---- the changes ----
+
+// captureChanges adds to a transaction's writes, for each partition of a
+// table that captures its changes, the records of those they make.
+func captureChanges(sc *Schema, txn *accord.Txn, at accord.Timestamp, all map[string]*images, writes accord.Writes) error {
+	var u struct{ NowSec, SchemaEpoch int64 }
+	if err := unmarshalUpdate(txn, &u); err != nil {
+		return err
+	}
+	for _, k := range txn.Keys {
+		ks := accordKeyString(k)
+		im, t := all[ks], capturing(sc, txn, k)
+		if im == nil || t == nil || writes[ks] == nil {
+			continue
+		}
+		ws, err := decodeWrites(writes[ks])
+		if err != nil {
+			return err
+		}
+		_, pk, err := splitAccordKey(k)
+		if err != nil {
+			return err
+		}
+		changes, err := im.changes(t, partitionPrefix(pk), ws, u.NowSec)
+		if err != nil {
+			return err
+		}
+		for i, c := range changes {
+			c.epoch = u.SchemaEpoch
+			ws = append(ws, write{table: t.CDCLog, key: cdcKey(at, pk, i), value: c.encode(), token: k.Token})
+		}
+		writes[ks] = encodeWrites(ws)
+	}
+	return nil
+}
+
+// changes returns the changes writes make to a partition's rows: the static
+// row's first, then the rows', in clustering order.
+func (im *images) changes(t *Table, p []byte, writes []write, nowSec int64) ([]*cdcChange, error) {
+	dels := deletions{partition: im.dels.partition, ranges: slices.Clone(im.dels.ranges)}
+	newDels := deletions{partition: row.NoTimestamp}
+	written := map[string][]byte{}
+	for _, w := range writes {
+		if w.table != t.Storage || !bytes.HasPrefix(w.key, p) {
+			continue
+		}
+		suffix := w.key[len(p):]
+		if len(suffix) > 0 && (suffix[0] == headerSuffix || suffix[0] == tombstoneSuffix) {
+			var static []row.Cell
+			if err := addPartitionEntry(suffix, w.value, &static, &newDels); err != nil {
+				return nil, err
+			}
+			if len(static) == 0 {
+				continue
+			}
+		}
+		v := w.value
+		if prev, ok := written[string(suffix)]; ok {
+			var err error
+			if v, err = row.Merge(nil, prev, v); err != nil {
+				return nil, err
+			}
+		}
+		written[string(suffix)] = v
+	}
+	dels.partition = max(dels.partition, newDels.partition)
+	dels.ranges = append(dels.ranges, newDels.ranges...)
+	// The rows written, and those that were there and the deletions cover.
+	var touched []string
+	for suffix := range written {
+		touched = append(touched, suffix)
+	}
+	for suffix := range im.rows {
+		if _, ok := written[suffix]; ok || suffix == "" {
+			continue
+		}
+		deleted := newDels.partition != row.NoTimestamp
+		if suffix[0] != headerSuffix {
+			deleted = newDels.deletedAt([]byte(suffix)) != row.NoTimestamp
+		}
+		if deleted {
+			touched = append(touched, suffix)
+		}
+	}
+	sort.Strings(touched) // (headerSuffix is below every row's)
+	state := func(suffix string, value []byte, dels *deletions) (*row.Row, error) {
+		if value == nil {
+			return nil, nil
+		}
+		r, err := row.Decode(value)
+		if err != nil {
+			return nil, err
+		}
+		del := r.Deletion.MarkedForDeleteAt
+		switch {
+		case suffix == "":
+		case suffix[0] == headerSuffix:
+			del = max(del, dels.partition)
+		default:
+			del = max(del, dels.deletedAt([]byte(suffix)))
+		}
+		cells := knownCells(t, liveCells(r.Cells, del, nowSec))
+		if suffix != "" && suffix[0] == headerSuffix {
+			cells = slices.DeleteFunc(cells, func(c row.Cell) bool { return c.Column == 0 })
+		}
+		if len(cells) == 0 {
+			return nil, nil
+		}
+		return &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}, Cells: cells}, nil
+	}
+	var out []*cdcChange
+	for _, suffix := range touched {
+		old := im.rows[suffix]
+		before, err := state(suffix, old, &im.dels)
+		if err != nil {
+			return nil, err
+		}
+		merged := old
+		if w, ok := written[suffix]; ok {
+			if merged = w; old != nil {
+				if merged, err = row.Merge(nil, old, w); err != nil {
+					return nil, err
+				}
+			}
+		}
+		after, err := state(suffix, merged, &dels)
+		if err != nil {
+			return nil, err
+		}
+		if before != nil || after != nil {
+			out = append(out, &cdcChange{suffix: []byte(suffix), before: before, after: after})
+		}
+	}
+	return out, nil
+}
+
+// splitRecords separates the change records among the writes of a key's
+// transaction from those to its table.
+func splitRecords(k accord.Key, writes []write) (rows, records []write) {
+	base, _, err := splitAccordKey(k)
+	if err != nil {
+		return writes, nil
+	}
+	i := slices.IndexFunc(writes, func(w write) bool { return w.table != base })
+	if i < 0 {
+		return writes, nil
+	}
+	return writes[:i], writes[i:] // (captureChanges adds them last)
+}

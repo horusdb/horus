@@ -339,3 +339,291 @@ func TestForgottenSyncPointStatus(t *testing.T) {
 	// Asked without keys (as a sync point's own coordinator asks): unknown.
 	require.Equal(t, NotDefined, n.s.checkStatus(id, nil).Status)
 }
+
+// TestSyncPointRestart: a sync point waiting for a transaction still does
+// after its replica restarts. Applied at once, it would tell the others
+// that everything below it applied here, and they would forget it.
+func TestSyncPointRestart(t *testing.T) {
+	for _, older := range []bool{false, true} {
+		c := newSimCluster(t, 3, 3, 1)
+		c.setRanges(false, 0)
+		c.crash(0)
+		c.crash(2)
+		hlc := time.Now().UnixMicro()
+		dep := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: hlc, Node: "n0"}, Kind: Write}
+		_, err := c.node(1).s.preAccept(&preAcceptReq{ID: dep, Txn: appendTxn(t, c.keys[0], 1)})
+		require.NoError(t, err)
+		sp := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: hlc + 1000, Node: "n0"}, Kind: SyncPoint}
+		req := &applyReq{ID: sp, ExecuteAt: sp.Timestamp, Deps: Deps{keyString(c.keys[0]): {dep}}, Writes: Writes{}, Replicas: true, From: 1,
+			Txn: &Txn{Kind: SyncPoint, Ranges: []Range{{Lo: math.MinInt64, Hi: math.MaxInt64}}}}
+		waits := func() {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			rep, err := c.node(1).s.apply(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, notReady, rep.Outcome)
+		}
+		waits()
+		c.crash(1)
+		if older {
+			cs, err := c.jours["n1"].Load()
+			require.NoError(t, err)
+			for _, r := range cs {
+				if r.ID == sp {
+					r.Waits = nil
+					require.NoError(t, c.jours["n1"].Append(r))
+				}
+			}
+		}
+		c.start(1)
+		waits()
+	}
+}
+
+// TestRecoverRefused: a replica that refuses a transaction, for a sync
+// point's or a watermark's barrier, is one vote against its fast path and
+// not the proof that it was not taken: the others may be a fast quorum.
+// Recovered without its coordinator, it must not be invalidated then.
+func TestRecoverRefused(t *testing.T) {
+	recovering := func(c *simCluster, node int, id TxnID, txn *Txn) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return c.node(node).recover(ctx, id, txn, txn.Keys)
+	}
+	t.Run("privileged", func(t *testing.T) {
+		c := newSimCluster(t, 3, 3, 1)
+		c.setRanges(false, 0)
+		txn := appendTxn(t, c.keys[0], 1)
+		id := c.node(0).newTxnID(Write, txn.Keys...)
+		require.True(t, id.Privileged)
+		// Its coordinator decided on the votes of nodes 0 and 1.
+		deps := Deps{}
+		for i := range 2 {
+			rep, err := c.node(i).s.preAccept(&preAcceptReq{ID: id, Txn: txn})
+			require.NoError(t, err)
+			require.True(t, rep.FastVote)
+			deps = deps.with(rep.Deps)
+		}
+		require.True(t, c.node(0).s.fastCommit(id, txn, deps))
+		// Node 2 had a barrier by then, and the coordinator dies.
+		at := id.Timestamp
+		at.HLC++
+		_, err := c.node(2).s.watermark(&watermarkReq{At: at, Ranges: []Range{{Lo: math.MinInt64, Hi: math.MaxInt64}}, Since: []Timestamp{{}}})
+		require.NoError(t, err)
+		rep, err := c.node(2).s.preAccept(&preAcceptReq{ID: id, Txn: txn})
+		require.NoError(t, err)
+		require.Equal(t, stale, rep.Outcome)
+		c.crash(0)
+		require.NoError(t, recovering(c, 2, id, txn))
+		c.start(0)
+		c.settle()
+		for _, nid := range c.ids {
+			require.Len(t, c.stores[nid].data[keyString(c.keys[0])], 1, nid)
+		}
+	})
+	t.Run("unknown votes", func(t *testing.T) {
+		// Without a privileged coordinator, 4 votes of 5 are a fast quorum:
+		// one refusal and two votes leave open whether the two replicas
+		// that do not answer voted, or refused it for a sync point which
+		// then does not know of it. Neither outcome is safe until one does.
+		c := newSimCluster(t, 6, 5, 1)
+		c.setRanges(false, 0)
+		txn := appendTxn(t, c.keys[0], 1)
+		id := c.node(5).newTxnID(Write, txn.Keys...)
+		require.False(t, id.Privileged)
+		for i := 1; i < 5; i++ {
+			rep, err := c.node(i).s.preAccept(&preAcceptReq{ID: id, Txn: txn})
+			require.NoError(t, err)
+			require.True(t, rep.FastVote)
+		}
+		at := id.Timestamp
+		at.HLC++
+		_, err := c.node(0).s.watermark(&watermarkReq{At: at, Ranges: []Range{{Lo: math.MinInt64, Hi: math.MaxInt64}}, Since: []Timestamp{{}}})
+		require.NoError(t, err)
+		c.crash(5)
+		c.crash(3)
+		c.crash(4)
+		require.ErrorIs(t, recovering(c, 0, id, txn), ErrTimeout)
+		c.start(3)
+		c.start(4)
+		require.Eventually(t, func() bool {
+			_ = recovering(c, 0, id, txn)
+			return len(c.stores["n0"].data[keyString(c.keys[0])]) == 1
+		}, 10*time.Second, 50*time.Millisecond)
+	})
+}
+
+// TestForgottenAccept: a replica that forgot a transaction, below the
+// redundancy bound, does not take it up again when the proposal of an outdated
+// recovery arrives: it would apply again, after later ones.
+func TestForgottenAccept(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 1)
+	c.setRanges(true, 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	n, txn := c.node(0), appendTxn(t, c.keys[0], 1)
+	_, err := n.Coordinate(ctx, txn)
+	require.NoError(t, err)
+	id := TxnID{Timestamp: c.stores["n0"].data[keyString(c.keys[0])][0].At, Kind: Write}
+	key := c.keys[:1]
+	require.Eventually(t, func() bool {
+		for i := range c.ids {
+			for _, s := range c.node(i).s.forKeys(id, key, 1) {
+				s.mu.Lock()
+				forgotten := s.forgottenLocked(id, key)
+				s.mu.Unlock()
+				if !forgotten {
+					return false
+				}
+			}
+		}
+		return true
+	}, 20*time.Second, 10*time.Millisecond)
+	unknown := func() {
+		t.Helper()
+		for _, s := range n.s.all {
+			s.mu.Lock()
+			require.Nil(t, s.cmds[id])
+			s.mu.Unlock()
+		}
+	}
+	ballot := Ballot{Epoch: 1, HLC: id.HLC + 1, Node: "n1"}
+	for _, r := range []*acceptReq{
+		{ID: id, Ballot: ballot, ExecuteAt: id.Timestamp, Txn: txn, Keys: key},
+		{ID: id, Ballot: ballot, Keys: key, Invalidate: true},
+	} {
+		rep, err := n.s.accept(r)
+		require.NoError(t, err)
+		require.Equal(t, redundant, rep.Outcome)
+		unknown()
+	}
+	// The dependencies of a decided transaction can still be asked for.
+	rep, err := n.s.accept(&acceptReq{ID: id, Ballot: ballot, ExecuteAt: id.Timestamp, Txn: txn, Keys: key, Recompute: true})
+	require.NoError(t, err)
+	require.Equal(t, ok, rep.Outcome)
+	unknown()
+	// The outdated recovery as a whole: nothing is applied again.
+	_, err = c.node(1).propose(ctx, ballot, id, txn, id.Timestamp, Deps{}, false)
+	require.ErrorIs(t, err, errPreempted)
+	for _, nid := range c.ids {
+		require.Len(t, c.stores[nid].data[keyString(c.keys[0])], 1, nid)
+	}
+}
+
+// TestInvalidateForgotten: a transaction pre-accepted at one replica, and
+// forgotten by the others, is still invalidated there.
+func TestInvalidateForgotten(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 1)
+	c.setRanges(false, 0)
+	txn, key := appendTxn(t, c.keys[0], 1), c.keys[:1]
+	id := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: time.Now().UnixMicro(), Node: "n0"}, Kind: Write}
+	_, err := c.node(0).s.preAccept(&preAcceptReq{ID: id, Txn: txn})
+	require.NoError(t, err)
+	sp := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: id.HLC + 1, Node: "n1"}, Kind: SyncPoint}
+	for i := 1; i < 3; i++ {
+		for _, s := range c.node(i).s.all {
+			require.NoError(t, s.markRedundant(sp, []Range{{Lo: math.MinInt64, Hi: math.MaxInt64}}))
+		}
+	}
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = c.node(0).recover(ctx, id, txn, key)
+		return c.node(0).s.checkStatus(id, nil).Status == Invalidated
+	}, 10*time.Second, 20*time.Millisecond)
+}
+
+// TestRecoverSlowVote: a replica that witnessed a transaction before a barrier
+// did not refuse it, whether it voted for the fast path or not: with 3 of 5
+// replicas, all of them witnesses, a recovery completes.
+func TestRecoverSlowVote(t *testing.T) {
+	c := newSimCluster(t, 6, 5, 1)
+	c.setRanges(false, 0)
+	txn := appendTxn(t, c.keys[0], 1)
+	id := c.node(5).newTxnID(Write, txn.Keys...)
+	require.False(t, id.Privileged)
+	// Node 0 knows of a later conflict: no fast vote.
+	later := id
+	later.HLC++
+	_, err := c.node(0).s.preAccept(&preAcceptReq{ID: later, Txn: appendTxn(t, c.keys[0], 2)})
+	require.NoError(t, err)
+	for i := range 3 {
+		rep, err := c.node(i).s.preAccept(&preAcceptReq{ID: id, Txn: txn})
+		require.NoError(t, err)
+		require.Equal(t, i != 0, rep.FastVote)
+	}
+	at := id.Timestamp
+	at.HLC += 2
+	_, err = c.node(0).s.watermark(&watermarkReq{At: at, Ranges: []Range{{Lo: math.MinInt64, Hi: math.MaxInt64}}, Since: []Timestamp{{}}})
+	require.NoError(t, err)
+	for i := 3; i < 6; i++ {
+		c.crash(i)
+	}
+	// It is remembered through a restart.
+	c.crash(0)
+	c.start(0)
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = c.node(1).recover(ctx, id, txn, txn.Keys)
+		st := c.node(1).s.checkStatus(id, nil).Status
+		require.NotEqual(t, Invalidated, st)
+		return st == Applied
+	}, 20*time.Second, 20*time.Millisecond)
+}
+
+// TestRestartPartStores: after a restart, a store that holds nothing of a
+// transaction which another store of the node holds is not given the other's
+// vote (it had refused it), nor its state (it had not applied its writes).
+func TestRestartPartStores(t *testing.T) {
+	setup := func(t *testing.T) (*simCluster, *Txn, TxnID, []*store) {
+		c := newSimClusterWith(t, 3, 3, 4, nil, 4)
+		c.setRanges(false, 0)
+		a, b := appendTxn(t, c.keys[2], 1), appendTxn(t, c.keys[3], 2)
+		require.NotEqual(t, storeIndex(a.Keys[0], 4), storeIndex(b.Keys[0], 4))
+		txn := *a
+		txn.Keys = []Key{a.Keys[0], b.Keys[0]}
+		id := c.node(1).newTxnID(Write, txn.Keys...)
+		return c, &txn, id, []*store{c.node(0).s.all[storeIndex(a.Keys[0], 4)], c.node(0).s.all[storeIndex(b.Keys[0], 4)]}
+	}
+	t.Run("refused", func(t *testing.T) {
+		c, txn, id, stores := setup(t)
+		at := id.Timestamp
+		at.HLC++
+		k := txn.Keys[0].Token
+		_, err := stores[0].watermark(&watermarkReq{At: at, Ranges: []Range{{Lo: k, Hi: k}}, Since: []Timestamp{{}}})
+		require.NoError(t, err)
+		rep, err := c.node(0).s.preAccept(&preAcceptReq{ID: id, Txn: txn})
+		require.NoError(t, err)
+		require.Equal(t, stale, rep.Outcome)
+		require.True(t, stores[1].has(id))
+		c.crash(0)
+		c.start(0)
+		rec, err := c.node(0).s.beginRecovery(&recoverReq{ID: id, Ballot: Ballot{Epoch: 1, HLC: id.HLC + 1, Node: "n1"}, Txn: txn, Keys: txn.Keys})
+		require.NoError(t, err)
+		require.Equal(t, ok, rec.Outcome)
+		require.False(t, rec.FastVote)
+		require.True(t, rec.Refused)
+	})
+	t.Run("applied", func(t *testing.T) {
+		c, txn, id, stores := setup(t)
+		w := Writes{keyString(txn.Keys[0]): []byte("1"), keyString(txn.Keys[1]): []byte("2")}
+		req := &applyReq{ID: id, ExecuteAt: id.Timestamp, Txn: txn, Writes: w}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		rep, err := stores[1].apply(ctx, req)
+		require.NoError(t, err)
+		require.Equal(t, ok, rep.Outcome)
+		c.crash(0)
+		c.start(0)
+		require.False(t, c.node(0).s.all[stores[0].idx].has(id))
+		// What the others send reaches the store.
+		rep, err = c.node(0).s.apply(ctx, req)
+		require.NoError(t, err)
+		require.Equal(t, ok, rep.Outcome)
+		for _, k := range txn.Keys {
+			require.Len(t, c.stores["n0"].data[keyString(k)], 1)
+		}
+	})
+}

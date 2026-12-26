@@ -30,6 +30,10 @@ type dbMetrics struct {
 	// repairedMismatches counts the ranges where a preview repair found
 	// replicas' repaired data different.
 	repairedMismatches prometheus.Counter
+	// changeStreams are the change streams being served, changesSent the
+	// changes sent on them.
+	changeStreams prometheus.Gauge
+	changesSent   prometheus.Counter
 }
 
 func newMetrics(d *DB) *dbMetrics {
@@ -45,7 +49,11 @@ func newMetrics(d *DB) *dbMetrics {
 		[]string{"direction", "path"})
 	m.repairedMismatches = prometheus.NewCounter(prometheus.CounterOpts{Namespace: ns, Name: "repaired_data_mismatches_total",
 		Help: "Ranges where a preview repair of repaired data found replicas that differ (RepairedDataInconsistencies): repaired data was lost, corrupted or repaired inconsistently."})
-	m.reg.MustRegister(m.latency, m.errors, m.streamed, m.repairedMismatches, &collector{d: d},
+	m.changeStreams = prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "change_streams",
+		Help: "Change streams open on this node (change data capture)."})
+	m.changesSent = prometheus.NewCounter(prometheus.CounterOpts{Namespace: ns, Name: "change_stream_changes_total",
+		Help: "Changes and copied rows sent on this node's change streams."})
+	m.reg.MustRegister(m.latency, m.errors, m.streamed, m.repairedMismatches, m.changeStreams, m.changesSent, &collector{d: d},
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }
@@ -124,6 +132,7 @@ var (
 	compacted     = desc("compacted_bytes_total", "Bytes written by compactions.")
 	writeAmp      = desc("write_amplification", "(flushed + compacted) / flushed bytes.")
 	hintsBytes    = desc("hints_bytes", "Hints stored on this node for nodes that missed writes.")
+	cdcBytes      = desc("cdc_commitlog_bytes", "Commit log segments kept for the changes in them (change data capture), with everything else they hold.")
 	nodes         = desc("cluster_nodes", "Nodes of the cluster by data center, status and liveness, as this node sees them.", "datacenter", "status", "up")
 	epoch         = desc("cluster_metadata_epoch", "The cluster metadata's epoch on this node.")
 	dropped       = desc("messages_dropped_total", "Internode requests dropped because they expired, by verb.", "verb")
@@ -161,6 +170,7 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 		gauge(ch, tableRepair, float64(rs.PendingBytes), t.Keyspace, t.Name, "pending")
 	}
 	em := d.engine.Metrics()
+	gauge(ch, cdcBytes, float64(d.engine.LogBytes()))
 	counter(ch, flushes, float64(em.Flushes))
 	counter(ch, compactions, float64(em.Compactions))
 	counter(ch, anticompacted, float64(em.Anticompactions))

@@ -349,6 +349,23 @@ journal when needed (`AccordCommandStore.loadCommand`).
          a 2-of-3 quorum that had not seen `T (100)` yet — so those
          replicas already saw `O (200)` before `T (100)` and refused
          `FastVote` for `T` even before `O` finishes deciding.
+
+     A replica that refused `T` because of a **barrier** (a sync point's, or
+     a CDC watermark's) is one vote against the fast path, not such a proof
+     (`rep.Refused`). With a privileged coordinator 2 of 3 replicas are a
+     fast quorum: `n0` (the coordinator) and `n1` may have committed `T`
+     while `n2`, which had the barrier already, refused it. If `n0` then
+     dies, recovery on `{n1, n2}` must keep `T`; it does not break the
+     sync point's promise either, whose quorum had `n0` or `n1` in it, so
+     that it has `T` in its dependencies. With 5 replicas or more a quorum
+     of answers may leave open whether every sync point knows of `T`:
+     recovery then asks more replicas (`recoverFrom`, `wide`). (Taking a
+     refusal for a proof invalidated committed transactions at the other
+     replicas, when the coordinator was killed right after a barrier; its
+     own replica then never finished them, nor anything after them on the
+     same keys. `TestRecoverRefused`.) A replica that pre-accepted `T`
+     before the barrier, on the slow path, refused nothing: it remembers
+     that (`Command.Witnessed`), and the sync point has `T` from it.
   2. **Wait and retry (`simpleWait`, `rep.Wait`):** if an earlier
      transaction (`O.TxnID = 50 < T.TxnID (100)`) is only `Accepted` at
      `ExecuteAt = 200` without `T`, seeing `O (50)` before `T (100)` did
@@ -561,11 +578,16 @@ journal when needed (`AccordCommandStore.loadCommand`).
     ranges and returns every transaction there with a lower id.
   - **Barrier:** a replica that witnessed it refuses any new transaction
     with a lower id (PreAccept and the original Accept answer "stale"; a
-    recovery reports a superseding reject). Such a transaction's coordinator
-    recovers it, which invalidates it, and retries with a new id.
+    recovery reports the refusal, `Refused`). Such a transaction's
+    coordinator recovers it and, if that invalidated it, retries with a new
+    id.
   - **Applying:** a sync point is applied once every one of its
     dependencies has applied, so afterwards every transaction with a lower
-    id on its ranges has applied or can never commit.
+    id on its ranges has applied or can never commit. The keys it waits on
+    are journaled with it (`Command.Waits`): replayed without them after a
+    restart, it applied at once, was counted as applied at that replica, and
+    the others forgot transactions which it never got
+    (`TestSyncPointRestart`).
   - **Abandoned ones:** a sync point is never recovered. One its coordinator
     abandons only leaves barriers, and is invalidated locally after a while.
 - **Epoch synchronisation**: for each new epoch, in order, the epoch-sync
@@ -616,8 +638,18 @@ journal when needed (`AccordCommandStore.loadCommand`).
     retried at every tick they piled up by the thousand an hour.
   - **Forgetting:** below the bound, applied and invalidated records are
     forgotten (with their journal records).
+  - **Crashes** (`reapply.go`): the commit log is synced every 10 seconds
+    by default, so a crash loses the last writes of the tables, though the
+    journal says they applied. A node applies the writes its journal has
+    again before it starts, and syncs its commit log before it adopts a
+    bound, which has it forget them.
   - **Late messages:** a late message about a forgotten transaction is
-    refused (PreAccept, Accept), and its recovery reports it durable.
+    refused (PreAccept, Accept, also an outdated recovery's), and its
+    recovery reports it durable. Were a recovery's Accept taken, forgetting
+    having lost the ballot promised since, the transaction would apply again
+    after later ones. If only some replicas forgot it and the others never
+    decided it, it is invalidated: those that said they forgot it count as
+    agreeing.
   - **Unknown dependencies:** below the bound they count as applied.
   - **Missed bounds:** a replica that missed a bound and waits on a
     transaction the others forgot learns the bound from their status reply
@@ -746,6 +778,13 @@ journal when needed (`AccordCommandStore.loadCommand`).
     part claims every key, so a sync point's status is its least advanced
     store's, with every store's dependencies: another replica adopts it
     whole only once every store holds its part.
+  - **Gained keys:** when a new epoch gives the node keys of a transaction in
+    a store that does not hold it, the store gets a copy of another store's
+    command (`rescan`, `adopt`). A store that had such keys at the
+    transaction's own epoch does not, except of an invalidation: if it holds
+    nothing, it refused the transaction, or a crash came before it recorded
+    it. A copy would turn the refusal into a vote, or count writes as
+    applied here that were not (`TestRestartPartStores`).
   - **Waiting stores:** a store whose commands wait on a transaction gets
     every message about it, whatever keys the message names. An
     invalidation fetched from replicas that hold it under another store's

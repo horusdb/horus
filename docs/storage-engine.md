@@ -41,6 +41,7 @@ Cassandra sstable importer if that becomes necessary.
 |---|---|---|---|
 | Commit log (WAL) | ✓ segmented; a segment is deleted once every table that wrote to it has flushed past it | | `CommitLog` |
 | Memtable memory budget | ✓ when mutable memtables exceed a fraction of the budget, the largest is flushed; writes stall when the budget is exhausted | | `memtable_heap_space`, `MemtableCleaner` |
+| Commit log kept for change data capture | ✓ segments with change records are hard-linked into `cdc_raw` before deletion, until the changes expire ([cdc.md](cdc.md)) | Records only the commit log has (`Batch.Log`), read back in key order | `CommitLogSegmentManagerCDC` |
 | WAL space limit | ✓ when live segments exceed it, the tables pinning the oldest segment are flushed | | `commitlog_total_space`, `flushDataFrom` |
 | Manifest | ✓ one log of edits for all tables | | per-table directories and transaction logs |
 | Memtable, flush | | ✓ | `ColumnFamilyStore` memtables |
@@ -180,6 +181,9 @@ repair, hinted handoff and client-supplied timestamps cause routinely. So:
 5. Flushes run in the background, oldest first. A flush writes one sstable
    into the table's directory, records it and the table's flushed sequence
    number in the manifest, and deletes WAL segments no table still needs.
+   (A memtable whose rows were written with change records in the current
+   segment is flushed after a sync of it, so that no crash keeps the rows
+   without them.)
 
 ## 6. Manifest and recovery
 
