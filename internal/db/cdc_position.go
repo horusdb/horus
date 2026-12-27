@@ -4,24 +4,28 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/horusdb/horus/changestream"
 	"github.com/horusdb/horus/internal/accord"
 	"github.com/horusdb/horus/internal/storage/lsm"
+	"github.com/horusdb/horus/internal/types"
 )
 
 // The position of a stream as clients see it (changestream.Position), and
 // may write it: how far each token range of each table is read, as the
 // timestamp whose changes, and later ones, are to come.
 //
-// A cursor (cdcPosition, or the key of a change) is the timestamp's epoch
-// and HLC, and what follows them only when it lies within a transaction's
-// changes: watermarks are taken as positions without their node.
+// A cursor (cdcPosition, or the key of a change) is given as its epoch and
+// HLC. If it lies within a transaction's changes, as a request had enough of
+// them, those of the transaction are sent again to a client that resumes.
 
 // cdcToken is a stream's position.
 type cdcToken struct {
@@ -64,7 +68,9 @@ func (p *cdcPiece) plain() bool {
 	return !p.copying && p.since == 0 && len(p.cursor) == cdcPlainCursor
 }
 
-func (t *cdcToken) encode() *changestream.Position {
+// encode returns the position for the client; sc has the definitions of the
+// tables being copied.
+func (t *cdcToken) encode(sc *Schema) *changestream.Position {
 	out := &changestream.Position{}
 	low := t.common()
 	// Tables that were read equally far, as those read with the same
@@ -81,10 +87,12 @@ func (t *cdcToken) encode() *changestream.Position {
 		}
 		pieces = mergePieces(pieces)
 		var same []byte
-		for _, p := range pieces {
+		ranges := make([]*changestream.Position_Range, len(pieces))
+		for i, p := range pieces {
+			ranges[i] = p.encode(sc.byCDC[tb.log])
 			same = binary.BigEndian.AppendUint64(same, uint64(p.Lo))
 			same = binary.BigEndian.AppendUint64(same, uint64(p.Hi))
-			same = binary.AppendVarint(appendBytes(appendBytes(same, p.cursor), p.after), p.since)
+			same = binary.AppendVarint(appendBytes(appendBytes(same, p.cursor), []byte(ranges[i].Copied)), p.since)
 			if p.copying {
 				same = append(same, 1)
 			} else {
@@ -93,10 +101,7 @@ func (t *cdcToken) encode() *changestream.Position {
 		}
 		part := parts[string(same)]
 		if part == nil {
-			part = &changestream.Position_Part{}
-			for _, p := range pieces {
-				part.Ranges = append(part.Ranges, p.encode())
-			}
+			part = &changestream.Position_Part{Ranges: ranges}
 			parts[string(same)] = part
 			out.Parts = append(out.Parts, part)
 		}
@@ -106,17 +111,17 @@ func (t *cdcToken) encode() *changestream.Position {
 	return out
 }
 
-func (p *cdcPiece) encode() *changestream.Position_Range {
-	r := &changestream.Position_Range{Copying: p.copying, Copied: p.after}
+func (p *cdcPiece) encode(t *Table) *changestream.Position_Range {
+	r := &changestream.Position_Range{Copying: p.copying}
+	if len(p.after) > 0 {
+		r.Copied = keyText(t, p.after)
+	}
 	if p.Lo != math.MinInt64 || p.Hi != math.MaxInt64 {
 		r.Tokens = &changestream.TokenRange{First: p.Lo, Last: p.Hi}
 	}
 	if len(p.cursor) > 0 {
 		r.Epoch = int64(binary.BigEndian.Uint64(p.cursor))
 		r.Timestamp = int64(binary.BigEndian.Uint64(p.cursor[8:]))
-		if len(p.cursor) > cdcPlainCursor {
-			r.Within = p.cursor[16:]
-		}
 		if r.Epoch > 0 {
 			r.Since = p.since
 		}
@@ -127,31 +132,144 @@ func (p *cdcPiece) encode() *changestream.Position_Range {
 // cdcPlainCursor is the length of the cursor of an epoch and an HLC only.
 const cdcPlainCursor = 17
 
+// keyText is a row's key as clients see it: its primary key as JSON, or 0x
+// and its bytes if that would not lead back to the same key. (A copy may also
+// have stopped at a range tombstone.)
+func keyText(t *Table, key []byte) string {
+	if t != nil {
+		if s, err := keyJSON(t, key); err == nil {
+			if back, err := parseKeyText(t, s); err == nil && bytes.Equal(back, key) {
+				return s
+			}
+		}
+	}
+	return "0x" + hex.EncodeToString(key)
+}
+
+func keyJSON(t *Table, key []byte) (string, error) {
+	_, pk, suffix, err := parsePartition(key)
+	if err != nil {
+		return "", err
+	}
+	vals, err := splitPartitionKey(pk, len(t.PartitionKey))
+	if err != nil {
+		return "", err
+	}
+	columns := t.PartitionKey
+	if len(suffix) != 1 || suffix[0] != headerSuffix {
+		ck, err := parseClustering(t, suffix)
+		if err != nil {
+			return "", err
+		}
+		vals, columns = append(slices.Clone(vals), ck...), append(slices.Clone(columns), t.Clustering...)
+	}
+	out := []byte("{")
+	for i, c := range columns {
+		if i > 0 {
+			out = append(out, ", "...)
+		}
+		name, err := json.Marshal(c.Name)
+		if err != nil {
+			return "", err
+		}
+		out = append(append(append(out, name...), ": "...), types.ToJSON(c.Type, vals[i])...)
+	}
+	return string(append(out, '}')), nil
+}
+
+// errOtherKey: the columns of a key are not the table's primary key.
+var errOtherKey = errors.New("copied has other columns than the primary key")
+
+// parseKeyText is the key of keyText.
+func parseKeyText(t *Table, s string) ([]byte, error) {
+	if h, ok := strings.CutPrefix(s, "0x"); ok {
+		key, err := hex.DecodeString(h)
+		if err == nil {
+			_, _, _, err = parsePartition(key)
+		}
+		return key, err
+	}
+	v, err := types.ParseJSON(s)
+	if err != nil {
+		return nil, err
+	}
+	fields, ok := v.(map[string]any)
+	if !ok {
+		return nil, errors.New("copied is not a JSON object")
+	}
+	static := len(fields) == len(t.PartitionKey) && len(t.Clustering) > 0
+	if !static && len(fields) != len(t.PartitionKey)+len(t.Clustering) {
+		return nil, errOtherKey
+	}
+	value := func(c *Column) ([]byte, error) {
+		f, ok := fields[c.Name]
+		if !ok {
+			return nil, errOtherKey
+		}
+		b, err := types.FromJSON(c.Type, f)
+		if err == nil && b == nil {
+			err = fmt.Errorf("copied has no value of %s", c.Name)
+		}
+		return b, err
+	}
+	pk := make([][]byte, len(t.PartitionKey))
+	for i, c := range t.PartitionKey {
+		if pk[i], err = value(c); err != nil {
+			return nil, err
+		}
+	}
+	key := partitionPrefix(serializePartitionKey(pk))
+	if static {
+		return append(key, headerSuffix), nil
+	}
+	ck := make([][]byte, len(t.Clustering))
+	for i, c := range t.Clustering {
+		if ck[i], err = value(c); err != nil {
+			return nil, err
+		}
+	}
+	return appendClustering(key, t, ck)
+}
+
+// find sets where the copy was, from what the client sent, in the table as
+// it is now. If its primary key's columns have other names since, the range
+// is copied again.
+func (p *cdcPiece) find(t *Table) error {
+	if p.copied == "" {
+		return nil
+	}
+	key, err := parseKeyText(t, p.copied)
+	if errors.Is(err, errOtherKey) {
+		key, err = nil, nil
+	}
+	if err != nil {
+		return fmt.Errorf("copied is not a key of table %s: %v", tableName(t.Keyspace, t.Name), err)
+	}
+	if key != nil && !p.contains(tokenOf(key)) {
+		return errors.New("copied is not in the token range")
+	}
+	p.after, p.copied = key, ""
+	return nil
+}
+
 func decodeRange(r *changestream.Position_Range) (*cdcPiece, error) {
-	p := &cdcPiece{tokens: tokens{math.MinInt64, math.MaxInt64}, copying: r.Copying}
+	p := &cdcPiece{tokens: tokens{math.MinInt64, math.MaxInt64}, copying: r.Copying, copied: r.Copied}
 	if r.Tokens != nil {
 		p.tokens = tokens{r.Tokens.First, r.Tokens.Last}
 	}
-	if len(r.Copied) > 0 {
-		if _, _, _, err := parsePartition(r.Copied); err != nil || !r.Copying {
-			return nil, errors.New("copied is not where a copy was")
-		}
-		p.after = r.Copied
-	}
 	switch {
+	case r.Copied != "" && !r.Copying:
+		return nil, errors.New("copied in a range that is not being copied")
 	case p.Lo > p.Hi:
 		return nil, errors.New("a token range ends before it starts")
 	case r.Timestamp < 0 || r.Epoch < 0 || r.Since < 0:
 		return nil, errors.New("a negative timestamp")
 	case r.Timestamp > 0:
 		p.cursor = cdcPosition(accord.Timestamp{Epoch: r.Epoch, HLC: r.Timestamp})
-		if len(r.Within) > 0 {
-			p.cursor = append(p.cursor[:16], r.Within...)
-		}
 		if p.since = r.Since; r.Epoch == 0 {
 			p.since = r.Timestamp
 		}
-	case !r.Copying || len(r.Copied) > 0 || r.Epoch > 0 || len(r.Within) > 0:
+	case !r.Copying || len(r.Copied) > 0 || r.Epoch > 0:
 		return nil, errors.New("a range has no timestamp")
 	}
 	return p, nil
@@ -192,7 +310,7 @@ func decodePosition(pos *changestream.Position, now time.Time) (*cdcToken, error
 				return tb, nil
 			}
 			for _, r := range part.Ranges {
-				if r.Timestamp == 0 || r.Timestamp != part.Ranges[0].Timestamp || r.Copying || r.Epoch != 0 || len(r.Within) > 0 || t.Ended {
+				if r.Timestamp == 0 || r.Timestamp != part.Ranges[0].Timestamp || r.Copying || r.Epoch != 0 || t.Ended {
 					return nil, errors.New("a table without its log begins at a time: one timestamp for all its ranges, and nothing else")
 				}
 			}

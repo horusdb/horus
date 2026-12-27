@@ -54,6 +54,8 @@ type cdcPiece struct {
 	// changes above cursor follow.
 	copying bool
 	after   []byte
+	// copied is after as the client sent it, until find.
+	copied string
 	// since, if not 0, is the time a client chose to begin at: until cursor
 	// is at a watermark, changes made before it are not sent.
 	since int64
@@ -185,11 +187,16 @@ func (c *ChangeStreamServer) Stream(req *changestream.StreamRequest, srv changes
 			for _, pc := range at.pieces { // (tables may share them)
 				c := *pc
 				c.floor = c.cursor
+				if def := sc.byCDC[t.log]; def != nil {
+					if err := c.find(def); err != nil {
+						return status.Errorf(codes.InvalidArgument, "the position: %v", err)
+					}
+				}
 				t.pieces = append(t.pieces, &c)
 			}
 			if len(req.Ranges) > 0 {
 				var covered bool
-				if t.pieces, covered = clipPieces(at.pieces, s.ranges); !covered {
+				if t.pieces, covered = clipPieces(t.pieces, s.ranges); !covered {
 					return status.Errorf(codes.InvalidArgument, "the position does not cover the token ranges of table %s", tableName(t.keyspace, t.name))
 				}
 			}
@@ -851,7 +858,7 @@ func (s *cdcStream) respond(resp *changestream.StreamResponse) error {
 			out.Schema, t.schema = sc, version
 		}
 	}
-	resp.Position = tok.encode()
+	resp.Position = tok.encode(s.checked)
 	return s.srv.Send(resp)
 }
 

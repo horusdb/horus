@@ -114,6 +114,9 @@ furthest behind, up to some seconds: nothing is sent again for it.
 
 `cdc-client` keeps it as JSON in its `-position-file`.
 
+While a table is copied, its ranges have `copying`, and the primary key of the
+last row copied: `copied: {"id": 9000000}`.
+
 To resume, send it back as it is: `log`, `epoch`, `copied` and the others say
 exactly where the client was. To begin at a **time of its choice**, a client
 writes a timestamp and nothing else, for tables it names, or, without `tables`,

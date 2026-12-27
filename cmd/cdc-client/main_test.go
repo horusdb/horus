@@ -96,7 +96,7 @@ func TestPositionFile(t *testing.T) {
 	require.Nil(t, pos)
 	want := &changestream.Position{Parts: []*changestream.Position_Part{{
 		Tables: []*changestream.Position_Table{{Keyspace: "ks", Table: "t", Log: 3}},
-		Ranges: []*changestream.Position_Range{{Timestamp: 1798353496545378, Epoch: 10, Within: []byte{0, 1}}}}}}
+		Ranges: []*changestream.Position_Range{{Timestamp: 1798353496545378, Epoch: 10, Copying: true, Copied: `{"id": 7}`}}}}}
 	require.NoError(t, savePosition(name, want))
 	pos, err = readPosition(name)
 	require.NoError(t, err)

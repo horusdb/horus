@@ -1172,13 +1172,15 @@ type Position_Range struct {
 	// The version of the metadata timestamp belongs to: it comes before
 	// the time in the order of changes. Not set in a time a client chose.
 	Epoch int64 `protobuf:"varint,3,opt,name=epoch,proto3" json:"epoch,omitempty"`
-	// The rows are being copied: those up to copied were sent.
-	Copying bool   `protobuf:"varint,4,opt,name=copying,proto3" json:"copying,omitempty"`
-	Copied  []byte `protobuf:"bytes,5,opt,name=copied,proto3" json:"copied,omitempty"`
-	// Set when the changes of timestamp were sent in part: up to this one.
-	Within []byte `protobuf:"bytes,6,opt,name=within,proto3" json:"within,omitempty"`
+	// The rows are being copied, in the order of their tokens.
+	Copying bool `protobuf:"varint,4,opt,name=copying,proto3" json:"copying,omitempty"`
+	// The primary key of the last row copied, as JSON: {"id": 7}. (Only
+	// the partition key's columns if that was its static row. A key that
+	// JSON has no exact form of is 0x and its bytes, in horus's own form.)
+	// Empty: none yet.
+	Copied string `protobuf:"bytes,5,opt,name=copied,proto3" json:"copied,omitempty"`
 	// Set while the changes since a time a client chose are looked for.
-	Since         int64 `protobuf:"varint,7,opt,name=since,proto3" json:"since,omitempty"`
+	Since         int64 `protobuf:"varint,6,opt,name=since,proto3" json:"since,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1241,18 +1243,11 @@ func (x *Position_Range) GetCopying() bool {
 	return false
 }
 
-func (x *Position_Range) GetCopied() []byte {
+func (x *Position_Range) GetCopied() string {
 	if x != nil {
 		return x.Copied
 	}
-	return nil
-}
-
-func (x *Position_Range) GetWithin() []byte {
-	if x != nil {
-		return x.Within
-	}
-	return nil
+	return ""
 }
 
 func (x *Position_Range) GetSince() int64 {
@@ -1330,7 +1325,7 @@ const file_changestream_proto_rawDesc = "" +
 	"\n" +
 	"TokenRange\x12\x14\n" +
 	"\x05first\x18\x01 \x01(\x12R\x05first\x12\x12\n" +
-	"\x04last\x18\x02 \x01(\x12R\x04last\"\xc1\x04\n" +
+	"\x04last\x18\x02 \x01(\x12R\x04last\"\xa9\x04\n" +
 	"\bPosition\x12:\n" +
 	"\x05parts\x18\x01 \x03(\v2$.horus.changestream.v1.Position.PartR\x05parts\x1a\x84\x01\n" +
 	"\x04Part\x12=\n" +
@@ -1342,15 +1337,14 @@ const file_changestream_proto_rawDesc = "" +
 	"\x03log\x18\x03 \x01(\x04R\x03log\x12\x18\n" +
 	"\acolumns\x18\x04 \x03(\tR\acolumns\x12\x14\n" +
 	"\x05ended\x18\x05 \x01(\bR\x05ended\x12\x1b\n" +
-	"\tend_epoch\x18\x06 \x01(\x03R\bendEpoch\x1a\xd6\x01\n" +
+	"\tend_epoch\x18\x06 \x01(\x03R\bendEpoch\x1a\xbe\x01\n" +
 	"\x05Range\x129\n" +
 	"\x06tokens\x18\x01 \x01(\v2!.horus.changestream.v1.TokenRangeR\x06tokens\x12\x1c\n" +
 	"\ttimestamp\x18\x02 \x01(\x03R\ttimestamp\x12\x14\n" +
 	"\x05epoch\x18\x03 \x01(\x03R\x05epoch\x12\x18\n" +
 	"\acopying\x18\x04 \x01(\bR\acopying\x12\x16\n" +
-	"\x06copied\x18\x05 \x01(\fR\x06copied\x12\x16\n" +
-	"\x06within\x18\x06 \x01(\fR\x06within\x12\x14\n" +
-	"\x05since\x18\a \x01(\x03R\x05since\"\xa4\x01\n" +
+	"\x06copied\x18\x05 \x01(\tR\x06copied\x12\x14\n" +
+	"\x05since\x18\x06 \x01(\x03R\x05since\"\xa4\x01\n" +
 	"\x0eStreamResponse\x12;\n" +
 	"\x06tables\x18\x01 \x03(\v2#.horus.changestream.v1.TableChangesR\x06tables\x12;\n" +
 	"\bposition\x18\x02 \x01(\v2\x1f.horus.changestream.v1.PositionR\bposition\x12\x18\n" +

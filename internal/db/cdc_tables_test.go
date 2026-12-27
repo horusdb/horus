@@ -3,6 +3,8 @@ package db
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -21,6 +23,8 @@ import (
 
 	"github.com/horusdb/horus/changestream"
 	"github.com/horusdb/horus/internal/accord"
+	"github.com/horusdb/horus/internal/storage/lsm"
+	"github.com/horusdb/horus/internal/types"
 )
 
 // createTables makes n followed tables, t0 and so on.
@@ -413,9 +417,13 @@ func TestCDCPosition(t *testing.T) {
 		}
 		tok.tables = append(tok.tables, tb)
 	}
-	key := cdcKey(accord.Timestamp{Epoch: 3, HLC: 9, Node: "n1"}, []byte("pk"), 2)
-	tok.tables[3].pieces = []*cdcPiece{{tokens: tokens{-5, 5}, copying: true, cursor: cdcPosition(tableTime(2)), after: partitionPrefix([]byte("x"))},
-		{tokens: tokens{6, 9}, copying: true}, {tokens: tokens{100, math.MaxInt64}, cursor: key, since: 7}}
+	intKey := partitionPrefix(int32Bytes(1)) // (a negative token)
+	def := &Table{PartitionKey: []*Column{{Name: "id", Type: types.IntType}}}
+	sc := &Schema{byCDC: map[lsm.TableID]*Table{77: def}}
+	row1, err := appendClustering(intKey, def, nil)
+	require.NoError(t, err)
+	tok.tables[3].pieces = []*cdcPiece{{tokens: tokens{math.MinInt64, 5}, copying: true, cursor: cdcPosition(tableTime(2)), after: row1},
+		{tokens: tokens{6, 9}, copying: true}, {tokens: tokens{100, math.MaxInt64}, cursor: cdcPosition(accord.Timestamp{Epoch: 3, HLC: 9}), since: 7}}
 	tok.tables[4].done, tok.tables[4].end = true, 12
 	tok.tables[5].pieces = []*cdcPiece{{tokens: tokens{math.MinInt64, math.MaxInt64}, cursor: cdcPosition(accord.Timestamp{HLC: 8}), since: 8}}
 	for _, tb := range tok.tables {
@@ -423,9 +431,13 @@ func TestCDCPosition(t *testing.T) {
 			pc.floor = pc.cursor
 		}
 	}
-	pos := tok.encode()
+	pos := tok.encode(sc)
 	require.Len(t, pos.Parts, 3)
 	require.Less(t, proto.Size(pos), 4000)
+	require.Equal(t, `{"id": 1}`, pos.Parts[1].Ranges[0].Copied)
+	// A cursor within a transaction is given as the transaction's time.
+	cut := &cdcPiece{tokens: tokens{0, 1}, cursor: cdcKey(accord.Timestamp{Epoch: 3, HLC: 9, Node: "n1"}, []byte("pk"), 2)}
+	require.Equal(t, [2]int64{3, 9}, [2]int64{cut.encode(nil).Epoch, cut.encode(nil).Timestamp})
 	js, err := protojson.Marshal(pos)
 	require.NoError(t, err)
 	sent := &changestream.Position{}
@@ -439,6 +451,7 @@ func TestCDCPosition(t *testing.T) {
 		require.Equal(t, [3]any{tb.log, tb.done, tb.end}, [3]any{got.log, got.done, got.end})
 		require.Len(t, got.pieces, len(tb.pieces))
 		for j, pc := range tb.pieces {
+			require.NoError(t, got.pieces[j].find(def))
 			require.Equal(t, pc.tokens, got.pieces[j].tokens)
 			require.True(t, pc.sameState(&cdcPiece{copying: got.pieces[j].copying, cursor: got.pieces[j].cursor, since: got.pieces[j].since}) || len(pc.after) > 0)
 			require.Equal(t, string(pc.cursor), string(got.pieces[j].cursor))
@@ -453,7 +466,7 @@ func TestCDCPosition(t *testing.T) {
 		{tokens: tokens{10, math.MaxInt64}, cursor: at(7), floor: at(5)}}},
 		{keyspace: "ks", name: "b", log: 2, done: true, pieces: []*cdcPiece{{tokens: tokens{0, 1}, cursor: at(2)}}}}}
 	var times []int64
-	for _, p := range quiet.encode().Parts {
+	for _, p := range quiet.encode(sc).Parts {
 		for _, r := range p.Ranges {
 			times = append(times, r.Timestamp)
 		}
@@ -479,8 +492,8 @@ func TestCDCPosition(t *testing.T) {
 		"negative":        {of(ks, &rng{Timestamp: -1})},
 		"overlap":         {of(ks, &rng{Timestamp: 1}, &rng{Timestamp: 1})},
 		"backwards":       {of(ks, &rng{Timestamp: 1, Tokens: &changestream.TokenRange{First: 2, Last: 1}})},
-		"bad copied":      {of(ks, &rng{Timestamp: 1, Epoch: 1, Copying: true, Copied: []byte("x")})},
-		"copied alone":    {of(ks, &rng{Timestamp: 1, Epoch: 1, Copied: partitionPrefix([]byte("x"))})},
+		"copied alone":    {of(ks, &rng{Timestamp: 1, Epoch: 1, Copied: `{"id": 7}`})},
+		"copied, no time": {of(ks, &rng{Copying: true, Copied: `{"id": 7}`})},
 		"twice":           {of(ks, &rng{Timestamp: 1}), of(ks, &rng{Timestamp: 2})},
 		"two rests":       {of(nil, &rng{Timestamp: 1}), of(nil, &rng{Timestamp: 2})},
 		"rest with epoch": {of(nil, &rng{Timestamp: 1, Epoch: 1})},
@@ -490,6 +503,89 @@ func TestCDCPosition(t *testing.T) {
 	} {
 		_, err := decodePosition(&changestream.Position{Parts: parts}, now)
 		require.Error(t, err, name)
+	}
+}
+
+// TestCDCKeyText: the keys of copied rows are read back from their text.
+func TestCDCKeyText(t *testing.T) {
+	col := func(name string, typ *types.Type, desc bool) *Column {
+		return &Column{Name: name, Type: typ, Desc: desc}
+	}
+	def := &Table{Keyspace: "ks", Name: "t", PartitionKey: []*Column{col("a", types.TextType, false), col("B", types.IntType, false)},
+		Clustering: []*Column{col("c", types.TimestampType, true), col("d", types.BlobType, false), col("e", types.DoubleType, false)}}
+	key := func(a string, b int, e float64) []byte {
+		p := partitionPrefix(serializePartitionKey([][]byte{[]byte(a), int32Bytes(b)}))
+		k, err := appendClustering(p, def, [][]byte{binary.BigEndian.AppendUint64(nil, 1769853600123), {0, 0xff}, binary.BigEndian.AppendUint64(nil, math.Float64bits(e))})
+		require.NoError(t, err)
+		return k
+	}
+	static := append(partitionPrefix(serializePartitionKey([][]byte{[]byte("x"), int32Bytes(1)})), headerSuffix)
+	whole := tokens{math.MinInt64, math.MaxInt64}
+	for want, k := range map[string][]byte{
+		`{"a": "x\"y", "B": -1, "c": "2026-01-31 10:00:00.123Z", "d": "0x00ff", "e": 1.5}`: key("x\"y", -1, 1.5),
+		`{"a": "x", "B": 1}`: static,
+		// What JSON has no form of, or another one.
+		"0x" + hex.EncodeToString(key("x", 1, math.NaN())): key("x", 1, math.NaN()),
+		"0x" + hex.EncodeToString(key("\xff", 1, 1)):       key("\xff", 1, 1),
+	} {
+		require.Equal(t, want, keyText(def, k))
+		p := &cdcPiece{tokens: whole, copying: true, copied: want}
+		require.NoError(t, p.find(def))
+		require.Equal(t, k, p.after)
+	}
+	for _, bad := range []string{"x", "7", "0xzz", "0x00", `{"a": "x", "B": "y"}`, `{"a": "x", "B": null}`} {
+		require.Error(t, (&cdcPiece{tokens: whole, copied: bad}).find(def), bad)
+	}
+	require.Error(t, (&cdcPiece{tokens: tokens{0, 0}, copied: `{"a": "x", "B": 1}`}).find(def), "another range's")
+	// Columns renamed since: the range is copied again.
+	p := &cdcPiece{tokens: whole, copying: true, copied: `{"old": "x", "B": 1}`}
+	require.NoError(t, p.find(def))
+	require.Empty(t, p.after)
+}
+
+// TestCDCCopyResumed: a copy goes on after the last row it says it copied.
+func TestCDCCopyResumed(t *testing.T) {
+	c := newCDCCluster(t, 3, nil)
+	c.ok(0, one, `CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}`)
+	c.ok(0, one, `CREATE TABLE ks.big (p int, c text, v text, PRIMARY KEY (p, c)) WITH transactional_mode = 'full' AND cdc = true`)
+	big := strings.Repeat("x", 100_000)
+	const rows = 60
+	for i := range rows {
+		c.ok(i%3, quorum, `INSERT INTO ks.big (p, c, v) VALUES (?, ?, '`+big+`')`, i%2, fmt.Sprint("k", i))
+	}
+	seen := map[string]int{}
+	var pos *changestream.Position
+	resumed := 0
+	for copying := true; copying; {
+		s := c.stream(resumed%3, &changestream.StreamRequest{Tables: []*changestream.TableRequest{{Select: "SELECT * FROM ks.big"}}, Position: pos})
+		var sc *changestream.Schema
+		for at := ""; copying && at == ""; { // until within a range
+			r, err := s.s.Recv()
+			require.NoError(t, err)
+			for _, tb := range r.Tables {
+				if tb.Schema != nil {
+					sc = tb.Schema
+				}
+				for _, ch := range tb.Changes {
+					seen[changedKey(sc, ch)]++
+				}
+			}
+			pos, copying = r.Position, r.Copying
+			for _, p := range pos.Parts {
+				for _, rg := range p.Ranges {
+					at += rg.Copied
+				}
+			}
+			if at != "" {
+				require.Regexp(t, `^\{"p": \d, "c": "k\d+"\}`, at)
+				resumed++
+			}
+		}
+	}
+	require.Greater(t, resumed, 1)
+	require.Len(t, seen, rows)
+	for k, n := range seen {
+		require.Equal(t, 1, n, k)
 	}
 }
 

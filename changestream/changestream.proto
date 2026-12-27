@@ -100,13 +100,15 @@ message Position {
     // The version of the metadata timestamp belongs to: it comes before
     // the time in the order of changes. Not set in a time a client chose.
     int64 epoch = 3;
-    // The rows are being copied: those up to copied were sent.
+    // The rows are being copied, in the order of their tokens.
     bool copying = 4;
-    bytes copied = 5;
-    // Set when the changes of timestamp were sent in part: up to this one.
-    bytes within = 6;
+    // The primary key of the last row copied, as JSON: {"id": 7}. (Only
+    // the partition key's columns if that was its static row. A key that
+    // JSON has no exact form of is 0x and its bytes, in horus's own form.)
+    // Empty: none yet.
+    string copied = 5;
     // Set while the changes since a time a client chose are looked for.
-    int64 since = 7;
+    int64 since = 6;
   }
 }
 

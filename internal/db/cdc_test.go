@@ -171,8 +171,8 @@ func streamText(sc *changestream.Schema, r *changestream.Row) string {
 	return strings.Join(out, " ")
 }
 
-// keyText is the primary key of the row that a change is of.
-func keyText(sc *changestream.Schema, c *changestream.Change) string {
+// changedKey is the primary key of the row that a change is of.
+func changedKey(sc *changestream.Schema, c *changestream.Change) string {
 	r := c.After
 	if r == nil {
 		r = c.Before
@@ -191,7 +191,7 @@ func changeText(sc *changestream.Schema, c *changestream.Change) string {
 	if c.Static {
 		op += " STATIC"
 	}
-	return fmt.Sprintf("%s {%s}: {%s} -> {%s}", op, keyText(sc, c), streamText(sc, c.Before), streamText(sc, c.After))
+	return fmt.Sprintf("%s {%s}: {%s} -> {%s}", op, changedKey(sc, c), streamText(sc, c.Before), streamText(sc, c.After))
 }
 
 // testStream is a stream, read in the test's goroutine.
@@ -647,9 +647,9 @@ func (f *follower) handle(schemas map[string]*changestream.Schema, r *changestre
 }
 
 func (f *follower) change(table string, sc *changestream.Schema, c *changestream.Change) {
-	key := table + " " + keyText(sc, c)
+	key := table + " " + changedKey(sc, c)
 	if c.Static {
-		key = table + " static " + keyText(sc, c)
+		key = table + " static " + changedKey(sc, c)
 	}
 	after := table + " " + streamText(sc, c.After)
 	if c.Operation == changestream.Operation_COPY {
