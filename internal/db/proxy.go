@@ -736,6 +736,7 @@ func (p *proxy) metadataChanged(s *Schema) {
 	p.placeMu.Unlock()
 	p.setOwnedRanges(s)
 	p.accordTopology(s)
+	p.cdc.ended(s)
 	p.g.Update(func(st *cluster.EndpointState) { st.Epoch = s.Epoch })
 }
 

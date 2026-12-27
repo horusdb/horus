@@ -15,14 +15,30 @@ import (
 )
 
 // ToJSON renders a value as JSON (AbstractType.toJSONString); nil is null.
-func ToJSON(t *Type, v []byte) string {
+func ToJSON(t *Type, v []byte) string { return toJSON(t, v, false) }
+
+// ExactJSON is ToJSON, but FromJSON reads the same value back: ToJSON has
+// null for what JSON has no form of, such as NaN and empty numbers.
+func ExactJSON(t *Type, v []byte) string { return toJSON(t, v, true) }
+
+func toJSON(t *Type, v []byte, exact bool) string {
 	if v == nil {
 		return "null"
 	}
 	if len(v) == 0 && t.Kind != Text && t.Kind != Ascii && t.Kind != Blob {
+		if exact {
+			return `""`
+		}
 		return "null"
 	}
 	str := func(s string) string {
+		if exact { // (without escaping <, > and &)
+			var b strings.Builder
+			e := json.NewEncoder(&b)
+			e.SetEscapeHTML(false)
+			_ = e.Encode(s)
+			return strings.TrimSuffix(b.String(), "\n")
+		}
 		b, _ := json.Marshal(s)
 		return string(b)
 	}
@@ -48,6 +64,9 @@ func ToJSON(t *Type, v []byte) string {
 			f = math.Float64frombits(binary.BigEndian.Uint64(v))
 		}
 		if math.IsNaN(f) || math.IsInf(f, 0) {
+			if exact {
+				return str(strings.Replace(strings.TrimPrefix(strconv.FormatFloat(f, 'g', -1, 64), "+"), "Inf", "Infinity", 1))
+			}
 			// JSON has no NaN or infinities (DoubleType.toJSONString).
 			return "null"
 		}
@@ -59,10 +78,18 @@ func ToJSON(t *Type, v []byte) string {
 	case UUID, Timeuuid:
 		return str(FormatUUID(v))
 	case Timestamp:
-		return str(time.UnixMilli(int64(binary.BigEndian.Uint64(v))).UTC().Format("2006-01-02 15:04:05.000Z"))
+		at := time.UnixMilli(int64(binary.BigEndian.Uint64(v))).UTC()
+		if y := at.Year(); exact && (y < 1 || y > 9999) {
+			return strconv.FormatInt(at.UnixMilli(), 10)
+		}
+		return str(at.Format("2006-01-02 15:04:05.000Z"))
 	case Date:
 		days := int64(binary.BigEndian.Uint32(v)) - dateEpoch
-		return str(time.Unix(days*86400, 0).UTC().Format("2006-01-02"))
+		at := time.Unix(days*86400, 0).UTC()
+		if y := at.Year(); exact && (y < 1 || y > 9999) {
+			return strconv.FormatUint(uint64(binary.BigEndian.Uint32(v)), 10)
+		}
+		return str(at.Format("2006-01-02"))
 	case Time:
 		ns := int64(binary.BigEndian.Uint64(v))
 		return str(fmt.Sprintf("%02d:%02d:%02d.%09d", ns/3600e9, ns/60e9%60, ns/1e9%60, ns%1e9))
@@ -83,7 +110,7 @@ func ToJSON(t *Type, v []byte) string {
 		}
 		parts := make([]string, len(elems))
 		for i, e := range elems {
-			parts[i] = ToJSON(t.Elems[0], e)
+			parts[i] = toJSON(t.Elems[0], e, exact)
 		}
 		return "[" + strings.Join(parts, ", ") + "]"
 	case Map:
@@ -93,11 +120,11 @@ func ToJSON(t *Type, v []byte) string {
 		}
 		var parts []string
 		for i := 0; i < len(elems); i += 2 {
-			k := ToJSON(t.Elems[0], elems[i])
+			k := toJSON(t.Elems[0], elems[i], exact)
 			if !strings.HasPrefix(k, `"`) {
 				k = str(k)
 			}
-			parts = append(parts, k+": "+ToJSON(t.Elems[1], elems[i+1]))
+			parts = append(parts, k+": "+toJSON(t.Elems[1], elems[i+1], exact))
 		}
 		return "{" + strings.Join(parts, ", ") + "}"
 	case Tuple, UDT:
@@ -112,9 +139,9 @@ func ToJSON(t *Type, v []byte) string {
 				f = fields[i]
 			}
 			if t.Kind == UDT {
-				parts = append(parts, str(jsonFieldName(t.Fields[i]))+": "+ToJSON(e, f))
+				parts = append(parts, str(jsonFieldName(t.Fields[i]))+": "+toJSON(e, f, exact))
 			} else {
-				parts = append(parts, ToJSON(e, f))
+				parts = append(parts, toJSON(e, f, exact))
 			}
 		}
 		if t.Kind == UDT {

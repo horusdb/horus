@@ -4,6 +4,7 @@ import (
 	"crypto/md5"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"slices"
@@ -62,9 +63,10 @@ type Table struct {
 	// CDCLog identifies the table's change records in the commit log, while
 	// it captures its changes (cdc = true): a new id each time it starts to,
 	// and when the table is truncated. CDCRetention is how many seconds a
-	// change is kept (see cdc.go).
+	// change is kept (see cdc.go). CDCStart is where the log starts.
 	CDCLog       lsm.TableID
 	CDCRetention int64
+	CDCStart     cdcStart
 
 	// virtual tables (system keyspaces) generate their rows on reads.
 	virtual func(db *DB) []map[string][]byte
@@ -217,8 +219,14 @@ type Schema struct {
 	logDetail string // describes the change being planned, for Log
 	Version   [16]byte
 	byStorage map[lsm.TableID]*Table
-	// byCDC are the tables that capture their changes, by CDCLog.
+	// EndedLogs are the CDC logs, by id, whose tables were truncated or
+	// dropped or capture no more: they are read until their changes expire
+	// (cdc_ended.go).
+	EndedLogs map[lsm.TableID]*endedLog
+	// byCDC are the tables by CDCLog, as they were last for ended logs.
 	byCDC map[lsm.TableID]*Table
+	// endedBy are the ended logs by their tables' storage, the last of each.
+	endedBy map[lsm.TableID]*endedLog
 	// elems are the elements encoded, with their digests (see metalog.go).
 	elems *metaElems
 	// storage holds every storage table in use: tables' and indexes'.
@@ -252,7 +260,9 @@ func (s *Schema) table(ks, name string) (*Table, error) {
 func (s *Schema) clone() *Schema {
 	out := &Schema{Keyspaces: make(map[string]*Keyspace, len(s.Keyspaces)), Epoch: s.Epoch,
 		NextStorageID: s.NextStorageID, Roles: cloneRoles(s.Roles), Nodes: map[string]*cluster.Node{},
-		CMS: slices.Clone(s.CMS), CMSTarget: slices.Clone(s.CMSTarget), Log: slices.Clone(s.Log)}
+		CMS: slices.Clone(s.CMS), CMSTarget: slices.Clone(s.CMSTarget), Log: slices.Clone(s.Log),
+		EndedLogs: make(map[lsm.TableID]*endedLog, len(s.EndedLogs))}
+	maps.Copy(out.EndedLogs, s.EndedLogs) // (never modified)
 	for id, n := range s.Nodes {
 		c := *n
 		c.Tokens = slices.Clone(n.Tokens)
@@ -291,6 +301,13 @@ func (s *Schema) finishWith(el *metaElems) {
 					s.byCDC[t.CDCLog] = t
 				}
 			}
+		}
+	}
+	s.endedBy = make(map[lsm.TableID]*endedLog, len(s.EndedLogs))
+	for id, l := range s.EndedLogs {
+		s.byCDC[id] = l.t
+		if o := s.endedBy[l.t.Storage]; o == nil || l.end > o.end {
+			s.endedBy[l.t.Storage] = l
 		}
 	}
 	el = s.elements()
@@ -981,6 +998,7 @@ type tableJSON struct {
 	Params         TableParams
 	CDCLog         uint64 `json:",omitempty"`
 	CDCRetention   int64  `json:",omitempty"`
+	CDCStart       cdcStart
 }
 
 type columnJSON struct {
@@ -994,7 +1012,7 @@ type columnJSON struct {
 
 func marshalTable(t *Table) ([]byte, error) {
 	j := tableJSON{Keyspace: t.Keyspace, Name: t.Name, ID: types.FormatUUID(t.ID[:]), Storage: uint64(t.Storage),
-		NextColumnID: t.NextColumnID, Params: t.Params, CDCLog: uint64(t.CDCLog), CDCRetention: t.CDCRetention}
+		NextColumnID: t.NextColumnID, Params: t.Params, CDCLog: uint64(t.CDCLog), CDCRetention: t.CDCRetention, CDCStart: t.CDCStart}
 	conv := func(cs []*Column) []columnJSON {
 		var out []columnJSON
 		for _, c := range cs {
@@ -1016,7 +1034,7 @@ func unmarshalTable(b []byte, resolve func(string) (*types.Type, error)) (*Table
 		return nil, err
 	}
 	t := &Table{Keyspace: j.Keyspace, Name: j.Name, ID: id, Storage: lsm.TableID(j.Storage), NextColumnID: j.NextColumnID, Params: j.Params,
-		CDCLog: lsm.TableID(j.CDCLog), CDCRetention: j.CDCRetention}
+		CDCLog: lsm.TableID(j.CDCLog), CDCRetention: j.CDCRetention, CDCStart: j.CDCStart}
 	conv := func(cs []columnJSON, kind ColumnKind) ([]*Column, error) {
 		var out []*Column
 		for i, c := range cs {

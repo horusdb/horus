@@ -11,6 +11,7 @@ import (
 
 	"github.com/horusdb/horus/internal/accord"
 	"github.com/horusdb/horus/internal/cql"
+	"github.com/horusdb/horus/internal/storage/lsm"
 	"github.com/horusdb/horus/internal/storage/row"
 	"github.com/horusdb/horus/internal/types"
 )
@@ -44,6 +45,9 @@ const (
 	// cdcTries is how many times a transaction is made again because the
 	// table started capturing changes meanwhile.
 	cdcTries = 3
+	// cdcRetryDelay is how long it waits before the second time (twice as
+	// long before the third): for the nodes to have the new definition.
+	cdcRetryDelay = 10 * time.Millisecond
 )
 
 var (
@@ -75,7 +79,10 @@ func cdcOutcome(out []byte, err error) ([]byte, error) {
 // from old (nil if created) to nt.
 func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
 	if !nt.Params.CDC {
-		nt.CDCLog, nt.CDCRetention = 0, 0
+		if old != nil {
+			next.endLog(old, logStopped, d.opts.Now())
+		}
+		nt.CDCLog, nt.CDCRetention, nt.CDCStart = 0, 0, cdcStart{}
 		return nil
 	}
 	full := nt.Params.TransactionalMode == txnModeFull
@@ -100,6 +107,7 @@ func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
 	}
 	nt.CDCLog = next.newStorageID()
 	nt.CDCRetention = max(1, int64(d.proxy.opts.CDCRetention/time.Second))
+	nt.CDCStart = next.cdcStart(d.opts.Now(), old == nil)
 	return nil
 }
 
@@ -138,10 +146,16 @@ func capturing(sc *Schema, txn *accord.Txn, k accord.Key) *Table {
 }
 
 // cdcSuperseded reports whether a table a transaction writes, made with the
-// schema sc, has another CDC log at the epoch it executes in: it would
-// write without recording its changes there. Streams start at positions of
-// the epoch the log was created in or later, so that a transaction either
-// is of an earlier epoch, and any copy includes it, or records its changes.
+// schema sc, has another CDC log at the epoch it executes in, or none, or one
+// where it had none: the transaction then writes nothing, and is made again.
+// So a log has every change of the epochs from the one that started it to the
+// one that ended it, and of no other:
+//
+//   - a stream that starts in one of them misses nothing: a transaction
+//     either is of an earlier epoch, and any copy includes it, or records its
+//     changes;
+//   - once every transaction below the epoch that ended a log has applied,
+//     the log is complete.
 func (d *DB) cdcSuperseded(sc *Schema, txn *accord.Txn, epoch int64) bool {
 	if txn.Kind != accord.Write {
 		return false
@@ -157,16 +171,29 @@ func (d *DB) cdcSuperseded(sc *Schema, txn *accord.Txn, epoch int64) bool {
 		}
 		d.schemas.mu.Unlock()
 	}
-	for _, k := range txn.Keys {
-		now := cdcTableOf(at, k)
-		if now == nil {
-			continue
-		}
-		if made := cdcTableOf(sc, k); made == nil || made.CDCLog != now.CDCLog {
-			return true
-		}
+	return slices.ContainsFunc(txn.Keys, func(k accord.Key) bool { return cdcLogOf(sc, k) != cdcLogOf(at, k) })
+}
+
+// cdcLogOf is the CDC log of a key's table in sc, 0 if it has none.
+func cdcLogOf(sc *Schema, k accord.Key) lsm.TableID {
+	if t := cdcTableOf(sc, k); t != nil {
+		return t.CDCLog
 	}
-	return false
+	return 0
+}
+
+// errTableReplaced: a transaction wrote nothing because its table was
+// truncated or dropped meanwhile. The statement runs again (DB.Execute), on
+// the table there is now.
+var errTableReplaced = invalidf("A table was truncated or dropped during the transaction; retry it")
+
+// replaced reports whether the storage of one of the keys is no more.
+func (d *DB) replaced(keys []accord.Key) bool {
+	s := d.schema.Load()
+	return slices.ContainsFunc(keys, func(k accord.Key) bool {
+		id, _, err := splitAccordKey(k)
+		return err == nil && s.byStorage[id] == nil
+	})
 }
 
 // ---- the rows before a transaction ----

@@ -425,7 +425,7 @@ func (s *store) preAcceptLocked2(r *preAcceptReq) (*preAcceptReply, error) {
 		// A sync point witnessed here follows every transaction with a
 		// lower id it knew of: a new one is refused (it is retried with a
 		// new id).
-		return &preAcceptReply{Outcome: stale}, nil
+		return &preAcceptReply{Outcome: stale, Refused: true}, nil
 	}
 	if c.Status == NotDefined && r.Ballot.IsZero() && r.ID.Epoch < s.n.synced.Load() {
 		// A coordinator still on an epoch every node has moved past: its

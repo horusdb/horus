@@ -29,9 +29,9 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type ChangeStreamClient interface {
-	// Stream sends a table's changes until the client cancels it or it fails.
-	// After a failure, call it again, on any node, with the position of the
-	// last response handled.
+	// Stream sends the changes of tables until the client cancels it or it
+	// fails. After a failure, call it again, on any node, with the position of
+	// the last response handled.
 	Stream(ctx context.Context, in *StreamRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[StreamResponse], error)
 }
 
@@ -66,9 +66,9 @@ type ChangeStream_StreamClient = grpc.ServerStreamingClient[StreamResponse]
 // All implementations must embed UnimplementedChangeStreamServer
 // for forward compatibility.
 type ChangeStreamServer interface {
-	// Stream sends a table's changes until the client cancels it or it fails.
-	// After a failure, call it again, on any node, with the position of the
-	// last response handled.
+	// Stream sends the changes of tables until the client cancels it or it
+	// fails. After a failure, call it again, on any node, with the position of
+	// the last response handled.
 	Stream(*StreamRequest, grpc.ServerStreamingServer[StreamResponse]) error
 	mustEmbedUnimplementedChangeStreamServer()
 }

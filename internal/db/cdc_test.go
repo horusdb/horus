@@ -1,9 +1,11 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -33,8 +35,11 @@ import (
 // cdcCluster is a cluster whose nodes serve change streams.
 type cdcCluster struct {
 	*testCluster
-	mu    sync.Mutex
-	conns map[*DB]*cdcConn
+	// tables are those of keyspace ks that are written and followed, t if
+	// none are set.
+	tables []string
+	mu     sync.Mutex
+	conns  map[*DB]*cdcConn
 }
 
 type cdcConn struct {
@@ -73,6 +78,21 @@ func newCDCClusterOn(t *testing.T, n int, fs func() vfs.FS, tweak func(*ClusterO
 	return c
 }
 
+func (c *cdcCluster) all() []string {
+	if c.tables == nil {
+		return []string{"t"}
+	}
+	return c.tables
+}
+
+// selects are requests of tables of ks, with all their columns.
+func selects(tables ...string) (out []*changestream.TableRequest) {
+	for _, t := range tables {
+		out = append(out, &changestream.TableRequest{Select: "SELECT * FROM ks." + t})
+	}
+	return out
+}
+
 // client returns a client of a node's change streams.
 func (c *cdcCluster) client(d *DB) changestream.ChangeStreamClient {
 	c.mu.Lock()
@@ -92,7 +112,9 @@ func (c *cdcCluster) client(d *DB) changestream.ChangeStreamClient {
 }
 
 // kill stops a node and its streams.
-func (c *cdcCluster) kill(i int) {
+func (c *cdcCluster) kill(i int) { require.NoError(c.t, c.shut(i)) }
+
+func (c *cdcCluster) shut(i int) error {
 	c.mu.Lock()
 	d := c.nodes[i]
 	conn := c.conns[d]
@@ -103,7 +125,7 @@ func (c *cdcCluster) kill(i int) {
 		conn.srv.Stop()
 		conn.cc.Close()
 	}
-	require.NoError(c.t, d.Close())
+	return d.Close()
 }
 
 func (c *cdcCluster) restart(i int) {
@@ -133,51 +155,91 @@ func (c *cdcCluster) createTable(rf int, def string) {
 	c.ok(0, one, `CREATE TABLE ks.t (`+def+`) WITH transactional_mode = 'full' AND cdc = true`)
 }
 
-// text formats a row's values: int columns as numbers, others as they are.
-func streamText(sc *changestream.Schema, r *changestream.Row) string {
-	if r == nil {
+// rowField is a column of a row a stream sent.
+type rowField struct{ name, value string }
+
+func rowFields(r string) (out []rowField) {
+	d := json.NewDecoder(strings.NewReader(r))
+	_, err := d.Token()
+	for err == nil && d.More() {
+		var name json.Token
+		var v json.RawMessage
+		if name, err = d.Token(); err == nil {
+			err = d.Decode(&v)
+		}
+		var s string
+		if json.Unmarshal(v, &s) != nil {
+			s = string(v)
+		}
+		out = append(out, rowField{fmt.Sprint(name), s})
+	}
+	if err != nil {
+		panic(fmt.Sprintf("the row %s: %v", r, err))
+	}
+	return out
+}
+
+// streamText formats a row's values, or those of the primary key only.
+func streamText(sc *changestream.Schema, r string, key bool) string {
+	if r == "" {
 		return "-"
 	}
 	var out []string
-	for _, v := range r.Values {
-		col := sc.Columns[v.Column]
-		s := string(v.Value)
-		switch {
-		case col.Type == "int":
-			s = fmt.Sprint(int32(binary.BigEndian.Uint32(v.Value)))
-		case strings.Contains(col.Type, "<"):
-			s = fmt.Sprintf("%x", v.Value)
+	for _, f := range rowFields(r) {
+		i := slices.IndexFunc(sc.Columns, func(c *changestream.Column) bool { return c.Name == f.name })
+		if k := sc.Columns[i].Kind; !key || k == changestream.Column_PARTITION_KEY || k == changestream.Column_CLUSTERING {
+			out = append(out, f.name+"="+f.value)
 		}
-		out = append(out, col.Name+"="+s)
 	}
 	return strings.Join(out, " ")
 }
 
+// changedKey is the primary key of the row that a change is of.
+func changedKey(sc *changestream.Schema, c *changestream.Change) string {
+	return streamText(sc, cmp.Or(c.After, c.Before), true)
+}
+
+// isStatic reports whether a change is of static columns: it lacks the
+// clustering columns.
+func isStatic(sc *changestream.Schema, c *changestream.Change) bool {
+	n := 0
+	for _, col := range sc.Columns {
+		if col.Kind == changestream.Column_PARTITION_KEY || col.Kind == changestream.Column_CLUSTERING {
+			n++
+		}
+	}
+	return strings.Count(changedKey(sc, c), "=") < n
+}
+
 func changeText(sc *changestream.Schema, c *changestream.Change) string {
 	op := c.Operation.String()
-	if c.Static {
+	if isStatic(sc, c) {
 		op += " STATIC"
 	}
-	return fmt.Sprintf("%s {%s}: {%s} -> {%s}", op, streamText(sc, c.Key), streamText(sc, c.Before), streamText(sc, c.After))
+	return fmt.Sprintf("%s {%s}: {%s} -> {%s}", op, changedKey(sc, c), streamText(sc, c.Before, false), streamText(sc, c.After, false))
 }
 
 // testStream is a stream, read in the test's goroutine.
 type testStream struct {
 	t      testing.TB
 	s      changestream.ChangeStream_StreamClient
-	schema *changestream.Schema
-	pos    []byte
-	queue  []*changestream.Change
+	schema map[string]*changestream.Schema
+	pos    *changestream.Position
+	// queue are the changes and events received, those of other tables than
+	// t with its name before them.
+	queue  []string
 	copied bool
 }
 
 func (c *cdcCluster) stream(node int, req *changestream.StreamRequest) *testStream {
 	ctx, cancel := context.WithCancel(context.Background())
 	c.t.Cleanup(cancel)
-	req.ProtocolVersion, req.Keyspace, req.Table = 1, "ks", "t"
+	if req.Tables == nil {
+		req.Tables = selects(c.all()...)
+	}
 	s, err := c.client(c.nodes[node]).Stream(ctx, req)
 	require.NoError(c.t, err)
-	return &testStream{t: c.t, s: s}
+	return &testStream{t: c.t, s: s, schema: map[string]*changestream.Schema{}}
 }
 
 // latest starts a stream of the changes from now on.
@@ -185,7 +247,7 @@ func (c *cdcCluster) latest(node int) *testStream {
 	s := c.stream(node, &changestream.StreamRequest{Start: changestream.Start_START_LATEST})
 	s.recv()
 	require.Empty(c.t, s.queue)
-	require.NotNil(c.t, s.schema)
+	require.Len(c.t, s.schema, len(c.all()))
 	return s
 }
 
@@ -195,12 +257,24 @@ func (s *testStream) recv() {
 	defer timer.Stop()
 	r, err := s.s.Recv()
 	require.NoError(s.t, err)
-	if r.Schema != nil {
-		s.schema = r.Schema
+	require.NotNil(s.t, r.Position)
+	s.pos, s.copied = r.Position, !r.Position.Copying()
+	for _, t := range r.Tables {
+		if t.Schema != nil {
+			s.schema[t.Table] = t.Schema
+		}
+		require.NotNil(s.t, s.schema[t.Table])
+		prefix := ""
+		if t.Table != "t" {
+			prefix = t.Table + ": "
+		}
+		for _, ch := range t.Changes {
+			s.queue = append(s.queue, prefix+changeText(s.schema[t.Table], ch))
+		}
+		if t.Event != changestream.Event_NONE {
+			s.queue = append(s.queue, prefix+t.Event.String())
+		}
 	}
-	require.NotEmpty(s.t, r.Position)
-	s.pos, s.copied = r.Position, !r.Copying
-	s.queue = append(s.queue, r.Changes...)
 }
 
 // next returns the next n changes.
@@ -209,10 +283,7 @@ func (s *testStream) next(n int) []string {
 	for len(s.queue) < n {
 		s.recv()
 	}
-	var out []string
-	for _, c := range s.queue[:n] {
-		out = append(out, changeText(s.schema, c))
-	}
+	out := s.queue[:n:n]
 	s.queue = s.queue[n:]
 	return out
 }
@@ -237,8 +308,8 @@ func TestCDCChanges(t *testing.T) {
 		{`INSERT INTO ks.t (p, c, v) VALUES (1, 1, 10)`, []string{`INSERT {p=1 c=1}: {-} -> {p=1 c=1 v=10}`}},
 		{`UPDATE ks.t SET w = 'x' WHERE p = 1 AND c = 1`, []string{`UPDATE {p=1 c=1}: {p=1 c=1 v=10} -> {p=1 c=1 v=10 w=x}`}},
 		{`UPDATE ks.t SET s = 'st' WHERE p = 1`, []string{`INSERT STATIC {p=1}: {-} -> {p=1 s=st}`}},
-		{`UPDATE ks.t SET m = {'a': 1} WHERE p = 1 AND c = 2`, []string{`INSERT {p=1 c=2}: {-} -> {p=1 c=2 m=000000010000000161000000040000` + `0001}`}},
-		{`UPDATE ks.t SET m = m - {'a'} WHERE p = 1 AND c = 2`, []string{`DELETE {p=1 c=2}: {p=1 c=2 m=0000000100000001610000000400000001} -> {-}`}},
+		{`UPDATE ks.t SET m = {'a': 1} WHERE p = 1 AND c = 2`, []string{`INSERT {p=1 c=2}: {-} -> {p=1 c=2 m={"a": 1}}`}},
+		{`UPDATE ks.t SET m = m - {'a'} WHERE p = 1 AND c = 2`, []string{`DELETE {p=1 c=2}: {p=1 c=2 m={"a": 1}} -> {-}`}},
 		{`INSERT INTO ks.t (p, c, v) VALUES (1, 1, 99) IF NOT EXISTS`, nil},
 		{`UPDATE ks.t SET v = 11 WHERE p = 1 AND c = 1 IF v = 10`, []string{`UPDATE {p=1 c=1}: {p=1 c=1 v=10 w=x} -> {p=1 c=1 v=11 w=x}`}},
 		{`DELETE w FROM ks.t WHERE p = 1 AND c = 1`, []string{`UPDATE {p=1 c=1}: {p=1 c=1 v=11 w=x} -> {p=1 c=1 v=11}`}},
@@ -308,13 +379,13 @@ func TestCDCDroppedColumn(t *testing.T) {
 func (c *cdcCluster) checkLogs(min int) {
 	c.t.Helper()
 	read := func(d *DB) map[string]string {
-		s := d.schema.Load()
-		tb := s.Keyspaces["ks"].Tables["t"]
 		out := map[string]string{}
-		require.NoError(c.t, d.engine.ReadLog(tb.CDCLog, nil, nil, func(k, v []byte) bool {
-			out[string(k)] = string(v)
-			return true
-		}))
+		for id := range d.schema.Load().byCDC { // (ended ones too)
+			require.NoError(c.t, d.engine.ReadLog(id, nil, nil, func(k, v []byte) bool {
+				out[fmt.Sprintf("%08x", uint64(id))+string(k)] = string(v)
+				return true
+			}))
+		}
 		return out
 	}
 	var lacks []string // of the last try that ended
@@ -345,7 +416,7 @@ func (c *cdcCluster) checkLogs(min int) {
 		}
 		repl := p.d.schema.Load().Keyspaces["ks"].Replication
 		for k := range merged {
-			tok, err := cdcKeyToken([]byte(k))
+			tok, err := cdcKeyToken([]byte(k[8:]))
 			require.NoError(c.t, err)
 			for _, n := range p.ring.Load().Replicas(repl, tok) {
 				if m := all[n.HostID]; m != nil {
@@ -376,10 +447,31 @@ func TestCDCRefused(t *testing.T) {
 	c.ok(0, one, `CREATE TABLE ks.t (p int, c int, v int, PRIMARY KEY (p, c)) WITH transactional_mode = 'full'`)
 	notOn := c.stream(0, &changestream.StreamRequest{}).err()
 	require.Equal(t, codes.FailedPrecondition, status.Code(notOn), notOn)
+	c.ok(0, one, `CREATE TABLE ks.u (p int PRIMARY KEY, v int) WITH transactional_mode = 'full' AND cdc = true`)
+	for q, code := range map[string]codes.Code{
+		`SELECT * FROM ks.nope`:             codes.NotFound,
+		`SELECT * FROM nope.u`:              codes.NotFound,
+		`SELECT nope FROM ks.u`:             codes.InvalidArgument,
+		`SELECT * FROM u`:                   codes.InvalidArgument,
+		`SELECT * FROM ks.u WHERE nope = 1`: codes.InvalidArgument,
+		`SELECT * FROM ks.u LIMIT 1`:        codes.InvalidArgument,
+		`SELECT DISTINCT p FROM ks.u`:       codes.InvalidArgument,
+		`SELECT JSON * FROM ks.u`:           codes.InvalidArgument,
+		`SELECT v AS w FROM ks.u`:           codes.InvalidArgument,
+		`SELECT writetime(v) FROM ks.u`:     codes.InvalidArgument,
+		`SELECT count(*) FROM ks.u`:         codes.InvalidArgument,
+		`INSERT INTO ks.u (p) VALUES (1)`:   codes.InvalidArgument,
+		`nonsense`:                          codes.InvalidArgument,
+	} {
+		err := c.stream(0, &changestream.StreamRequest{Tables: []*changestream.TableRequest{{Select: q}}}).err()
+		require.Equal(t, code, status.Code(err), "%s: %v", q, err)
+	}
+	require.Equal(t, codes.InvalidArgument, status.Code(c.stream(0, &changestream.StreamRequest{Tables: selects("u", "u")}).err()))
+	require.Equal(t, codes.InvalidArgument, status.Code(c.stream(0, &changestream.StreamRequest{Tables: []*changestream.TableRequest{}}).err()))
 	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = true`)
 	refused(`ALTER TABLE ks.t WITH transactional_mode = 'off'`, "cdc = false first")
 	refused(`ALTER KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}`, "has cdc enabled")
-	require.Equal(t, codes.InvalidArgument, status.Code(c.stream(0, &changestream.StreamRequest{Position: []byte("nonsense")}).err()))
+	require.Equal(t, codes.InvalidArgument, status.Code(c.stream(0, &changestream.StreamRequest{Position: &changestream.Position{Parts: []*changestream.Position_Part{{}}}}).err()))
 
 	// A deletion of too many rows at once, whose changes would be a huge
 	// transaction.
@@ -394,20 +486,37 @@ func TestCDCRefused(t *testing.T) {
 	c.ok(0, one, `DELETE FROM ks.t WHERE p = 1 AND c < 5000`)
 	c.ok(0, one, `DELETE FROM ks.t WHERE p = 1`)
 
-	// A position of a log that is gone, and one whose changes may be.
-	s := c.latest(0)
-	c.ok(0, one, `TRUNCATE ks.t`)
-	err := s.err()
-	require.Equal(t, codes.FailedPrecondition, status.Code(err), err)
-	err = c.stream(0, &changestream.StreamRequest{Position: s.pos}).err()
-	require.Equal(t, codes.FailedPrecondition, status.Code(err), err)
+	// Positions whose changes may be gone: of the log there is, and of one
+	// that ended and was forgotten. The error names the table, which begins
+	// again alone.
 	c.nodes[0].proxy.opts.CDCRetention = time.Second
 	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = false`)
 	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = true`)
-	s = c.latest(0)
+	both := &changestream.StreamRequest{Tables: selects("t", "u"), Start: changestream.Start_START_LATEST}
+	s := c.stream(0, both)
+	s.recv()
 	time.Sleep(1200 * time.Millisecond)
-	err = c.stream(0, &changestream.StreamRequest{Position: s.pos}).err()
-	require.Equal(t, codes.OutOfRange, status.Code(err), err)
+	both.Position = s.pos
+	tooOld := func() {
+		t.Helper()
+		err := c.stream(0, both).err()
+		require.Equal(t, codes.OutOfRange, status.Code(err), err)
+		require.Contains(t, err.Error(), "ks.t ")
+	}
+	tooOld()
+	c.ok(0, one, `TRUNCATE ks.t`)
+	d := c.nodes[0]
+	require.Len(t, d.schema.Load().EndedLogs, 2) // (and that of cdc = false)
+	now := d.opts.Now
+	d.opts.Now = func() time.Time { return now().Add(2 * time.Hour) }
+	c.ok(0, one, `CREATE TABLE ks.other (p int PRIMARY KEY)`) // forgets those that expired
+	d.opts.Now = now
+	require.Len(t, d.schema.Load().EndedLogs, 1)
+	tooOld()
+	require.True(t, both.Position.Forget("ks", "t"))
+	s = c.stream(0, both)
+	c.ok(0, one, `INSERT INTO ks.u (p) VALUES (5)`)
+	require.Equal(t, []string{"u: INSERT {p=5}: {-} -> {p=5}"}, s.next(1))
 }
 
 // TestCDCAuth: a stream needs the credentials and permissions a SELECT of
@@ -433,7 +542,7 @@ func TestCDCAuth(t *testing.T) {
 		if user != "" {
 			ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(user+":"+pw)))
 		}
-		s, err := c.client(d).Stream(ctx, &changestream.StreamRequest{ProtocolVersion: 1, Keyspace: "ks", Table: "t"})
+		s, err := c.client(d).Stream(ctx, &changestream.StreamRequest{Tables: selects("t")})
 		require.NoError(t, err)
 		_, err = s.Recv()
 		return err
@@ -464,13 +573,14 @@ type follower struct {
 	mu       sync.Mutex
 	rows     map[string]string // key -> row, as of the changes
 	at       map[string]int64  // key -> timestamp of its last change or copy
-	seen     map[string]string // position -> change
-	last     map[string]string // key -> position of its last new change
+	seen     map[string]string // key and timestamp -> change
+	last     map[string]int64  // key -> timestamp of its last new change
 	values   map[string]bool   // key=value of every row state received
-	position []byte
+	position *changestream.Position
 	copied   bool
 	repeats  int
 	resumes  int
+	events   int
 	problem  string
 	wg       sync.WaitGroup
 	cancel   context.CancelFunc
@@ -479,7 +589,7 @@ type follower struct {
 func (c *cdcCluster) follow(start changestream.Start, lag float64, ranges ...*changestream.TokenRange) *follower {
 	ctx, cancel := context.WithCancel(context.Background())
 	f := &follower{c: c, lag: lag, ranges: ranges, rows: map[string]string{}, at: map[string]int64{}, seen: map[string]string{},
-		last: map[string]string{}, values: map[string]bool{}, cancel: cancel}
+		last: map[string]int64{}, values: map[string]bool{}, cancel: cancel}
 	c.t.Cleanup(func() { cancel(); f.wg.Wait() })
 	started := make(chan struct{})
 	var once sync.Once
@@ -487,21 +597,18 @@ func (c *cdcCluster) follow(start changestream.Start, lag float64, ranges ...*ch
 	go func() {
 		defer f.wg.Done()
 		rng := rand.New(rand.NewPCG(1, 2))
-		var saved []byte
+		var saved *changestream.Position
 		for ctx.Err() == nil {
 			_, d := c.node(rng)
 			sctx, stop := context.WithCancel(ctx)
-			s, err := c.client(d).Stream(sctx, &changestream.StreamRequest{ProtocolVersion: 1, Keyspace: "ks", Table: "t", Position: saved, Start: start, Ranges: ranges})
-			var schema *changestream.Schema
+			s, err := c.client(d).Stream(sctx, &changestream.StreamRequest{Tables: selects(c.all()...), Position: saved, Start: start, Ranges: ranges})
+			schemas := map[string]*changestream.Schema{}
 			for err == nil {
 				var r *changestream.StreamResponse
 				if r, err = s.Recv(); err != nil {
 					break
 				}
-				if r.Schema != nil {
-					schema = r.Schema
-				}
-				f.handle(schema, r)
+				f.handle(schemas, r)
 				once.Do(func() { close(started) })
 				// (The first is always saved: without one, the latest changes
 				// start again from when it comes back.)
@@ -539,57 +646,69 @@ func (c *cdcCluster) follow(start changestream.Start, lag float64, ranges ...*ch
 	return f
 }
 
-func (f *follower) handle(sc *changestream.Schema, r *changestream.StreamResponse) {
+func (f *follower) handle(schemas map[string]*changestream.Schema, r *changestream.StreamResponse) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if sc == nil {
-		f.problem = "changes before the schema"
+	for _, t := range r.Tables {
+		if t.Schema != nil {
+			schemas[t.Table] = t.Schema
+		}
+		sc := schemas[t.Table]
+		if sc == nil {
+			f.problem = "changes before the schema"
+			return
+		}
+		for _, c := range t.Changes {
+			f.change(t.Table, sc, c)
+		}
+		switch t.Event {
+		case changestream.Event_TRUNCATED, changestream.Event_DROPPED:
+			f.events++
+			maps.DeleteFunc(f.rows, func(k, _ string) bool { return strings.HasPrefix(k, t.Table+" ") })
+		}
+	}
+	f.position, f.copied = r.Position, !r.Position.Copying()
+}
+
+func (f *follower) change(table string, sc *changestream.Schema, c *changestream.Change) {
+	key := table + " " + changedKey(sc, c)
+	if isStatic(sc, c) {
+		key = table + " static " + changedKey(sc, c)
+	}
+	after := table + " " + streamText(sc, c.After, false)
+	if c.Operation == changestream.Operation_COPY {
+		if c.Timestamp >= f.at[key] {
+			f.rows[key], f.at[key] = after, c.Timestamp
+		}
+		f.values[after] = true
 		return
 	}
-	if f.copied && r.Copying {
-		// (Resumed from before the copy ended.)
-		f.copied = false
+	id, text := fmt.Sprintf("%s at %d", key, c.Timestamp), changeText(sc, c)
+	if old, ok := f.seen[id]; ok {
+		f.repeats++
+		if old != text {
+			f.problem = fmt.Sprintf("the change of %s was %s, is now %s", id, old, text)
+		}
+	} else {
+		f.seen[id] = text
+		if last, ok := f.last[key]; ok && c.Timestamp <= last {
+			f.problem = fmt.Sprintf("%s: timestamp %d came after %d", text, c.Timestamp, last)
+		}
+		f.last[key] = c.Timestamp
 	}
-	for _, c := range r.Changes {
-		key, pos := streamText(sc, c.Key), string(c.Position)
-		if c.Static {
-			key = "static " + key
-		}
-		if c.Operation == changestream.Operation_COPY {
-			if c.Timestamp >= f.at[key] {
-				f.rows[key], f.at[key] = streamText(sc, c.After), c.Timestamp
-			}
-			f.values[streamText(sc, c.After)] = true
-			continue
-		}
-		text := changeText(sc, c)
-		if old, ok := f.seen[pos]; ok {
-			f.repeats++
-			if old != text {
-				f.problem = fmt.Sprintf("position %x was %s, is now %s", pos, old, text)
-			}
-		} else {
-			f.seen[pos] = text
-			if pos <= f.last[key] {
-				f.problem = fmt.Sprintf("%s: position %x came after %x", text, pos, f.last[key])
-			}
-			f.last[key] = pos
-		}
-		if c.After != nil {
-			f.values[streamText(sc, c.After)] = true
-		}
-		// The rule for changes received again, or copied already.
-		if c.Timestamp < f.at[key] {
-			continue
-		}
-		f.at[key] = c.Timestamp
-		if c.After == nil {
-			delete(f.rows, key)
-		} else {
-			f.rows[key] = streamText(sc, c.After)
-		}
+	if c.After != "" {
+		f.values[after] = true
 	}
-	f.position, f.copied = r.Position, !r.Copying
+	// The rule for changes received again, or copied already.
+	if c.Timestamp < f.at[key] {
+		return
+	}
+	f.at[key] = c.Timestamp
+	if c.After == "" {
+		delete(f.rows, key)
+	} else {
+		f.rows[key] = after
+	}
 }
 
 // table reads the table as the follower's rows.
@@ -600,11 +719,13 @@ func (c *cdcCluster) table() map[string]string {
 		if d == nil {
 			continue
 		}
-		res := c.ok(i, quorum, `SELECT p, c, v FROM ks.t`).(*message.RowsResult)
-		for _, r := range res.Data {
-			n := func(b []byte) int32 { return int32(binary.BigEndian.Uint32(b)) }
-			k := fmt.Sprintf("p=%d c=%d", n(r[0]), n(r[1]))
-			rows[k] = fmt.Sprintf("%s v=%d", k, n(r[2]))
+		for _, t := range c.all() {
+			res := c.ok(i, quorum, `SELECT p, c, v FROM ks.`+t).(*message.RowsResult)
+			for _, r := range res.Data {
+				n := func(b []byte) int32 { return int32(binary.BigEndian.Uint32(b)) }
+				k := fmt.Sprintf("%s p=%d c=%d", t, n(r[0]), n(r[1]))
+				rows[k] = fmt.Sprintf("%s v=%d", k, n(r[2]))
+			}
 		}
 		return rows
 	}
@@ -672,15 +793,16 @@ func (c *cdcCluster) load(clients int) (stop func() []string) {
 				default:
 				}
 				_, d := c.node(rng)
+				tb := c.all()[rng.IntN(len(c.all()))]
 				p, k, v := 37*rng.IntN(20), rng.IntN(5), value.Add(1)
-				q := fmt.Sprintf(`INSERT INTO ks.t (p, c, v) VALUES (%d, %d, %d)`, p, k, v)
+				q := fmt.Sprintf(`INSERT INTO ks.%s (p, c, v) VALUES (%d, %d, %d)`, tb, p, k, v)
 				switch rng.IntN(12) {
 				case 0:
-					q = fmt.Sprintf(`DELETE FROM ks.t WHERE p = %d AND c = %d`, p, k)
+					q = fmt.Sprintf(`DELETE FROM ks.%s WHERE p = %d AND c = %d`, tb, p, k)
 				case 1:
-					q = fmt.Sprintf(`DELETE FROM ks.t WHERE p = %d`, p)
+					q = fmt.Sprintf(`DELETE FROM ks.%s WHERE p = %d`, tb, p)
 				case 2:
-					q = fmt.Sprintf(`DELETE FROM ks.t WHERE p = %d AND c > %d`, p, k)
+					q = fmt.Sprintf(`DELETE FROM ks.%s WHERE p = %d AND c > %d`, tb, p, k)
 				}
 				st, err := d.Prepare("", q)
 				if err != nil {
@@ -688,7 +810,7 @@ func (c *cdcCluster) load(clients int) (stop func() []string) {
 				}
 				if _, bad := d.Execute(st, &RequestOptions{Consistency: quorum}).(message.Error); !bad && strings.HasPrefix(q, "INSERT") {
 					mu.Lock()
-					acked = append(acked, fmt.Sprintf("p=%d c=%d v=%d", p, k, v))
+					acked = append(acked, fmt.Sprintf("%s p=%d c=%d v=%d", tb, p, k, v))
 					mu.Unlock()
 				}
 			}
@@ -792,8 +914,7 @@ func TestCDCCopy(t *testing.T) {
 }
 
 // TestCDCDrop: the commit log segments with changes stay while their table
-// keeps them, though all it wrote is flushed, and for an hour once the log
-// is no more.
+// keeps them, though all it wrote is flushed, also once it captures no more.
 func TestCDCDrop(t *testing.T) {
 	c := newCDCCluster(t, 3, func(o *ClusterOptions) { o.CDCRetention = 3 * time.Hour })
 	c.createTable(3, cdcTestTable)
@@ -813,9 +934,9 @@ func TestCDCDrop(t *testing.T) {
 	require.True(t, kept(3*time.Hour+30*time.Minute))
 	c.checkLogs(20)
 	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = false`)
-	require.Eventually(t, func() bool { return len(d.schema.Load().byCDC) == 0 }, 10*time.Second, 10*time.Millisecond)
-	require.True(t, kept(30*time.Minute))
-	require.Eventually(t, func() bool { return !kept(90 * time.Minute) }, 10*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return len(d.schema.Load().EndedLogs) == 1 }, 10*time.Second, 10*time.Millisecond)
+	require.True(t, kept(3*time.Hour+30*time.Minute))
+	require.Eventually(t, func() bool { return !kept(4*time.Hour + 30*time.Minute) }, 10*time.Second, 10*time.Millisecond)
 }
 
 // TestCDCMoves: a node joins, another leaves, and a dead one is removed,
@@ -860,15 +981,7 @@ func TestCDCMoves(t *testing.T) {
 // and applied again at the start. A consumer that had received changes of
 // them, and those that had not, go on without a gap.
 func TestCDCPowerLoss(t *testing.T) {
-	c := newCDCClusterOn(t, 3, func() vfs.FS {
-		// (The data directory itself exists, as a volume does.)
-		fs := vfs.NewCrashableMem()
-		require.NoError(t, fs.MkdirAll("db", 0o755))
-		root, err := fs.OpenDir("/")
-		require.NoError(t, err)
-		require.NoError(t, root.Sync())
-		return fs
-	}, func(o *ClusterOptions) {
+	c := newCDCClusterOn(t, 3, func() vfs.FS { return newPowerFS(t) }, func(o *ClusterOptions) {
 		// Accord forgets transactions meanwhile.
 		o.AccordDurabilityInterval = 200 * time.Millisecond
 	})
@@ -879,15 +992,9 @@ func TestCDCPowerLoss(t *testing.T) {
 	f := c.follow(changestream.Start_START_LATEST, 0.8)
 	stop := c.load(6)
 	time.Sleep(1500 * time.Millisecond)
-	// The disks as they are now, at every node in turn while the others
-	// write on, as an outage does it.
+	// The power goes at every node in turn, while the others write on.
 	for i := range c.nodes {
-		c.mu.Lock()
-		fs := c.fs[i].(*vfs.MemFS)
-		c.mu.Unlock()
-		left := fs.CrashClone(vfs.CrashCloneCfg{})
-		c.kill(i)
-		c.fs[i] = left
+		c.cutPower(i)
 	}
 	acked := func() []string {
 		for i := range c.nodes {
@@ -896,6 +1003,12 @@ func TestCDCPowerLoss(t *testing.T) {
 		return stop()
 	}()
 	c.waitConverged()
+	// Reads wait for the transactions that the outage left halfway, which
+	// takes some seconds to settle.
+	require.Eventually(t, func() bool {
+		_, bad := c.exec(0, quorum, `SELECT p, c, v FROM ks.t`).(message.Error)
+		return !bad
+	}, 30*time.Second, 10*time.Millisecond)
 	c.wait(f)
 	c.received(acked, f)
 	c.checkLogs(len(acked))
@@ -907,14 +1020,7 @@ func TestCDCPowerLoss(t *testing.T) {
 // are durable once it has them, although the commit log is synced
 // periodically: it could not get them back from Accord's journal.
 func TestCDCFetchDurable(t *testing.T) {
-	c := newCDCClusterOn(t, 2, func() vfs.FS {
-		fs := vfs.NewCrashableMem()
-		require.NoError(t, fs.MkdirAll("db", 0o755))
-		root, err := fs.OpenDir("/")
-		require.NoError(t, err)
-		require.NoError(t, root.Sync())
-		return fs
-	}, nil)
+	c := newCDCClusterOn(t, 2, func() vfs.FS { return newPowerFS(t) }, nil)
 	c.createTable(1, cdcTestTable)
 	for i := range 50 {
 		c.ok(0, one, fmt.Sprintf(`INSERT INTO ks.t (p, c) VALUES (%d, 0)`, i))
@@ -931,11 +1037,9 @@ func TestCDCFetchDurable(t *testing.T) {
 	require.NoError(t, to.engine.SyncWAL())
 	log := to.schema.Load().Keyspaces["ks"].Tables["t"].CDCLog
 	require.NoError(t, to.proxy.fetchCDCLog(context.Background(), from.proxy.self, log, []tokens{{math.MinInt64, math.MaxInt64}}))
-	left := c.fs[1].(*vfs.MemFS).CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
 	require.Equal(t, 50, count(to))
 
-	c.kill(1)
-	c.fs[1] = left
+	c.cutPower(1)
 	c.restart(1)
 	require.Equal(t, 50, count(c.nodes[1]), "changes copied were lost with the power")
 }
@@ -970,18 +1074,15 @@ func TestCDCReplace(t *testing.T) {
 
 // replay reads the stream from an early position again, and checks that it
 // has the changes f received, at the same positions.
-func (c *cdcCluster) replay(node int, pos []byte, f *follower) {
+func (c *cdcCluster) replay(node int, pos *changestream.Position, f *follower) {
 	c.t.Helper()
-	again := &follower{c: c, rows: map[string]string{}, at: map[string]int64{}, seen: map[string]string{}, last: map[string]string{}, values: map[string]bool{}}
+	again := &follower{c: c, rows: map[string]string{}, at: map[string]int64{}, seen: map[string]string{}, last: map[string]int64{}, values: map[string]bool{}}
 	s := c.stream(node, &changestream.StreamRequest{Position: pos})
 	timer := time.AfterFunc(30*time.Second, func() { panic(fmt.Sprintf("replay: %d changes of %d", len(again.seen), len(f.seen))) })
 	defer timer.Stop()
 	for {
 		r, err := s.s.Recv()
 		require.NoError(c.t, err)
-		if r.Schema != nil {
-			s.schema = r.Schema
-		}
 		again.handle(s.schema, r)
 		require.Empty(c.t, again.problem)
 		f.mu.Lock()

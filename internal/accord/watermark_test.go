@@ -66,7 +66,7 @@ func TestWatermark(t *testing.T) {
 				at := n.Timestamp()
 				time.Sleep(2 * time.Millisecond)
 				wctx, done := context.WithTimeout(ctx, 2*time.Second)
-				wait, err := n.Watermark(wctx, at, ranges, since)
+				_, wait, err := n.Watermark(wctx, at, ranges, since)
 				for r := range ranges {
 					if err == nil && wait(wctx, r) == nil {
 						st.mu.Lock()
@@ -120,7 +120,7 @@ func TestWatermarkBarrierSurvives(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	all := Range{Lo: math.MinInt64, Hi: math.MaxInt64}
-	wait, err := n.Watermark(ctx, n.Timestamp(), []Range{all}, make([]Timestamp, 1))
+	_, wait, err := n.Watermark(ctx, n.Timestamp(), []Range{all}, make([]Timestamp, 1))
 	require.NoError(t, err)
 	require.NoError(t, wait(ctx, 0))
 	// (A quorum answered: the third may not have it yet.)

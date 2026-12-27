@@ -99,11 +99,8 @@ type cdcChange struct {
 
 func (c *cdcChange) static() bool { return len(c.suffix) == 1 && c.suffix[0] == headerSuffix }
 
-// cdcChangeVersion is the first byte of an encoded change.
-const cdcChangeVersion = 1
-
 func (c *cdcChange) encode() []byte {
-	b := appendBytes(binary.AppendVarint([]byte{cdcChangeVersion}, c.epoch), c.suffix)
+	b := appendBytes(binary.AppendVarint(nil, c.epoch), c.suffix)
 	for _, r := range []*row.Row{c.before, c.after} {
 		if r == nil {
 			b = appendBytes(b, nil)
@@ -116,9 +113,6 @@ func (c *cdcChange) encode() []byte {
 
 func decodeCDCChange(b []byte) (*cdcChange, error) {
 	r := &recordReader{b: b}
-	if r.byte() != cdcChangeVersion {
-		return nil, errBadKey
-	}
 	c := &cdcChange{epoch: r.varint(), suffix: r.bytes()}
 	for _, dst := range []**row.Row{&c.before, &c.after} {
 		if v := r.bytes(); len(v) > 0 {

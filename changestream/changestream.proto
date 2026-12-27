@@ -9,27 +9,51 @@ option java_multiple_files = true;
 option java_package = "io.github.horusdb.horus.changestream.v1";
 
 service ChangeStream {
-  // Stream sends a table's changes until the client cancels it or it fails.
-  // After a failure, call it again, on any node, with the position of the
-  // last response handled.
+  // Stream sends the changes of tables until the client cancels it or it
+  // fails. After a failure, call it again, on any node, with the position of
+  // the last response handled.
   rpc Stream(StreamRequest) returns (stream StreamResponse);
 }
 
 message StreamRequest {
-  // The version of this protocol the client speaks: 1. A server that does
-  // not know it answers UNIMPLEMENTED.
-  uint32 protocol_version = 1;
-  string keyspace = 2;
-  string table = 3;
-  // Where to resume: StreamResponse.position of the last response handled.
-  // Empty: a new stream, which begins as start says.
-  bytes position = 4;
-  // Where a new stream begins (ignored with a position).
-  Start start = 5;
+  // The tables to stream.
+  repeated TableRequest tables = 1;
+  // Where to resume: StreamResponse.position of the last response handled,
+  // or one the client wrote (see Position).
+  // A table that is not in it begins as start says, while the others go on;
+  // one that is not in tables any more is left out of the next positions.
+  // Not set: a new stream.
+  Position position = 2;
+  // Where the tables that are not in position begin.
+  Start start = 3;
   // Only these tokens (all of them if empty), so that several clients can
-  // share a table. With a position, they select a part of its ranges and
+  // share tables. With a position, they select a part of its ranges and
   // must lie within them.
-  repeated TokenRange ranges = 6;
+  repeated TokenRange ranges = 4;
+  // Send whole transactions, in the order they were made, across all tables
+  // and token ranges: see TableChanges.transaction. Ranges that are ahead
+  // wait for the one furthest behind, so changes may come later.
+  // Otherwise, changes are in order for each row only, and those of a
+  // transaction may be in several responses.
+  bool transactions = 5;
+}
+
+// One of the two.
+message TableRequest {
+  // A table, its columns and its rows, as a CQL SELECT:
+  // "SELECT * FROM shop.orders", or
+  // "SELECT id, state FROM shop.orders WHERE state = 'paid'".
+  // The columns of the primary key are always sent, and so is every change
+  // of a row that WHERE selects, also those of other columns only.
+  // An update that makes WHERE select the row is sent as an INSERT, and one
+  // after which it does not any more as a DELETE. Of the changes of static
+  // columns, WHERE only looks at the partition key.
+  string select = 1;
+  // Every table that captures its changes, and that the user may read, whose
+  // name (keyspace.table) this regular expression (RE2) matches as a whole:
+  // "shop\\..*". Those created later are found too, and sent from their first
+  // change. Tables with a select are left to it.
+  string match = 2;
 }
 
 enum Start {
@@ -45,42 +69,133 @@ message TokenRange {
   sint64 last = 2;
 }
 
+// How far a stream is read: for each table, and token range, the timestamp
+// that was reached. To resume, send back that of a response as it is.
+//
+// To begin at a time of its choice, a client writes one with timestamps
+// only. This begins every table at a time:
+//
+//   { parts: [ { ranges: [ { timestamp: 1798353496545378 } ] } ] }
+//
+// It fails with OUT_OF_RANGE if changes made since may not be there.
+message Position {
+  repeated Part parts = 1;
+  // The version of the metadata up to which TableRequest.match looked for
+  // tables: one that is created later is new. Only set with a match.
+  int64 match_epoch = 2;
+
+  // Tables that are read equally far.
+  message Part {
+    // None: every table requested that no other part has (when the client
+    // chooses a time).
+    repeated Table tables = 1;
+    repeated Range ranges = 2;
+  }
+
+  message Table {
+    string keyspace = 1;
+    string table = 2;
+    // The table's log of changes that is being read: it has a new one each
+    // time it is truncated, or created. Not set: the one it had at
+    // timestamp.
+    uint64 log = 3;
+    // The columns selected by name (none: all).
+    repeated string columns = 4;
+    // Set if the log was read to its end, and the table has no other yet:
+    // the version of the metadata that ended it.
+    int64 end_epoch = 5;
+  }
+
+  message Range {
+    // Not set: all tokens.
+    TokenRange tokens = 1;
+    // The changes made at this time or later (Change.timestamp) are to
+    // come; those before were sent.
+    int64 timestamp = 2;
+    // The version of the metadata timestamp belongs to: it comes before
+    // the time in the order of changes. Not set in a time a client chose.
+    int64 epoch = 3;
+    // The rows are being copied, in the order of their tokens.
+    bool copying = 4;
+    // The primary key of the last row copied, as JSON: {"id": 7}. (Only
+    // the partition key's columns if that was its static row. A key that
+    // JSON has no exact form of is 0x and its bytes, in horus's own form.)
+    // Empty: none yet.
+    string copied = 5;
+    // Set while the changes since a time a client chose are looked for.
+    int64 since = 6;
+  }
+}
+
 message StreamResponse {
-  // Changes, in order for each row: handle them all, then save position.
-  repeated Change changes = 1;
-  // The table's definition: in the first response, and in the first one
-  // after it changed. It describes the changes of this response and of the
-  // following ones.
-  Schema schema = 2;
-  // The position after these changes: opaque, to send back as
-  // StreamRequest.position. Always set. A response without changes (a
+  // What is new of the tables that have something new: handle all of it,
+  // then save position.
+  repeated TableChanges tables = 1;
+  // The position after these changes, to send back as
+  // StreamRequest.position. Always set. A response without tables (a
   // heartbeat) only moves it.
-  bytes position = 3;
-  // Whether some ranges are still being copied at position. Once false it
-  // stays false: the client then has the whole table.
-  bool copying = 4;
+  // The tables are copied once none of its ranges is copying.
+  Position position = 2;
+  // The clock of the node (microseconds since 1970), like
+  // Change.timestamp: the difference is how late a change is.
+  int64 current_time = 3;
+}
+
+message TableChanges {
+  string keyspace = 1;
+  string table = 2;
+  // The columns sent: in the table's first response, and in the first one
+  // after its definition changed. It describes the changes of this response
+  // and of the following ones. (Consumer sets it in every response.)
+  Schema schema = 3;
+  // Changes, in order for each row.
+  repeated Change changes = 4;
+  // What happened to the table after these changes, and before those of the
+  // next responses.
+  Event event = 5;
+  // With StreamRequest.transactions: the transaction that made all these
+  // changes. The next elements of tables may have its changes of other
+  // tables; it is complete where another begins, and at the end of the
+  // response. Not set for rows that are copied.
+  string transaction = 6;
+}
+
+enum Event {
+  NONE = 0;
+  // The table was truncated: it has no rows any more. Its next changes
+  // follow, without another copy.
+  TRUNCATED = 1;
+  // The table was dropped. If one of that name is created again, with cdc,
+  // its changes follow.
+  DROPPED = 2;
+  // cdc was turned off: changes are missed from here on. If it is turned on
+  // again, the table goes on: with a copy if StreamRequest.start is
+  // START_COPY, and otherwise with the first change since.
+  CAPTURE_STOPPED = 3;
 }
 
 message Change {
   Operation operation = 1;
-  // The row's primary key columns (of a static change, the partition key's
-  // only).
-  Row key = 2;
-  // The whole row before and after the change, with its key columns.
-  // before is not set if the row did not exist (or is copied), after if it
+  // The row before and after the change, as JSON:
+  //
+  //   {"id": 7, "state": "paid", "total": 12.50}
+  //
+  // It has the primary key's columns, then the others that are selected and
+  // not null. Values are written as SELECT JSON does, but exactly: a double
+  // may also be "NaN", "Infinity" or "-Infinity". (Read numbers with all their
+  // digits: a bigint or decimal may not fit in a double.)
+  // The changes of a partition's static columns are changes of their own,
+  // without the clustering columns.
+  // before is empty if the row did not exist (or is copied), after if it
   // does not any more.
-  Row before = 3;
-  Row after = 4;
+  string before = 2;
+  string after = 3;
   // When the change was made (microseconds since 1970): it grows with every
   // change of a row, and is its cells' WRITETIME. Of a copied row, the
   // newest of its cells'.
-  int64 timestamp = 5;
-  // Identifies the change: the same every time it is sent, by any node.
-  // Compared as bytes, it grows with every change of a row. Of a copied
-  // row, the position its range's copy began at.
-  bytes position = 6;
-  // The change is of the partition's static columns, not of a row.
-  bool static = 7;
+  // With the table and the primary key, it identifies the change: it is the same
+  // every time the change is sent, by any node.
+  int64 timestamp = 4;
 }
 
 enum Operation {
@@ -92,27 +207,11 @@ enum Operation {
   COPY = 4;
 }
 
-// A row's columns that are not null.
-message Row {
-  repeated Value values = 1;
-}
-
-message Value {
-  // The column, by its index in Schema.columns.
-  uint32 column = 1;
-  // Its value, as the native protocol (v5) encodes its type.
-  bytes value = 2;
-}
-
 message Schema {
-  string keyspace = 1;
-  string table = 2;
-  // Changes whenever the definition does.
-  uint64 version = 3;
-  // Partition key, clustering columns, then the others by name.
-  repeated Column columns = 4;
+  // Partition key, clustering columns, then the others selected, by name.
+  repeated Column columns = 1;
   // The user-defined types the columns use, each after those it uses.
-  repeated UserType user_types = 5;
+  repeated UserType user_types = 2;
 }
 
 message UserType {

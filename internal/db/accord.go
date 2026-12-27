@@ -413,14 +413,7 @@ func (p *proxy) accordTopology(s *Schema) {
 		if err != nil {
 			return nil
 		}
-		t := s.byStorage[id]
-		if t == nil {
-			return nil
-		}
-		if ks := s.Keyspaces[t.Keyspace]; ks != nil {
-			return ks.Replication
-		}
-		return nil
+		return s.replicationOf(id)
 	}
 	var nodes []accord.NodeID
 	for _, n := range s.Nodes {
@@ -444,11 +437,10 @@ func (p *proxy) accordTopology(s *Schema) {
 			if len(r.Prefix) < 8 {
 				return nil
 			}
-			t := s.byStorage[lsm.TableID(binary.BigEndian.Uint64([]byte(r.Prefix[:8])))]
-			if t == nil || s.Keyspaces[t.Keyspace] == nil || ring.Empty() {
+			repl := s.replicationOf(lsm.TableID(binary.BigEndian.Uint64([]byte(r.Prefix[:8]))))
+			if repl == nil || ring.Empty() {
 				return nil
 			}
-			repl := s.Keyspaces[t.Keyspace].Replication
 			var out []accord.RangeShard
 			for tok := r.Lo; ; {
 				// Split where any of the read, old or future placements
@@ -645,8 +637,14 @@ func (a accordData) Read(k accord.Key, at accord.Timestamp, txn *accord.Txn) ([]
 		return accordSchemaChanged, err
 	}
 	out, err := a.read(sc, k, txn)
-	if t := capturing(sc, txn, k); err == nil && t != nil {
-		return a.d.readImages(sc, t, txn, k, at, out)
+	if t := capturing(sc, txn, k); t != nil {
+		if err == nil {
+			out, err = a.d.readImages(sc, t, txn, k, at, out)
+		}
+		if err != nil && a.d.replaced([]accord.Key{k}) {
+			// Its rows are gone: the transaction cannot tell what it changes.
+			return accordSchemaChanged, nil
+		}
 	}
 	return out, err
 }
@@ -704,14 +702,21 @@ func (a accordData) read(sc *Schema, k accord.Key, txn *accord.Txn) ([]byte, err
 }
 
 // Apply applies a transaction's writes to this replica.
-func (a accordData) Apply(k accord.Key, _ accord.Timestamp, _ *accord.Txn, w []byte) error {
+func (a accordData) Apply(k accord.Key, at accord.Timestamp, _ *accord.Txn, w []byte) error {
 	writes, err := decodeWrites(w)
 	if err != nil {
 		return err
 	}
 	rows, records := splitRecords(k, writes)
 	if err := a.d.applyLogged(rows, records); err != nil {
-		return err
+		if a.d.schema.Load().Epoch < at.Epoch || !a.d.replaced([]accord.Key{k}) {
+			return err
+		}
+		// The table was truncated or dropped since: its rows are no more,
+		// but what the transaction did to them happened before that.
+		if err := a.d.applyLogged(nil, records); err != nil {
+			return err
+		}
 	}
 	if len(records) > 0 && a.cdc != nil {
 		a.cdc.applied(k)
@@ -985,9 +990,14 @@ func (p *proxy) accordCoordinate(u *accordUpdate, keys []accord.Key, kind accord
 			u.blind = false // capturing its changes reads
 		}
 		out, err := p.accordCoordinateOnce(u, keys, kind)
-		if err != nil || try == cdcTries || !bytes.Equal(out, accordCDCChanged) {
+		changed := bytes.Equal(out, accordCDCChanged)
+		if (changed || errors.Is(err, errAccordSchemaChanged)) && p.d.replaced(keys) {
+			return nil, errTableReplaced
+		}
+		if err != nil || try == cdcTries || !changed {
 			return cdcOutcome(out, err)
 		}
+		time.Sleep(cdcRetryDelay << try)
 	}
 }
 
@@ -1102,12 +1112,15 @@ func (p *proxy) accordCAS(mods []boundModification, t *Table, pk []byte) (messag
 			return nil, &timeoutError{write: true, cas: true, cl: primitive.ConsistencyLevelSerial}
 		case err != nil:
 			return nil, err
+		case (bytes.Equal(out, accordSchemaChanged) || bytes.Equal(out, accordCDCChanged)) && p.d.replaced([]accord.Key{key}):
+			return nil, errTableReplaced
 		case bytes.Equal(out, accordSchemaChanged):
 			return nil, errAccordSchemaChanged
 		}
 		if try == cdcTries || !bytes.Equal(out, accordCDCChanged) {
 			break
 		}
+		time.Sleep(cdcRetryDelay << try)
 	}
 	if _, err := cdcOutcome(out, nil); err != nil {
 		return nil, err
@@ -1398,7 +1411,8 @@ func (p *proxy) accordDurabilityRanges() []accord.Range {
 }
 
 // accordOwnedRanges are the accord ranges of every table this node
-// replicates in a ring (only those it is the first replica of, if
+// replicates (and of those with an ended CDC log, whose last transactions
+// Accord still finishes) in a ring (only those it is the first replica of, if
 // primary). The node is found by host id: just restarted at another
 // address, the metadata may still name the one it had.
 func (p *proxy) accordOwnedRanges(ring *cluster.Ring, primary bool) []accord.Range {
@@ -1407,14 +1421,10 @@ func (p *proxy) accordOwnedRanges(ring *cluster.Ring, primary bool) []accord.Ran
 		return nil
 	}
 	var out []accord.Range
-	for _, t := range p.d.userTables() {
-		k := s.Keyspaces[t.Keyspace]
-		if k == nil {
-			continue
-		}
-		prefix := accordPrefix(t.Storage)
+	for id, repl := range s.placed() {
+		prefix := accordPrefix(id)
 		for _, r := range ring.Ranges() {
-			reps := ring.Replicas(k.Replication, r[1])
+			reps := ring.Replicas(repl, r[1])
 			mine := slices.ContainsFunc(reps, func(n *cluster.Node) bool { return n.HostID == p.d.local.HostID })
 			if primary && (len(reps) == 0 || reps[0].HostID != p.d.local.HostID) || !primary && !mine {
 				continue
@@ -1449,19 +1459,15 @@ func accordPrefix(id lsm.TableID) string {
 func (p *proxy) gainedAccordRanges(cur, future *cluster.Ring, from func(reps []*cluster.Node) bool) map[string][]accord.Range {
 	s := p.d.schema.Load()
 	out := map[string][]accord.Range{}
-	for _, t := range p.d.userTables() {
-		k := s.Keyspaces[t.Keyspace]
-		if k == nil {
-			continue
-		}
+	for id, repl := range s.placed() {
 		for _, r := range cur.Ranges() {
-			reps := cur.Replicas(k.Replication, r[1])
+			reps := cur.Replicas(repl, r[1])
 			if !from(reps) {
 				continue
 			}
-			for _, n := range future.Replicas(k.Replication, r[1]) {
+			for _, n := range future.Replicas(repl, r[1]) {
 				if !slices.ContainsFunc(reps, func(c *cluster.Node) bool { return c.HostID == n.HostID }) {
-					out[n.HostID] = append(out[n.HostID], accordRangesOf(accordPrefix(t.Storage), r)...)
+					out[n.HostID] = append(out[n.HostID], accordRangesOf(accordPrefix(id), r)...)
 				}
 			}
 		}
@@ -1519,11 +1525,12 @@ func (p *proxy) accordHandoff(gained map[string][]accord.Range) (done func(), ap
 		}, nil
 }
 
-// accordTableRanges are the whole token ranges of the user tables.
+// accordTableRanges are the whole token ranges of the user tables, and of
+// those there were that have changes still to read.
 func (p *proxy) accordTableRanges() []accord.Range {
 	var out []accord.Range
-	for _, t := range p.d.userTables() {
-		out = append(out, accord.Range{Prefix: string(binary.BigEndian.AppendUint64(nil, uint64(t.Storage))), Lo: math.MinInt64, Hi: math.MaxInt64})
+	for id := range p.d.schema.Load().placed() {
+		out = append(out, accord.Range{Prefix: accordPrefix(id), Lo: math.MinInt64, Hi: math.MaxInt64})
 	}
 	return out
 }

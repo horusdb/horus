@@ -207,10 +207,11 @@ func (t *tracker) done() bool {
 	return true
 }
 
-// anyDone reports whether some shard has a quorum.
+// anyDone reports whether some shard has a quorum. One without replicas has
+// none: a table's in the epoch before it was made.
 func (t *tracker) anyDone() bool {
 	for i, s := range t.shards {
-		if len(t.ok[i]) >= t.quorum(s) {
+		if len(s.Nodes) > 0 && len(t.ok[i]) >= t.quorum(s) {
 			return true
 		}
 	}

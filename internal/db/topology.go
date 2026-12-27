@@ -171,7 +171,7 @@ func (p *proxy) bootstrapCDC(cur, future *cluster.Ring, applied func(*cluster.No
 		s := p.d.schema.Load()
 		moves := cdcMoves{}
 		for _, t := range s.byCDC {
-			repl := s.Keyspaces[t.Keyspace].Replication
+			repl := s.replicationOf(t.Storage)
 			for _, r := range future.Ranges() {
 				if !containsAddr(future.Replicas(repl, r[1]), p.self) {
 					continue
@@ -431,6 +431,9 @@ func (p *proxy) unbootstrap() error {
 				}
 			}
 		}
+	}
+	if err := logs.addEnded(d.schema.Load(), cur, future, d.local.HostID, func([]*cluster.Node) string { return p.self }); err != nil {
+		return err
 	}
 	if err := logs.run(p); err != nil {
 		return err
@@ -927,6 +930,16 @@ func (p *proxy) removeRanges(dead *cluster.Node, op string) error {
 				}
 			}
 		}
+	}
+	if err := logs.addEnded(d.schema.Load(), cur, future, dead.HostID, func(reps []*cluster.Node) string {
+		for _, n := range reps {
+			if n.HostID != dead.HostID && p.up(n) && applied(n.HostID) {
+				return n.Addr
+			}
+		}
+		return ""
+	}); err != nil {
+		return err
 	}
 	if err := logs.run(p); err != nil {
 		return err

@@ -11,9 +11,11 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/horusdb/horus/internal/cluster"
+	"github.com/horusdb/horus/internal/storage/lsm"
 )
 
 // The metadata log (TCM's LocalLog): in a cluster, the entry of each epoch
@@ -42,8 +44,8 @@ type metadataDelta struct {
 	// CMSTarget is the members an unfinished reconfiguration of the
 	// metadata service moves to.
 	CMSTarget []string `json:",omitempty"`
-	// Changes maps a collection (Keyspaces, Tables, Roles, Nodes) to the
-	// changed elements by key.
+	// Changes maps a collection (Keyspaces, Tables, Roles, Nodes, EndedLogs)
+	// to the changed elements by key.
 	Changes map[string]map[string]json.RawMessage `json:",omitempty"`
 	Log     LogEntry
 	Hash    []byte
@@ -61,10 +63,11 @@ type rawMetadata struct {
 	CMS           []string          `json:",omitempty"`
 	CMSTarget     []string          `json:",omitempty"`
 	Log           []LogEntry        `json:",omitempty"`
+	EndedLogs     []json.RawMessage `json:",omitempty"`
 }
 
 func (r *rawMetadata) collections() map[string]*[]json.RawMessage {
-	return map[string]*[]json.RawMessage{"Keyspaces": &r.Keyspaces, "Tables": &r.Tables, "Roles": &r.Roles, "Nodes": &r.Nodes}
+	return map[string]*[]json.RawMessage{"Keyspaces": &r.Keyspaces, "Tables": &r.Tables, "Roles": &r.Roles, "Nodes": &r.Nodes, "EndedLogs": &r.EndedLogs}
 }
 
 // The collections of the metadata, in the order of metaElems.
@@ -73,10 +76,11 @@ const (
 	collTables
 	collRoles
 	collNodes
+	collEndedLogs
 	numColls
 )
 
-var collNames = [numColls]string{"Keyspaces", "Tables", "Roles", "Nodes"}
+var collNames = [numColls]string{"Keyspaces", "Tables", "Roles", "Nodes", "EndedLogs"}
 
 func collIndex(name string) int { return slices.Index(collNames[:], name) }
 
@@ -151,6 +155,10 @@ func buildElems(s *Schema) *metaElems {
 	for _, n := range sf.Nodes {
 		b, _ := json.Marshal(n)
 		add(collNodes, n.HostID, b)
+	}
+	for _, l := range sf.EndedLogs {
+		b, _ := json.Marshal(l)
+		add(collEndedLogs, l.Name, b)
 	}
 	for _, l := range s.Log {
 		xorInto(&e.log, logDigest(l))
@@ -312,6 +320,9 @@ func applyDelta(cur *Schema, value []byte) (*Schema, error) {
 	decodeTable := func(key string, raw []byte) error {
 		ksName, name, _ := strings.Cut(key, "\x00")
 		k := next.Keyspaces[ksName]
+		if k == nil && raw == nil {
+			return nil // dropped with its keyspace
+		}
 		if k == nil {
 			return fmt.Errorf("db: metadata entry: table %s.%s without keyspace", ksName, name)
 		}
@@ -369,6 +380,23 @@ func applyDelta(cur *Schema, value []byte) (*Schema, error) {
 			return nil, fmt.Errorf("db: metadata entry: node %s: %w", k, err)
 		}
 		next.Nodes[k] = &n
+	}
+	for k, v := range d.Changes["EndedLogs"] {
+		id, err := strconv.ParseUint(k, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("db: metadata entry: ended log %s: %w", k, err)
+		}
+		if bytes.Equal(v, []byte("null")) {
+			delete(next.EndedLogs, lsm.TableID(id))
+			continue
+		}
+		var l endedLogJSON
+		if err := json.Unmarshal(v, &l); err != nil {
+			return nil, fmt.Errorf("db: metadata entry: ended log %s: %w", k, err)
+		}
+		if next.EndedLogs[lsm.TableID(id)], err = l.decode(); err != nil {
+			return nil, fmt.Errorf("db: metadata entry: ended log %s: %w", k, err)
+		}
 	}
 	next.Epoch, next.NextStorageID, next.CMS, next.CMSTarget = d.Epoch, d.NextStorageID, d.CMS, d.CMSTarget
 	next.Log = append(next.Log, d.Log)
@@ -587,6 +615,12 @@ func diffSchemas(prev, next *Schema) ([]byte, error) {
 		pn := prev.Nodes[id]
 		same := pn != nil && reflect.DeepEqual(pn, n)
 		if err := put(collNodes, id, same, func() ([]byte, error) { return json.Marshal(n) }); err != nil {
+			return nil, err
+		}
+	}
+	for id, l := range next.EndedLogs {
+		// (Never modified, as tables.)
+		if err := put(collEndedLogs, l.name(), prev.EndedLogs[id] == l, func() ([]byte, error) { return json.Marshal(l.encode()) }); err != nil {
 			return nil, err
 		}
 	}

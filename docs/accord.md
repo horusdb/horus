@@ -443,10 +443,18 @@ journal when needed (`AccordCommandStore.loadCommand`).
   slow quorum so no other coordinator can revive it, then commits
   `Invalidated` everywhere. Recovery only invalidates after proving the
   transaction never committed. If the original coordinator is still alive,
-  it gets preempted, awaits the outcome, and returns `ErrInvalidated` to
-  the client (stale-epoch/barrier refusals retry automatically with a new
-  `TxnID`); if it crashed, the client sees a disconnect or timeout. Either
+  it gets preempted, awaits the outcome, and makes the transaction again
+  with a new `TxnID`, until the client's timeout; if it crashed, the client sees a disconnect or timeout. Either
   way the transaction never ran, so retrying is safe.
+  A quorum of a shard refusing for a barrier proves that a transaction never
+  commits: the coordinator makes it again at once, and has the first settled
+  meanwhile, as what follows on its keys waits for it. Two things are no such
+  proof (taking them for it applied writes twice after a schema change,
+  `refused_test.go`): refusals of a retired epoch, which a recovery does not
+  see, and the "quorum" of a shard without replicas, which a table has in the
+  epochs from before it was made. A coordinator whose transaction a recovery
+  took over recovers it itself if there is no outcome after 500 ms
+  (`settle`).
 - **Progress log** (`DefaultProgressLog`) finds stalled transactions:
   - an undecided command left untouched;
   - a stable command waiting on a dependency;
