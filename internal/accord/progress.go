@@ -156,7 +156,7 @@ func (s *store) nextLocked(c *command, now time.Time, after time.Duration) (time
 	}
 	stall := func(id TxnID) time.Duration {
 		d := n.stallAfter(id, after)
-		if n.alive(n.coordinator(id)) {
+		if n.coordinating(id) {
 			set(now.Add(n.recheck()))
 		}
 		return d

@@ -389,6 +389,12 @@ func (p *proxy) startAccord() error {
 		// The failure detector's view: a bootstrap's sync point does not
 		// wait for nodes it believes down.
 		Alive: func(id accord.NodeID) bool { return p.g.IsAlive(p.accordAddr(id)) },
+		Started: func(id accord.NodeID) time.Time {
+			if st, ok := p.gossipOf(string(id)); ok && st.Generation > 0 {
+				return time.Unix(0, st.Generation)
+			}
+			return time.Time{}
+		},
 		FetchEpoch: func(from accord.NodeID, epoch int64) {
 			f := p.self
 			if from != "" {

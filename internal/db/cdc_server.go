@@ -677,7 +677,12 @@ func (s *cdcStream) finish(t *streamTable) error {
 		event := map[string]changestream.Event{logTruncated: changestream.Event_TRUNCATED, logDropped: changestream.Event_DROPPED,
 			logStopped: changestream.Event_CAPTURE_STOPPED}[l.why]
 		t.done, t.end = true, l.end
+		since := t.since()
 		s.next(t, s.checked)
+		if !t.done && l.at < since {
+			t.schema = 0
+			continue // before the time the client asked for, and past
+		}
 		change := &changestream.TableChanges{Keyspace: t.keyspace, Table: t.name, Event: event}
 		// (The rows that follow have the next log's schema.)
 		if t.schema == 0 {
@@ -691,6 +696,14 @@ func (s *cdcStream) finish(t *streamTable) error {
 	return nil
 }
 
+// since is the time the client asked for, until the stream has reached it.
+func (t *streamTable) since() (out int64) {
+	for _, pc := range t.pieces {
+		out = max(out, pc.since) // (all began at the same time)
+	}
+	return out
+}
+
 // next has a table that is done with a log begin the next one, if there is
 // one: with a copy if the table had rows then and the request asks for
 // copies, and otherwise with its first change.
@@ -700,16 +713,15 @@ func (s *cdcStream) next(t *streamTable, sc *Schema) {
 		return
 	}
 	var ranges []tokens
-	var since int64
-	for _, pc := range t.pieces {
-		since = max(since, pc.since) // (all began at the same time)
-	}
+	since := t.since()
 	for _, pc := range mergePieces(t.pieces) {
 		ranges = append(ranges, pc.tokens)
 	}
 	t.done, t.log, t.schema = false, def.CDCLog, 0
 	t.pieces = s.begin(ranges)
-	if def.CDCStart.Whole || !s.copies {
+	// (A client that asked for a time the log has all changes since needs no
+	// copy.)
+	if def.CDCStart.Whole || !s.copies || def.CDCStart.At <= since {
 		for _, pc := range t.pieces {
 			pc.copying, pc.cursor, pc.since = false, def.CDCStart.position(), since
 		}

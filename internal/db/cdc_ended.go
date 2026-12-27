@@ -331,6 +331,14 @@ func (s *Schema) withEnded(ids []lsm.TableID) *Schema {
 				return nil
 			}
 			out.Keyspaces[k.Name] = k
+		} else if gone := slices.DeleteFunc(slices.Clone(l.types), func(u UserType) bool {
+			return slices.ContainsFunc(k.UserTypes, func(o UserType) bool { return o.Name == u.Name })
+		}); len(gone) > 0 {
+			// Dropped after the table; a statement may name them.
+			k.UserTypes = slices.Concat(k.UserTypes, gone)
+			if k.buildTypes() != nil {
+				return nil
+			}
 		}
 		k.Tables[l.t.Name] = l.t
 	}

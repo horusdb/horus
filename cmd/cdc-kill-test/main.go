@@ -298,20 +298,21 @@ func run(ctx context.Context, cfg config, logf func(string, ...any)) error {
 
 	want := map[row]int64{}
 	for i := range cfg.tables {
-		// Reads wait for the transactions the last kill left halfway, which
-		// takes some seconds to settle.
-		for deadline := time.Now().Add(30 * time.Second); ; {
+		// (The nodes may not be back in full yet.)
+		for deadline := time.Now().Add(30 * time.Second); ; sleep(ctx, 200*time.Millisecond) {
+			rows := map[row]int64{} // of this try: a row may be deleted before the next
 			iter := nodes[0].session.Query(fmt.Sprintf(`SELECT p, c, v FROM cdc.t%d`, i)).Iter()
 			r := row{table: i}
 			var v int64
 			for iter.Scan(&r.p, &r.c, &v) {
-				want[r] = v
+				rows[r] = v
 			}
 			err := iter.Close()
 			if err == nil {
+				maps.Copy(want, rows)
 				break
 			}
-			if time.Now().After(deadline) {
+			if ctx.Err() != nil || time.Now().After(deadline) {
 				return err
 			}
 		}
