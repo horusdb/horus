@@ -1,11 +1,14 @@
 package db
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/horusdb/horus/internal/accord"
@@ -14,8 +17,8 @@ import (
 )
 
 // Ended CDC logs. When a table is truncated or dropped, or captures its
-// changes no more, its rows may go at once, but the changes made before are
-// still to be read, as those before a TRUNCATE are in a binlog. Its CDC log
+// changes no more, its rows may go soon (freeEnded), but the changes made
+// before are still to be read, as those before a TRUNCATE are in a binlog. Its CDC log
 // ends: the metadata keeps the log's id with what reading it takes (the
 // table's last definition, and where its replicas are), and streams read it
 // to its end, then say what happened, and go on with the table's next log.
@@ -216,6 +219,134 @@ func (m cdcMoves) addEnded(s *Schema, cur, future *cluster.Ring, leaving string,
 		}
 	}
 	return nil
+}
+
+// The rows of a table that was truncated or dropped stay, on each replica,
+// until every transaction of the epochs before has applied there. One that
+// did not may have a coordinator that failed, and another replica that applied
+// it: a recovery then has to come to the same outcome, and reads the rows again
+// for that, on any replica. Once it has applied on a replica, that one
+// answers with the outcome instead.
+
+// freeEndedLoop frees the storage of tables that are no more.
+func (p *proxy) freeEndedLoop() {
+	defer p.wg.Done()
+	for {
+		var again <-chan time.Time
+		if !p.freeEnded() {
+			again = time.After(time.Second)
+		}
+		select {
+		case <-p.endedKick:
+		case <-again:
+		case <-p.stopCh:
+			return
+		}
+	}
+}
+
+// freeEnded frees the storage of the tables that are no more, but whose ended
+// CDC logs are, where nothing reads it any more. It reports whether none is
+// left.
+func (p *proxy) freeEnded() bool {
+	s := p.d.schema.Load()
+	left := map[string]lsm.TableID{}
+	for id := range s.endedBy {
+		if s.storage[id] {
+			continue
+		}
+		if _, err := p.d.engine.Table(id); err == nil {
+			left[accordPrefix(id)] = id
+		}
+	}
+	if len(left) == 0 {
+		return true
+	}
+	ring := p.ring.Load()
+	at := p.accord.Timestamp()
+	if ring.Empty() || at.Epoch < s.Epoch {
+		return false
+	}
+	var ranges []accord.Range
+	for _, r := range p.accordOwnedRanges(ring, false) {
+		if _, ok := left[r.Prefix]; ok {
+			ranges = append(ranges, r)
+		}
+	}
+	if len(ranges) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), cdcWatermarkTimeout)
+		defer cancel()
+		go func() {
+			select {
+			case <-p.stopCh:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		ready, wait, err := p.accord.Watermark(ctx, at, ranges, make([]accord.Timestamp, len(ranges)))
+		if err != nil {
+			return false
+		}
+		var wg sync.WaitGroup
+		failed := make([]bool, len(ranges))
+		for i := range ranges {
+			if !slices.Contains(ready, i) {
+				wg.Go(func() { failed[i] = wait(ctx, i) != nil })
+			}
+		}
+		wg.Wait()
+		for i, r := range ranges {
+			if failed[i] {
+				delete(left, r.Prefix)
+			}
+		}
+		if slices.Contains(failed, true) {
+			_ = p.d.dropStorage(slices.Collect(maps.Values(left))...)
+			return false
+		}
+	}
+	return p.d.dropStorage(slices.Collect(maps.Values(left))...) == nil
+}
+
+// withEnded returns the metadata with the tables by the given storage that are
+// no more, but whose ended CDC logs are, as they were last; nil if there are
+// none, or one without.
+func (s *Schema) withEnded(ids []lsm.TableID) *Schema {
+	if !slices.ContainsFunc(ids, func(id lsm.TableID) bool { return s.byStorage[id] == nil && s.endedBy[id] != nil }) {
+		return nil
+	}
+	out := s.clone()
+	for _, id := range ids {
+		if s.byStorage[id] != nil {
+			continue
+		}
+		l := s.endedBy[id]
+		if l == nil {
+			return nil
+		}
+		k := out.Keyspaces[l.t.Keyspace]
+		if k == nil {
+			k = &Keyspace{Name: l.t.Keyspace, Replication: l.repl, UserTypes: l.types, Tables: map[string]*Table{}}
+			if k.buildTypes() != nil {
+				return nil
+			}
+			out.Keyspaces[k.Name] = k
+		}
+		k.Tables[l.t.Name] = l.t
+	}
+	out.finishWith(s.elements())
+	return out
+}
+
+// logIn is the CDC log a table, by its storage, had in an epoch; 0 if none,
+// or if it is forgotten.
+func (s *Schema) logIn(id lsm.TableID, epoch int64) lsm.TableID {
+	for log, t := range s.byCDC {
+		if l := s.EndedLogs[log]; t.Storage == id && t.CDCStart.Epoch <= epoch && (l == nil || epoch < l.end) {
+			return log
+		}
+	}
+	return 0
 }
 
 // tableName is a table's name in messages.

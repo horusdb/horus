@@ -102,7 +102,7 @@ func (c *cdcCluster) client(d *DB) changestream.ChangeStreamClient {
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(c.t, err)
-	srv := grpc.NewServer()
+	srv := grpc.NewServer(grpc.WaitForHandlers(true))
 	changestream.RegisterChangeStreamServer(srv, d.ChangeStreams())
 	go func() { _ = srv.Serve(ln) }()
 	cc, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))

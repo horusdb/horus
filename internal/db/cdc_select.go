@@ -237,14 +237,15 @@ func (s *cdcStream) openMatched(tok *cdcToken, sc *Schema, clip bool) error {
 			continue
 		}
 		def, _ := sc.table(t.keyspace, t.name)
+		at := tok.table(t.keyspace, t.name)
 		switch {
-		case tok.table(t.keyspace, t.name) != nil:
-		case tok.rest != nil:
+		case at != nil && len(at.pieces) > 0:
+		case at == nil && tok.rest != nil:
 			// (Not a table that was gone at that time.)
 			if hlc, err := cdcPositionHLC(tok.rest.pieces[0].cursor); err != nil || (def == nil || def.CDCLog == 0) && sc.logAt(t.keyspace, t.name, hlc) == nil {
 				continue
 			}
-		case tok.looked > 0 && s.isNew(t, sc, tok.looked):
+		case at == nil && tok.looked > 0 && s.isNew(t, sc, tok.looked):
 			s.tables = append(s.tables, t)
 			continue
 		case def == nil || def.CDCLog == 0:

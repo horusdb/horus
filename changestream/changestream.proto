@@ -89,6 +89,7 @@ message Position {
     // None: every table requested that no other part has (when the client
     // chooses a time).
     repeated Table tables = 1;
+    // None: the tables begin again, as StreamRequest.start says.
     repeated Range ranges = 2;
   }
 

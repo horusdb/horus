@@ -64,6 +64,9 @@ type cdcMerge struct {
 func newCDCMerge(tables []*streamTable) *cdcMerge {
 	m := &cdcMerge{read: map[*streamTable][]cdcPiece{}, changed: make(chan struct{})}
 	for _, t := range tables {
+		if t.done {
+			continue // (if it is there again, the stream is planned again)
+		}
 		for _, pc := range t.pieces {
 			m.read[t] = append(m.read[t], *pc)
 		}
@@ -76,15 +79,21 @@ func (m *cdcMerge) add(t *streamTable, key []byte, c *cdcChange, size int) {
 	m.bytes += size
 }
 
-// waits reports whether a range read up to cursor is to wait, and a channel
-// closed when that may have changed.
-func (m *cdcMerge) waits(cursor []byte) (bool, <-chan struct{}) {
+// gate returns which ranges are to wait, by the cursor they are read up to,
+// and a channel closed when that may have changed. A reader asks once for all
+// its ranges: were it told of some before a change and of others after, it
+// would wait for the next change with the first ones, which may be the only
+// ones that can bring it about.
+func (m *cdcMerge) gate() (waits func(cursor []byte) bool, changed <-chan struct{}) {
 	if m == nil {
-		return false, nil
+		return func([]byte) bool { return false }, nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.full && len(cursor) > 0 && (m.bound == nil || bytes.Compare(cursor[:16], m.bound) > 0), m.changed
+	full, bound := m.full, m.bound
+	return func(cursor []byte) bool {
+		return full && len(cursor) > 0 && (bound == nil || bytes.Compare(cursor[:16], bound) > 0)
+	}, m.changed
 }
 
 func (m *cdcMerge) set(bound []byte) {

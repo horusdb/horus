@@ -104,6 +104,9 @@ type proxy struct {
 	// testNoGossipCatchUp stops catching up with nodes that gossip a
 	// newer epoch (tests).
 	testNoGossipCatchUp atomic.Bool
+	// testAccord, in tests, tells which kinds of Accord messages of other
+	// nodes this one refuses.
+	testAccord atomic.Pointer[func(kind string) bool]
 	// testNoStreamConn, in tests, streams files in messages only.
 	testNoStreamConn atomic.Bool
 	// streamed counts the bytes of streamed files, by direction and how
@@ -151,8 +154,10 @@ type proxy struct {
 	placeKey string
 	self     string
 	stopCh   chan struct{}
-	wg       sync.WaitGroup
-	hintMu   sync.Mutex
+	// endedKick wakes freeEndedLoop.
+	endedKick chan struct{}
+	wg        sync.WaitGroup
+	hintMu    sync.Mutex
 	// downSince is when each node was last seen going down.
 	downSince sync.Map // addr -> time.Time
 	started   time.Time
@@ -249,7 +254,7 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	if err != nil {
 		return err
 	}
-	p := &proxy{d: d, m: m, opts: *o, self: m.Addr(), stopCh: make(chan struct{}), started: time.Now(), streamed: d.metrics.streamed}
+	p := &proxy{d: d, m: m, opts: *o, self: m.Addr(), stopCh: make(chan struct{}), endedKick: make(chan struct{}, 1), started: time.Now(), streamed: d.metrics.streamed}
 	p.cdc = newCDCHub(p)
 	d.identity = cluster.NewIdentity(d.opts.ClusterName, d.local.ClusterID, o.Seeds)
 	m.SetIdentity(d.identity)
@@ -350,7 +355,8 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 		p.stop()
 		return err
 	}
-	p.wg.Add(3)
+	p.wg.Add(4)
+	go p.freeEndedLoop()
 	go p.background()
 	go p.dropCDCSegmentsLoop()
 	go p.repairJanitor()
@@ -737,6 +743,10 @@ func (p *proxy) metadataChanged(s *Schema) {
 	p.setOwnedRanges(s)
 	p.accordTopology(s)
 	p.cdc.ended(s)
+	select {
+	case p.endedKick <- struct{}{}:
+	default:
+	}
 	p.g.Update(func(st *cluster.EndpointState) { st.Epoch = s.Epoch })
 }
 
