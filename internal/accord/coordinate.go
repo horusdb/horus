@@ -35,6 +35,10 @@ func (n *Node) Coordinate(ctx context.Context, txn *Txn) ([]byte, error) {
 		case errors.Is(err, errRefused):
 			// A quorum of a shard refused it for good: it never commits.
 			n.metrics.stale.Add(1)
+			// Those that accepted it have what follows wait for it, the
+			// next attempt among them, until it is settled: now, not when
+			// their progress logs find it.
+			n.background(func(ctx context.Context) { _ = n.recover(ctx, id, txn, txn.Keys) })
 			select {
 			case <-ctx.Done():
 				return nil, ErrTimeout
@@ -47,21 +51,40 @@ func (n *Node) Coordinate(ctx context.Context, txn *Txn) ([]byte, error) {
 			// the newer epoch.
 			_ = n.recover(ctx, id, txn, txn.Keys)
 			res, err = n.awaitOutcome(ctx, id, txn.Keys)
-			if errors.Is(err, ErrInvalidated) {
-				select {
-				case <-ctx.Done():
-					return nil, ErrTimeout
-				case <-time.After(10 * time.Millisecond):
-				}
-				continue
-			}
 		case errors.Is(err, errPreempted):
 			n.metrics.preempted.Add(1)
-			return n.awaitOutcome(ctx, id, txn.Keys)
+			res, err = n.settle(ctx, id, txn)
 		case errors.Is(err, ErrTimeout):
 			n.metrics.timeouts.Add(1)
 		}
+		if errors.Is(err, ErrInvalidated) {
+			// It never executes: again, with a new id.
+			if !n.pause(ctx, 10*time.Millisecond) {
+				return nil, ErrTimeout
+			}
+			continue
+		}
 		return res, err
+	}
+}
+
+// settleAfter is how long a coordinator leaves its transaction to the
+// recovery that took it over before it recovers it itself.
+const settleAfter = 500 * time.Millisecond
+
+// settle waits for the outcome of a transaction that a recovery took over,
+// which may have been given up halfway: it is then recovered here, rather
+// than left to the replicas' progress logs.
+func (n *Node) settle(ctx context.Context, id TxnID, txn *Txn) ([]byte, error) {
+	for {
+		wctx, cancel := context.WithTimeout(ctx, settleAfter)
+		res, err := n.awaitOutcome(wctx, id, txn.Keys)
+		late := wctx.Err() != nil
+		cancel()
+		if !errors.Is(err, ErrTimeout) || !late || ctx.Err() != nil {
+			return res, err
+		}
+		_ = n.recover(ctx, id, txn, txn.Keys)
 	}
 }
 
@@ -120,11 +143,14 @@ func (n *Node) coordinate(ctx context.Context, id TxnID, txn *Txn) ([]byte, erro
 			noFast.success(r.from)
 		case r.reply.Outcome == stale:
 			// Refused (a sync point's barrier, or a synchronised epoch). A
-			// quorum of a shard refusing makes it certain the transaction
-			// never commits: it can be retried at once.
-			refused.success(r.from)
-			if refused.anyDone() {
-				return nil, errRefused
+			// quorum of a shard with the barrier makes it certain the
+			// transaction never commits: it can be retried at once. Not so
+			// with the epoch: a replica that accepted it may recover it.
+			if r.reply.Refused {
+				refused.success(r.from)
+				if refused.anyDone() {
+					return nil, errRefused
+				}
 			}
 			sawStale = true
 		case r.reply.Outcome != ok:

@@ -511,6 +511,9 @@ type preAcceptReply struct {
 	// here (READY_TO_EXECUTE): their write HLCs are final, and below the
 	// TxnID's.
 	Ready bool `json:",omitempty"`
+	// Refused: stale for a barrier, which a recovery finds too. (A replica
+	// that refused an old epoch's transaction accepts it from a recovery.)
+	Refused bool `json:",omitempty"`
 }
 
 type acceptReq struct {
