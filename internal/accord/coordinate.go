@@ -912,6 +912,12 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 		// (Without a quorum too, what the others say may settle it.)
 	}
 	if !tr.done() && txn == nil {
+		if neverCommits(oks) {
+			return n.commitInvalidate(ts, id, keys)
+		}
+		if n.allGone(ts, oks) && n.s.cameWithData(id) {
+			return nil
+		}
 		return ErrTimeout
 	}
 	if req.Txn == nil && txn != nil && !sameKeys(keys, txn.Keys) {
@@ -922,7 +928,7 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 		return n.recoverFrom(ctx, id, txn, txn.Keys, wide)
 	}
 	if !tr.done() {
-		if n.refusedForGood(id, ts, oks) {
+		if neverCommits(oks) {
 			return n.commitInvalidate(ts, id, keys)
 		}
 		return ErrTimeout
@@ -1086,34 +1092,27 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 	return err
 }
 
-// refusedForGood reports whether so many replicas refused a transaction, for
-// a barrier (recoverReply.Refused), that it never commits, whatever those say
-// that did not answer. It matters when they never will: replicas of the
-// transaction's epoch that left the cluster since. Too few are left to
-// recover it then, and what follows would wait for it.
-//
-// Every slow quorum has a replica that refused it, so its coordinator could
-// not commit it, and every recovery either finds more of them than a fast
-// quorum leaves out, or (as many as a slow quorum refused it) does not commit
-// it for what it finds: TestRefusedNeverCommits.
-func (n *Node) refusedForGood(id TxnID, ts *Topologies, oks map[NodeID]*recoverReply) bool {
+// neverCommits reports whether a replica can tell that a transaction never
+// commits (recoverReply.NeverCommits), and none has it decided.
+func neverCommits(oks map[NodeID]*recoverReply) bool {
+	never := false
 	for _, r := range oks {
-		if r.Status != PreAccepted && r.Status != NotDefined {
+		if r.Status.decided() {
 			return false
 		}
+		never = never || r.NeverCommits
 	}
-	fq := n.fastQuorumOf(id)
-	return slices.ContainsFunc(ts.Shards, func(s *Shard) bool {
-		if s.Epoch != id.Epoch || len(s.Nodes) == 0 {
-			return false
-		}
-		refused := 0
-		for _, node := range s.Nodes {
-			if r := oks[node]; r != nil && r.Refused {
-				refused++
-			}
-		}
-		return refused >= s.refusedQuorum(fq(s))
+	return never
+}
+
+// allGone reports whether every replica that did not answer has left the
+// cluster.
+func (n *Node) allGone(ts *Topologies, oks map[NodeID]*recoverReply) bool {
+	n.topoMu.RLock()
+	defer n.topoMu.RUnlock()
+	now := n.topos[n.latest]
+	return now != nil && !slices.ContainsFunc(ts.nodes(), func(id NodeID) bool {
+		return oks[id] == nil && slices.Contains(now.Nodes, id)
 	})
 }
 
@@ -1455,7 +1454,7 @@ func (n *Node) fetch(ctx context.Context, id TxnID, keys []Key) bool {
 			n.background(func(ctx context.Context) {
 				actx, cancel := context.WithTimeout(ctx, n.recoveryTimeout())
 				defer cancel()
-				_, _ = n.s.apply(actx, &applyReq{ID: id, ExecuteAt: rep.ExecuteAt, UniqueHLC: rep.UniqueHLC, Deps: deps, Scope: scope, Txn: rep.Txn, Writes: rep.Writes, Result: rep.Result})
+				_, _ = n.s.apply(actx, &applyReq{ID: id, ExecuteAt: rep.ExecuteAt, UniqueHLC: rep.UniqueHLC, Deps: deps, Scope: scope, Txn: rep.Txn, Writes: rep.Writes, Result: rep.Result, Settles: rep.Settles, Floor: rep.Floor})
 			})
 			return true
 		}

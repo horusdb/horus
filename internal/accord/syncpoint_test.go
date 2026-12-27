@@ -465,7 +465,18 @@ func TestForgottenAccept(t *testing.T) {
 	n, txn := c.node(0), appendTxn(t, c.keys[0], 1)
 	_, err := n.Coordinate(ctx, txn)
 	require.NoError(t, err)
-	id := TxnID{Timestamp: c.stores["n0"].data[keyString(c.keys[0])][0].At, Kind: Write}
+	var id TxnID
+	require.Eventually(t, func() bool { // (it may have applied at the others first)
+		st := c.stores["n0"]
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		applied := st.data[keyString(c.keys[0])]
+		if len(applied) == 0 {
+			return false
+		}
+		id = TxnID{Timestamp: applied[0].At, Kind: Write}
+		return true
+	}, 10*time.Second, time.Millisecond)
 	key := c.keys[:1]
 	require.Eventually(t, func() bool {
 		for i := range c.ids {
@@ -669,13 +680,11 @@ func TestRefusedNeverCommits(t *testing.T) {
 	// Whatever the size of the shard, and which of the replicas answer.
 	for n := 1; n <= 15; n++ {
 		s := &Shard{Nodes: make([]NodeID, n)}
+		slow := s.slowQuorum()
 		for _, fast := range []int{s.fastQuorum(), s.privilegedFastQuorum()} {
-			slow := s.slowQuorum()
-			for refused := s.refusedQuorum(fast); refused <= n; refused++ {
-				require.Greater(t, refused, n-slow, "its coordinator could have it accepted")
-				require.Greater(t, refused, n-fast, "or take the fast path")
+			for refused := slow; refused <= n; refused++ {
 				for answers := slow; answers <= n; answers++ {
-					for against := max(0, refused+answers-n); against <= min(refused, answers); against++ {
+					for against := refused + answers - n; against <= min(refused, answers); against++ {
 						invalidated := against > n-fast
 						asksMore := against > 0 && answers-against <= n-slow
 						require.True(t, invalidated || asksMore, "%d of %d refused it, %d of %d answers", refused, n, against, answers)
@@ -704,46 +713,167 @@ func TestRefusedByOneStore(t *testing.T) {
 	}
 }
 
-// TestRefusedReplicaGone: one of a key's two replicas left the cluster, and
-// the other refuses a transaction of the epoch before, made by a node that did
-// not know yet. No quorum of that epoch is left to recover it, but it can never
-// commit, and is not left for others to wait for.
-func TestRefusedReplicaGone(t *testing.T) {
-	c := newSimCluster(t, 3, 2, 1)
-	c.setRanges(false, 0)
-	k := c.keys[0]
-	before := c.replicas(k)
-	var stays, gone, other int
-	for i, id := range c.ids {
-		switch id {
-		case before[0]:
-			stays = i
-		case before[1]:
-			gone = i
-		default:
-			other = i
+// TestReplicaGone: a key moves off a node, which leaves the cluster. A
+// transaction of the epoch before, that the node refused for the sync point of
+// the move, has no quorum left to recover it, but it can never commit, and what
+// follows does not wait for it. One that the node may have committed is not
+// invalidated.
+func TestReplicaGone(t *testing.T) {
+	for rf := 1; rf <= 2; rf++ {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("rf %d restart %v", rf, restart), func(t *testing.T) { testReplicaGone(t, rf, restart) })
 		}
 	}
-	txn := appendTxn(t, k, 1)
-	id := c.node(other).newTxnID(Write, k)
-	now := []NodeID{c.ids[stays], c.ids[other]}
-	for _, i := range []int{stays, other} {
+}
+
+func testReplicaGone(t *testing.T, rf int, restart bool) {
+	c := newSimCluster(t, 4, rf, 2)
+	k := c.keys[0]
+	all := []Range{{Lo: math.MinInt64, Hi: math.MaxInt64}}
+	const gone, joins, coord = 0, 2, 3
+	owners := func(e int64, of []NodeID) *Topology {
+		return &Topology{Epoch: e, Nodes: c.ids, Replicas: func(Key) []NodeID { return of },
+			RangeReplicas: func(r Range) []RangeShard { return []RangeShard{{Range: r, Nodes: of}} }}
+	}
+	// (n1 stays, the other replica if there are two.)
+	before, after := []NodeID{c.ids[gone], c.ids[1]}[:rf], []NodeID{c.ids[joins], c.ids[1]}[:rf]
+	c.reconfigure(func(cfg *Config) {
+		cfg.DurabilityRanges = func() []Range { return nil } // no round settles it first
+	})
+	configure := func(i int) {
 		n := c.node(i)
-		n.SetTopology(&Topology{Epoch: id.Epoch + 1, Replicas: func(Key) []NodeID { return now }, Nodes: now})
+		n.SetTopology(owners(2, before))
+		n.synced.Store(2)
+	}
+	for i := range c.ids {
+		configure(i)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	txn := appendTxn(t, k, 1)
+	known := c.node(coord).newTxnID(Write, k)
+	_, err := c.node(coord).coordinate(ctx, known, txn)
+	require.NoError(t, err)
+	refused := c.node(coord).newTxnID(Write, k)
+	for i := range c.ids {
+		c.node(i).SetTopology(owners(3, after))
+	}
+	_, _, _, err = c.node(coord).syncPoint(ctx, all, syncOpts{})
+	require.NoError(t, err)
+	for i := range c.ids {
+		c.node(i).advanceSynced(3)
 	}
 	c.crash(gone)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	// Not without a barrier: the one that is gone may have committed it.
-	early := c.node(other).newTxnID(Write, k)
-	early.Epoch = id.Epoch
-	require.ErrorIs(t, c.node(other).recover(ctx, early, txn, txn.Keys), ErrTimeout)
-	c.barrier(stays, k, early)
-	id = c.node(other).newTxnID(Write, k)
-	id.Epoch, id.HLC = early.Epoch, early.HLC-1
-	require.NoError(t, c.node(other).recover(ctx, id, txn, txn.Keys))
+	if restart {
+		c.crash(joins)
+		c.start(joins)
+		configure(joins)
+		c.node(joins).SetTopology(owners(3, after))
+		c.node(joins).advanceSynced(3)
+	}
+	// (Also when only its id is known.)
+	def := txn
+	if restart {
+		def = nil
+	}
+	require.NoError(t, c.node(coord).recover(ctx, refused, def, txn.Keys))
 	require.Eventually(t, func() bool {
-		return c.node(stays).s.checkStatus(id, nil).Status == Invalidated && c.node(other).s.checkStatus(id, nil).Status == Invalidated
+		return c.node(joins).s.checkStatus(refused, nil).Status == Invalidated
 	}, 10*time.Second, time.Millisecond)
-	require.ErrorIs(t, c.node(other).recover(ctx, early, txn, txn.Keys), ErrTimeout, "witnessed before the barrier")
+	_ = c.node(coord).recover(ctx, known, txn, txn.Keys)
+	_, err = c.node(coord).Coordinate(ctx, appendTxn(t, k, 2))
+	require.NoError(t, err)
+	require.Equal(t, Applied, c.node(joins).s.checkStatus(known, nil).Status)
+}
+
+// TestSettles: what a sync point proves of an undecided transaction, and what
+// it does not.
+func TestSettles(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 1)
+	k := c.keys[0]
+	n := c.node(1)
+	for _, i := range []int{0, 1, 2} {
+		for e := int64(2); e <= 4; e++ {
+			c.node(i).SetTopology(&Topology{Epoch: e, Replicas: c.replicas, Nodes: c.ids})
+		}
+	}
+	at := func(epoch, hlc int64) TxnID {
+		return TxnID{Timestamp: Timestamp{Epoch: epoch, HLC: hlc, Node: "n0"}, Kind: Write}
+	}
+	dep, sync := at(3, 50), at(4, 100)
+	sync.Kind = SyncPoint
+	deps := Deps{}
+	deps.add(k, dep)
+	all := &Txn{Kind: SyncPoint, Ranges: []Range{{Lo: k.Token, Hi: k.Token}}}
+	go func() {
+		_, _ = n.s.apply(n.ctx, &applyReq{ID: sync, ExecuteAt: sync.Timestamp, Deps: deps, Txn: all, Settles: 3, Floor: at(3, 20).Timestamp})
+	}()
+	require.Eventually(t, func() bool { return n.s.checkStatus(sync, nil).Status >= PreApplied }, 5*time.Second, time.Millisecond)
+	for _, x := range []struct {
+		id   TxnID
+		want bool
+		why  string
+	}{
+		{at(3, 60), true, "refused"},
+		{dep, false, "one of its dependencies"},
+		{at(3, 10), false, "below the floor: maybe forgotten"},
+		{at(2, 60), false, "of an epoch it had no quorum of"},
+		{at(4, 60), false, "of the epoch now: its replicas are there"},
+		{at(4, 200), false, "after it"},
+	} {
+		rep, err := n.s.beginRecovery(&recoverReq{ID: x.id, Ballot: Ballot{Epoch: 4, HLC: 1000, Node: "n0"}, Txn: appendTxn(t, k, 1), Keys: []Key{k}})
+		require.NoError(t, err)
+		require.Equal(t, x.want, rep.NeverCommits, x.why)
+	}
+	shard := func(e int64, nodes ...NodeID) *Shard { return &Shard{Epoch: e, Nodes: nodes} }
+	of := func(s ...*Shard) *Topologies { return &Topologies{Shards: s} }
+	require.EqualValues(t, 2, settles(sync, []*Topologies{of(shard(2, "a"), shard(3, "a"), shard(4, "b"))}))
+	require.EqualValues(t, 3, settles(sync, []*Topologies{of(shard(2, "a"), shard(3, "a"), shard(4, "b")), of(shard(3, "a"), shard(4, "b"))}), "the epochs of every range")
+	require.EqualValues(t, 0, settles(sync, []*Topologies{of(shard(2, "a"), shard(4, "b"))}), "one is missing")
+	require.EqualValues(t, 0, settles(sync, []*Topologies{of(shard(3), shard(4, "b"))}), "nobody to refuse")
+	require.EqualValues(t, 0, settles(sync, []*Topologies{of(shard(2, "a"), shard(3, "a"))}), "made in a newer epoch than its replicas'")
+}
+
+// TestCameWithData: a key's only replica applied a transaction, handed the data
+// over to another node and left. That node hears of the transaction by its id,
+// and nobody can tell it more: reads there do not wait for it, once the one
+// that could has left, and if it is from before the data came.
+func TestCameWithData(t *testing.T) {
+	c := newSimCluster(t, 3, 1, 1)
+	k := c.keys[0]
+	id := c.node(2).newTxnID(Write, k)
+	after := c.node(2).newTxnID(Write, k)
+	n := c.node(1)
+	require.NoError(t, n.s.setBootstrapped(BootstrapPoints{{R: Range{Lo: k.Token, Hi: k.Token}, TS: after.Timestamp}}))
+	move := func(epoch int64, nodes ...NodeID) {
+		for _, i := range []int{1, 2} {
+			c.node(i).SetTopology(&Topology{Epoch: epoch, Nodes: nodes, Replicas: func(Key) []NodeID { return []NodeID{"n1"} }})
+		}
+	}
+	require.Equal(t, []NodeID{"n0"}, c.replicas(k))
+	move(2, c.ids...)
+	c.crash(0)
+	read := func(x TxnID, limit time.Duration) error {
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		defer cancel()
+		deps := Deps{}
+		deps.add(k, x)
+		for {
+			rep, err := n.s.ephemeralRead(ctx, &ephemeralReq{Keys: []Key{k}, Deps: deps, Txn: &Txn{Kind: Read, Keys: []Key{k}}})
+			if err != nil {
+				return err
+			}
+			if rep.Outcome == ok {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return ErrTimeout
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	require.Error(t, read(id, time.Second), "it is only down: it may come back and tell")
+	move(3, "n1", "n2")
+	require.NoError(t, read(id, 20*time.Second))
+	require.Error(t, read(after, time.Second), "not in the data")
 }

@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -38,6 +39,9 @@ type syncReq struct {
 type syncReply struct {
 	Outcome outcome
 	Deps    Deps
+	// Floor: up to it, transactions may have been forgotten here, and be
+	// missing from Deps though they committed.
+	Floor Timestamp `json:",omitzero"`
 }
 
 func (s *store) syncPropose(r *syncReq) (*syncReply, error) {
@@ -54,7 +58,7 @@ func (s *store) syncPropose(r *syncReq) (*syncReply, error) {
 func (s *store) syncProposeLocked2(r *syncReq) (*syncReply, error) {
 	c := s.get(r.ID)
 	if c.Status != NotDefined {
-		return &syncReply{Outcome: ok, Deps: c.Deps}, nil
+		return &syncReply{Outcome: ok, Deps: c.Deps, Floor: r.ID.Timestamp}, nil
 	}
 	c.Txn, c.Status, c.ExecuteAt = r.Txn, Accepted, r.ID.Timestamp
 	deps := Deps{}
@@ -78,7 +82,79 @@ func (s *store) syncProposeLocked2(r *syncReq) (*syncReply, error) {
 	}
 	c.Deps = deps
 	s.n.clock.Observe(r.ID.HLC)
-	return &syncReply{Outcome: ok, Deps: deps}, s.saveLocked(c)
+	return &syncReply{Outcome: ok, Deps: deps, Floor: s.floorLocked(r)}, s.saveLocked(c)
+}
+
+// floorLocked returns syncReply.Floor. Those truncated were applied a while
+// ago (Config.RetainApplied), and those forgotten are below a redundancy
+// bound: what the sync point refuses is newer, but for a message long delayed.
+func (s *store) floorLocked(r *syncReq) Timestamp {
+	if s.n.synced.Load() >= s.n.epoch() || s.n.cfg.DurabilityRanges == nil {
+		// It settles no earlier epoch (nothing to look for), or tombstones
+		// are forgotten by age.
+		return r.ID.Timestamp
+	}
+	var floor Timestamp
+	for _, b := range s.redundant {
+		if slices.ContainsFunc(r.Txn.Ranges, func(rg Range) bool {
+			return rg.Lo <= b.R.Hi && b.R.Lo <= rg.Hi && (strings.HasPrefix(rg.Prefix, b.R.Prefix) || strings.HasPrefix(b.R.Prefix, rg.Prefix))
+		}) {
+			floor = maxTimestamp(floor, b.TS)
+		}
+	}
+	for id, o := range s.cmds { // (they are no longer listed by key)
+		if o.Status == Truncated && id.Timestamp.Less(r.ID.Timestamp) {
+			floor = maxTimestamp(floor, id.Timestamp)
+		}
+	}
+	return floor
+}
+
+// neverCommitsLocked reports whether a sync point proves that a transaction of
+// an earlier epoch, undecided here, never commits: a quorum of the replicas of
+// that epoch witnessed the sync point (Command.Settles), and it does not have
+// the transaction among its dependencies. So they all refused it since: its
+// coordinator could not commit it, nor can a recovery (TestRefusedNeverCommits).
+//
+// It matters when those replicas have left the cluster: no quorum is left to
+// recover the transaction, and what follows on its keys would wait for it.
+func (s *store) neverCommitsLocked(c *command) bool {
+	if c.ID.Epoch >= s.n.epoch() {
+		return false // (rare from here on: every command is looked at)
+	}
+	for id, o := range s.cmds {
+		if o.Settles == 0 || o.Settles > c.ID.Epoch || o.Status != PreApplied && o.Status != Applied || o.Txn == nil ||
+			!c.ID.Timestamp.Less(id.Timestamp) || !o.Floor.Less(c.ID.Timestamp) {
+			continue
+		}
+		s.reloadLocked(o)
+		for _, k := range c.owned {
+			if slices.ContainsFunc(o.Txn.Ranges, func(r Range) bool { return r.contains(k) }) && !o.Deps.contains(keyString(k), c.ID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// settles returns the epoch from which on, up to its own, a sync point has a
+// quorum of the replicas of each of its ranges; 0 if it has only its own's.
+func settles(id TxnID, ranges []*Topologies) int64 {
+	from := int64(1)
+	for _, ts := range ranges {
+		e := id.Epoch
+		for ; e > 0; e-- {
+			of := func(s *Shard) bool { return s.Epoch == e }
+			if !slices.ContainsFunc(ts.Shards, of) || slices.ContainsFunc(ts.Shards, func(s *Shard) bool { return of(s) && len(s.Nodes) == 0 }) {
+				break
+			}
+		}
+		from = max(from, e+1)
+	}
+	if from >= id.Epoch {
+		return 0
+	}
+	return from
 }
 
 // syncOwnedLocked sets the keys a sync point waits on here: those of its
@@ -234,8 +310,11 @@ type syncOpts struct {
 func (n *Node) syncPoint(ctx context.Context, ranges []Range, opts syncOpts) (TxnID, []NodeID, int64, error) {
 	from := min(n.synced.Load(), n.epoch()) // before rangeTopologies reads it: no epoch it counts is left out
 	ts := &Topologies{}
+	var each []*Topologies
 	for _, r := range ranges {
-		ts.Shards = append(ts.Shards, n.rangeTopologies(r).Shards...)
+		of := n.rangeTopologies(r)
+		each = append(each, of)
+		ts.Shards = append(ts.Shards, of.Shards...)
 	}
 	if len(ts.Shards) == 0 {
 		return TxnID{}, nil, 0, errors.New("accord: no topology for the range")
@@ -246,6 +325,7 @@ func (n *Node) syncPoint(ctx context.Context, ranges []Range, opts syncOpts) (Tx
 	ch := broadcast[syncReply](ctx, n, nodes, mSyncPropose, func(NodeID) any { return &syncReq{ID: id, Txn: txn} })
 	tr := newTracker(ts, (*Shard).slowQuorum)
 	deps := Deps{}
+	var floor Timestamp
 	for i := 0; i < len(nodes) && !tr.done(); i++ {
 		var rep response[syncReply]
 		select {
@@ -258,6 +338,7 @@ func (n *Node) syncPoint(ctx context.Context, ranges []Range, opts syncOpts) (Tx
 		} else {
 			tr.success(rep.from)
 			deps = deps.with(rep.reply.Deps)
+			floor = maxTimestamp(floor, rep.reply.Floor)
 		}
 		if tr.impossible() {
 			return TxnID{}, nil, 0, ErrUnavailable
@@ -272,7 +353,7 @@ func (n *Node) syncPoint(ctx context.Context, ranges []Range, opts syncOpts) (Tx
 	if opts.universal && opts.pending {
 		applyTargets = ts.applyNodes()
 	}
-	req := &applyReq{ID: id, ExecuteAt: id.Timestamp, Deps: deps, Txn: txn, Writes: Writes{}, Replicas: !opts.pending, From: from}
+	req := &applyReq{ID: id, ExecuteAt: id.Timestamp, Deps: deps, Txn: txn, Writes: Writes{}, Replicas: !opts.pending, From: from, Settles: settles(id, each), Floor: floor}
 	applied := map[NodeID]bool{}
 	maxHLC := id.HLC
 	tr = newTracker(ts, (*Shard).slowQuorum)
@@ -559,6 +640,23 @@ func (s *store) setBootstrapped(pts BootstrapPoints) error {
 	err := s.n.cfg.Journal.Append(rec)
 	s.mu.Unlock()
 	return err
+}
+
+// cameWithData settles a transaction only its id is known of, here and at every
+// node left, if it is from before this node received the data of its keys: that
+// holds its writes, or it never commits. What waits for it can go on. (While a
+// node that may know more of it is still there, it is asked.)
+func (s *store) cameWithData(id TxnID) bool {
+	s.mu.Lock()
+	defer func() { _ = s.unlock() }()
+	c := s.cmds[id]
+	if c == nil || c.Status != NotDefined || len(c.owned) == 0 || slices.ContainsFunc(c.owned, func(k Key) bool {
+		return !id.Timestamp.Less(boundFor(s.bootstrapped, k))
+	}) {
+		return false
+	}
+	s.truncateOneLocked(c) // (wakes them)
+	return true
 }
 
 // replicatedParts returns the parts of a range this node replicates (or is

@@ -78,6 +78,12 @@ type Command struct {
 	// Waits are the keys a sync point being applied waits on here (nil:
 	// not known, from an older version; see syncOwnedLocked).
 	Waits []Key `json:",omitempty"`
+	// Settles: a sync point witnessed by a quorum of the replicas of its
+	// ranges in every epoch from this one to its own (0: in its own only).
+	// A transaction of those epochs, below it and above Floor, that is not
+	// one of its dependencies never commits (neverCommitsLocked).
+	Settles int64     `json:",omitempty"`
+	Floor   Timestamp `json:",omitzero"`
 	// FastVote: this replica pre-accepted the transaction at its TxnID in
 	// the original coordinator's round.
 	FastVote bool `json:",omitempty"`
@@ -875,6 +881,7 @@ func (s *store) apply(ctx context.Context, r *applyReq) (*applyReply, error) {
 		c.Deps, c.Scope = s.partialDeps(r.Deps, r.Scope, r.Txn, nil)
 		if r.Txn.Kind == SyncPoint {
 			s.syncOwnedLocked(c, r)
+			c.Settles, c.Floor = r.Settles, r.Floor
 		}
 		s.witnessLocked(c, c.writeAt())
 		if err := s.saveLocked(c); err != nil {
@@ -1083,6 +1090,7 @@ func (s *store) beginRecoveryLocked2(r *recoverReq) (*recoverReply, error) {
 	}
 	rep := &recoverReply{Outcome: ok, Status: c.Status, Accepted: c.Accepted, ExecuteAt: c.ExecuteAt, UniqueHLC: c.UniqueHLC, HLCBallot: c.HLCBallot, Deps: c.Deps, Scope: c.Scope,
 		LocalDeps: c.LocalDeps, FastVote: c.FastVote, Txn: c.Txn, Writes: c.Writes, Result: c.Result, Refused: !c.FastVote && !c.Witnessed && s.belowBarrierLocked(r.ID, r.Keys)}
+	rep.NeverCommits = !c.Status.decided() && c.Status != Invalidated && s.neverCommitsLocked(c)
 	if c.Status >= Accepted {
 		return rep, nil
 	}
@@ -1145,7 +1153,7 @@ func (s *store) checkStatus(id TxnID, keys []Key) *checkStatusReply {
 		}
 	}
 	return &checkStatusReply{Status: c.Status, Promised: c.Promised, Accepted: c.Accepted, ExecuteAt: c.ExecuteAt,
-		UniqueHLC: c.UniqueHLC, Deps: c.Deps, Scope: c.Scope, Txn: c.Txn, Keys: c.Keys, Writes: c.Writes, Result: c.Result}
+		UniqueHLC: c.UniqueHLC, Deps: c.Deps, Scope: c.Scope, Txn: c.Txn, Keys: c.Keys, Writes: c.Writes, Result: c.Result, Settles: c.Settles, Floor: c.Floor}
 }
 
 func (s *store) informDurable(id TxnID) error {
