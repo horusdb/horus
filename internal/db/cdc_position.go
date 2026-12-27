@@ -46,8 +46,9 @@ type cdcTokenTable struct {
 	log lsm.TableID
 	// done: the log was read to its end, at the epoch end, and there was
 	// none after it.
-	done   bool
-	end    int64
+	done bool
+	end  int64
+	// pieces: none if the client has the table begin again.
 	pieces []*cdcPiece
 }
 
@@ -306,7 +307,16 @@ func decodePosition(pos *changestream.Position, now time.Time) (*cdcToken, error
 			pieces = append(pieces, p)
 		}
 		if len(pieces) == 0 {
-			return nil, errors.New("a part has no ranges")
+			if len(part.Tables) == 0 {
+				return nil, errors.New("a part has neither tables nor ranges")
+			}
+			for _, t := range part.Tables {
+				if tok.table(t.Keyspace, t.Table) != nil {
+					return nil, fmt.Errorf("table %s is there twice", tableName(t.Keyspace, t.Table))
+				}
+				tok.tables = append(tok.tables, &cdcTokenTable{keyspace: t.Keyspace, name: t.Table})
+			}
+			continue
 		}
 		slices.SortFunc(pieces, func(a, b *cdcPiece) int { return cmp.Compare(a.Lo, b.Lo) })
 		for i, p := range pieces[1:] {

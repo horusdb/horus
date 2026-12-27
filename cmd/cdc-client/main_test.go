@@ -128,3 +128,13 @@ func TestParseTime(t *testing.T) {
 		require.Error(t, err, s)
 	}
 }
+
+func TestTableName(t *testing.T) {
+	for s, want := range map[string][2]string{
+		`ks.t`: {"ks", "t"}, `ks."MyTable"`: {"ks", "MyTable"}, `"Ks"."T"`: {"Ks", "T"}, `ks.MyTable`: {"ks", "MyTable"}, `t`: {"t", ""},
+	} {
+		if ks, name := tableName(s); ks != want[0] || name != want[1] {
+			t.Errorf("%s: %q, %q", s, ks, name)
+		}
+	}
+}

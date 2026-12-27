@@ -99,8 +99,8 @@ func main() {
 		}
 	}
 	for _, t := range splitList(*restart) {
-		ks, name, _ := strings.Cut(t, ".")
-		if req.Position != nil && !req.Position.Forget(ks, name) {
+		ks, name := tableName(t)
+		if req.Position != nil && !req.Position.Forget(ks, name) && req.Position.MatchEpoch == 0 {
 			log.Fatalf("-restart %s: the saved position does not have it", t)
 		}
 	}
@@ -165,6 +165,18 @@ func tlsConfig(files *tlsfiles.Files) (*tls.Config, error) {
 
 func splitList(s string) []string {
 	return strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' })
+}
+
+// tableName splits keyspace.table, either of which may be quoted as in CQL.
+func tableName(s string) (keyspace, table string) {
+	unquote := func(s string) string {
+		if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+			return s[1 : len(s)-1]
+		}
+		return s
+	}
+	keyspace, table, _ = strings.Cut(s, ".")
+	return unquote(keyspace), unquote(table)
 }
 
 func parseRanges(s string) ([]*changestream.TokenRange, error) {

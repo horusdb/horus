@@ -180,6 +180,8 @@ func testCDCTransactions(t *testing.T) {
 	acked := map[string]bool{}
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
+	halt := sync.OnceFunc(func() { close(stop); wg.Wait() })
+	t.Cleanup(halt) // (before the nodes are closed, if it fails)
 	for w := range 3 {
 		wg.Go(func() {
 			rng := rand.New(rand.NewPCG(uint64(w), 1))
@@ -279,10 +281,10 @@ func testCDCTransactions(t *testing.T) {
 		read(req, round%2, func() bool { return time.Now().After(end) })
 		resumes++
 	}
-	n := len(got)
-	require.Greater(t, n, 20)
-	close(stop)
-	wg.Wait()
+	enough := time.Now().Add(30 * time.Second) // (a slow machine takes longer)
+	read(req, 0, func() bool { return len(got) > 20 || time.Now().After(enough) })
+	require.Greater(t, len(got), 20)
+	halt()
 	// Every one that was acknowledged after the copy. Those the copy has
 	// are not sent, so the first of each writer are missing.
 	lowest := map[string]int{}
@@ -367,4 +369,25 @@ func TestCDCTransactionsEnded(t *testing.T) {
 		require.Equal(t, want[p.sent:], append([]string{}, s.next(len(want)-p.sent)...), "from %v", p.pos)
 	}
 	t.Logf("resumed from %d positions", len(places))
+}
+
+// TestCDCMergeGate: what a reader is told of its ranges is of one moment, and
+// a change after it wakes the reader.
+func TestCDCMergeGate(t *testing.T) {
+	at := func(n int64) []byte { return cdcPosition(tableTime(n)) }
+	m := newCDCMerge(nil)
+	m.bytes = cdcHoldBytes
+	m.set(txnOf(at(1)))
+	waits, changed := m.gate()
+	require.False(t, waits(at(1)))
+	require.True(t, waits(at(2)))
+	m.set(txnOf(at(2))) // while the reader goes through its ranges
+	require.True(t, waits(at(2)))
+	select {
+	case <-changed:
+	default:
+		t.Fatal("the reader would not wake")
+	}
+	waits, _ = m.gate()
+	require.False(t, waits(at(2)))
 }

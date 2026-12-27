@@ -627,3 +627,75 @@ func TestRestartPartStores(t *testing.T) {
 		}
 	})
 }
+
+// barrier has a node refuse new transactions on a key with ids up to one.
+func (c *simCluster) barrier(node int, k Key, id TxnID) {
+	at := id.Timestamp
+	at.HLC++
+	_, err := c.node(node).s.watermark(&watermarkReq{At: at, Ranges: []Range{{Lo: k.Token, Hi: k.Token}}, Since: []Timestamp{{}}})
+	require.NoError(c.t, err)
+}
+
+// TestRefusedNeverCommits: a transaction on two keys that a quorum refused,
+// some nodes for one key and others for the other, never commits, whichever
+// replicas a recovery hears from: its coordinator makes it again without
+// waiting.
+func TestRefusedNeverCommits(t *testing.T) {
+	for _, rf := range []int{3, 5} {
+		t.Run(fmt.Sprint(rf), func(t *testing.T) {
+			c := newSimCluster(t, rf, rf, 8)
+			c.setRanges(false, 0)
+			a, b := keysInStores(t, c.keys, simCommandStores)
+			txn := transferTxn(t, a, b)
+			id := c.node(0).newTxnID(Write, txn.Keys...)
+			for i := 1; i <= rf/2+1; i++ {
+				c.barrier(i, []Key{a, b}[i%2], id)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			_, err := c.node(0).coordinate(ctx, id, txn)
+			require.ErrorIs(t, err, errRefused)
+			require.NoError(t, c.node(0).recover(ctx, id, txn, txn.Keys))
+			require.Eventually(t, func() bool { // (they are told in the background)
+				for i := range rf {
+					if c.node(i).s.checkStatus(id, nil).Status != Invalidated {
+						return false
+					}
+				}
+				return true
+			}, 10*time.Second, time.Millisecond)
+		})
+	}
+	// Whatever the size of the shard, and which of the replicas answer.
+	for n := 1; n <= 15; n++ {
+		s := &Shard{Nodes: make([]NodeID, n)}
+		slow, fast := s.slowQuorum(), s.fastQuorum()
+		for refused := slow; refused <= n; refused++ {
+			for answers := slow; answers <= n; answers++ {
+				for against := refused + answers - n; against <= min(refused, answers); against++ {
+					invalidated := against > n-fast
+					asksMore := against > 0 && answers-against <= n-slow
+					require.True(t, invalidated || asksMore, "%d of %d refused it, %d of %d answers", refused, n, against, answers)
+				}
+			}
+		}
+	}
+}
+
+// TestRefusedByOneStore: a node's reply says that a barrier refused a
+// transaction, whichever of its stores it was, and whatever the others say.
+func TestRefusedByOneStore(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 8)
+	c.setRanges(false, 0)
+	a, b := keysInStores(t, c.keys, simCommandStores)
+	for i, k := range []Key{a, b} {
+		n := c.node(i)
+		id := n.newTxnID(Write, a, b)
+		c.barrier(i, k, id)
+		n.synced.Store(id.Epoch + 1) // the other store refuses its epoch
+		rep, err := n.s.preAccept(&preAcceptReq{ID: id, Txn: transferTxn(t, a, b)})
+		require.NoError(t, err)
+		require.Equal(t, stale, rep.Outcome)
+		require.True(t, rep.Refused)
+	}
+}

@@ -94,6 +94,9 @@ func toJSON(t *Type, v []byte, exact bool) string {
 		ns := int64(binary.BigEndian.Uint64(v))
 		return str(fmt.Sprintf("%02d:%02d:%02d.%09d", ns/3600e9, ns/60e9%60, ns/1e9%60, ns%1e9))
 	case Inet:
+		if ip := net.IP(v); exact && len(v) == net.IPv6len && ip.To4() != nil {
+			return str("::ffff:" + ip.String()) // (or it reads back as 4 bytes)
+		}
 		return str(net.IP(v).String())
 	case Blob:
 		return str("0x" + hex.EncodeToString(v))

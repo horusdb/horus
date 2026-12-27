@@ -251,7 +251,7 @@ whose rows have no clustering columns.
 | Error | Meaning |
 | --- | --- |
 | `UNAVAILABLE` | The node stops, or no replica of a range answers: try again, on any node. |
-| `OUT_OF_RANGE` | The position of a table, which the message names, is older than the changes kept. Changes may have been missed: take that table out of the position (`Position.Forget` in Go) to begin again with a copy of it; the others go on. Never skipped silently. |
+| `OUT_OF_RANGE` | The position of a table, which the message names, is older than the changes kept. Changes may have been missed: have that table begin again, with a copy of it; the others go on. In Go, `Position.Forget` does it. Otherwise take the table out of the position and, if it has a `match_epoch`, add a part that names it without `ranges`: `{"tables": [{"keyspace": "shop", "table": "orders"}]}`. Never skipped silently. |
 | `FAILED_PRECONDITION` | A table does not capture its changes. |
 | `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND`, `INVALID_ARGUMENT` | As they say. |
 
@@ -297,8 +297,10 @@ the metadata that started it to the one that ended it, and no other.
 
 ### When a log ends
 
-`TRUNCATE`, `DROP` and `cdc = false` end a table's log. Its rows are freed at
-once. The metadata keeps the ended log, with the table's last definition and
+`TRUNCATE`, `DROP` and `cdc = false` end a table's log. Its rows are freed
+soon after: on each replica, once every transaction made before has applied there
+(`freeEnded`). If the coordinator of one failed, the others may have to read them
+once more to finish it with the same outcome. The metadata keeps the ended log, with the table's last definition and
 where its replicas are, until its changes expire
 (`internal/db/cdc_ended.go`; at most 64 for a table). A stream reads it up to
 a watermark of the epoch that ended it, which proves it complete, sends the

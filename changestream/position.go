@@ -9,9 +9,10 @@ func (p *Position) Copying() bool {
 	})
 }
 
-// Forget takes a table out of a position: it then begins again, as
-// StreamRequest.Start says, after codes.OutOfRange for example. It reports
-// whether the position had the table.
+// Forget has a table begin again, as StreamRequest.Start says, after
+// codes.OutOfRange for example. It reports whether the position had the table.
+// A position of a stream with a TableRequest.Match may lack it, if the table was
+// found since: it begins again all the same.
 func (p *Position) Forget(keyspace, table string) bool {
 	found := false
 	p.Parts = slices.DeleteFunc(p.Parts, func(part *Position_Part) bool {
@@ -21,5 +22,10 @@ func (p *Position) Forget(keyspace, table string) bool {
 		// (Without tables, a part would be of all that are left.)
 		return n > 0 && len(part.Tables) == 0
 	})
+	if p.MatchEpoch != 0 {
+		// Were it just not there, it would be taken for a new table, whose
+		// changes are read from the first.
+		p.Parts = append(p.Parts, &Position_Part{Tables: []*Position_Table{{Keyspace: keyspace, Table: table}}})
+	}
 	return found
 }

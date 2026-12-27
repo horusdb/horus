@@ -275,11 +275,23 @@ func (d *DB) pinnedSchema(txn *accord.Txn) (s *Schema, changed bool, err error) 
 			return s
 		}
 		d.schemas.mu.Lock()
-		defer d.schemas.mu.Unlock()
-		for i := len(d.schemas.list) - 1; i >= 0; i-- {
-			if s := d.schemas.list[i]; matches(s) {
+		list := slices.Clone(d.schemas.list)
+		d.schemas.mu.Unlock()
+		for _, s := range slices.Backward(list) {
+			if matches(s) {
 				return s
 			}
+		}
+		// Truncated or dropped before this node started, perhaps: other
+		// nodes know the table as it was, and so do its ended CDC logs.
+		var ids []lsm.TableID
+		for id := range u.Tables {
+			if n, err := strconv.ParseUint(id, 10, 64); err == nil {
+				ids = append(ids, lsm.TableID(n))
+			}
+		}
+		if s := d.schema.Load().withEnded(ids); s != nil && matches(s) {
+			return s
 		}
 		return nil
 	}
@@ -393,6 +405,9 @@ func (p *proxy) startAccord() error {
 	}
 	p.accord, p.accordJournal = n, journal
 	p.m.Handle(cluster.VerbAccord, func(ctx context.Context, from string, payload []byte) ([]byte, error) {
+		if no := p.testAccord.Load(); no != nil && (*no)(accord.MessageKind(payload)) {
+			return nil, errors.New("db: refused (test)")
+		}
 		return n.Handle(ctx, p.accordIDAt(from), payload)
 	})
 	p.accordTopology(d.schema.Load())
@@ -642,6 +657,11 @@ func (a accordData) Read(k accord.Key, at accord.Timestamp, txn *accord.Txn) ([]
 			out, err = a.d.readImages(sc, t, txn, k, at, out)
 		}
 		if err != nil && a.d.replaced([]accord.Key{k}) {
+			if l := a.d.schema.Load().endedBy[t.Storage]; l != nil && at.Epoch < l.end {
+				// It may have applied elsewhere, or here meanwhile: only a
+				// replica that still has the rows can tell (freeEnded).
+				return nil, err
+			}
 			// Its rows are gone: the transaction cannot tell what it changes.
 			return accordSchemaChanged, nil
 		}

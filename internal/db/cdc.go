@@ -161,17 +161,26 @@ func (d *DB) cdcSuperseded(sc *Schema, txn *accord.Txn, epoch int64) bool {
 		return false
 	}
 	at := d.schema.Load()
-	if at.Epoch > epoch {
+	logIn := func(k accord.Key) lsm.TableID { return cdcLogOf(at, k) }
+	if now := at; now.Epoch > epoch {
 		d.schemas.mu.Lock()
-		for _, s := range slices.Backward(d.schemas.list) {
-			if s.Epoch <= epoch {
-				at = s
-				break
-			}
+		i := slices.IndexFunc(d.schemas.list, func(s *Schema) bool { return s.Epoch == epoch })
+		if i >= 0 {
+			at = d.schemas.list[i]
 		}
 		d.schemas.mu.Unlock()
+		if i < 0 {
+			// From before this node started, or one it skipped.
+			logIn = func(k accord.Key) lsm.TableID {
+				id, _, err := splitAccordKey(k)
+				if err != nil {
+					return 0
+				}
+				return now.logIn(id, epoch)
+			}
+		}
 	}
-	return slices.ContainsFunc(txn.Keys, func(k accord.Key) bool { return cdcLogOf(sc, k) != cdcLogOf(at, k) })
+	return slices.ContainsFunc(txn.Keys, func(k accord.Key) bool { return cdcLogOf(sc, k) != logIn(k) })
 }
 
 // cdcLogOf is the CDC log of a key's table in sc, 0 if it has none.

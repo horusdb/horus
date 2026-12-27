@@ -146,6 +146,9 @@ func (n *Node) coordinate(ctx context.Context, id TxnID, txn *Txn) ([]byte, erro
 			// quorum of a shard with the barrier makes it certain the
 			// transaction never commits: it can be retried at once. Not so
 			// with the epoch: a replica that accepted it may recover it.
+			// (A node that refused it on one key counts in every shard it
+			// is in: recoveries count its vote against it in all of them,
+			// too, and so never commit it: TestRefusedNeverCommits.)
 			if r.reply.Refused {
 				refused.success(r.from)
 				if refused.anyDone() {

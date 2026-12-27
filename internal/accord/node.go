@@ -710,6 +710,13 @@ type checkStatusReply struct {
 	Redundant []bound `json:",omitempty"`
 }
 
+// MessageKind is the kind of a request, as Handle takes it (for tests).
+func MessageKind(payload []byte) string {
+	var env struct{ T msgType }
+	_ = json.Unmarshal(payload, &env)
+	return string(env.T)
+}
+
 // Handle answers a request from another node.
 //
 // A request is tracked as background work: Stop cancels its waits and

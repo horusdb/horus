@@ -58,7 +58,8 @@ type cdcPiece struct {
 	// copied is after as the client sent it, until find.
 	copied string
 	// since, if not 0, is the time a client chose to begin at: until cursor
-	// is at a watermark, changes made before it are not sent.
+	// is at a watermark of that time or later, changes made before it are not
+	// sent.
 	since int64
 	// floor is the last change sent, or the cursor the range began at: the
 	// client may go on from anywhere between it and cursor just as well.
@@ -215,7 +216,7 @@ func (c *ChangeStreamServer) Stream(req *changestream.StreamRequest, srv changes
 // adds it to the stream. clip: the request names token ranges.
 func (s *cdcStream) open(t *streamTable, tok *cdcToken, sc *Schema, clip bool) error {
 	at := cmp.Or(tok.table(t.keyspace, t.name), tok.rest)
-	if at == nil {
+	if at == nil || len(at.pieces) == 0 {
 		def, err := sc.table(t.keyspace, t.name)
 		if err != nil {
 			return status.Error(codes.NotFound, err.Error())
@@ -699,6 +700,10 @@ func (s *cdcStream) next(t *streamTable, sc *Schema) {
 		return
 	}
 	var ranges []tokens
+	var since int64
+	for _, pc := range t.pieces {
+		since = max(since, pc.since) // (all began at the same time)
+	}
 	for _, pc := range mergePieces(t.pieces) {
 		ranges = append(ranges, pc.tokens)
 	}
@@ -706,7 +711,7 @@ func (s *cdcStream) next(t *streamTable, sc *Schema) {
 	t.pieces = s.begin(ranges)
 	if def.CDCStart.Whole || !s.copies {
 		for _, pc := range t.pieces {
-			pc.copying, pc.cursor = false, def.CDCStart.position()
+			pc.copying, pc.cursor, pc.since = false, def.CDCStart.position(), since
 		}
 	}
 }
@@ -1015,12 +1020,13 @@ func (r *cdcReader) run(ctx context.Context) {
 		var which [][]int // the pieces asked for, by table of the request
 		var of []*readerTable
 		var wait <-chan struct{} // set if some pieces are to wait for others
+		waits, changed := r.merge.gate()
 		for i := range r.tables {
 			t := &r.tables[i]
 			ask := cdcTableRequest{Storage: t.storage, Log: t.log}
 			var pieces []int
 			for j, pc := range t.state {
-				if waits, changed := r.merge.waits(pc.cursor); waits && !pc.copying {
+				if !pc.copying && waits(pc.cursor) {
 					wait, t.moved[j] = changed, time.Now()
 					continue
 				}
@@ -1079,8 +1085,8 @@ func (r *cdcReader) run(ctx context.Context) {
 						pc.floor = cursor
 					}
 					pc.cursor, t.moved[j] = cursor, time.Now()
-					if len(cursor) == cdcPlainCursor {
-						pc.since = 0 // (at a watermark)
+					if at, err := cdcPositionHLC(cursor); err == nil && len(cursor) == cdcPlainCursor && at >= pc.since {
+						pc.since = 0 // (at a watermark, not before that time)
 					}
 				} else if time.Since(t.moved[j]) > 4*heartbeat+cdcWatermarkTimeout {
 					if rep.First != 0 || len(rep.Tables) > 1 && replyFull(rep) {

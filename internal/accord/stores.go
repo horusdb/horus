@@ -226,6 +226,8 @@ func (cs *commandStores) preAccept(r *preAcceptReq) (*preAcceptReply, error) {
 		case o != ok && o != out.Outcome:
 			out = rep
 		case o != ok:
+			// (Refused by one store, it is by the node, as recoveries have it.)
+			out.Refused = out.Refused || rep.Refused
 		default:
 			out.ExecuteAt = mergeMax(out.ExecuteAt, rep.ExecuteAt)
 			out.Deps = out.Deps.with(rep.Deps)

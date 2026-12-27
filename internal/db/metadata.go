@@ -181,7 +181,12 @@ func (d *DB) installLocked(next *Schema) error {
 	}
 	var gone []lsm.TableID
 	for id := range old.storage {
-		if !next.storage[id] {
+		if !next.storage[id] && (d.opts.Cluster == nil || next.endedBy[id] == nil) {
+			gone = append(gone, id)
+		}
+	}
+	for id := range old.endedBy { // (those freeEnded has not freed)
+		if !next.storage[id] && next.endedBy[id] == nil {
 			gone = append(gone, id)
 		}
 	}

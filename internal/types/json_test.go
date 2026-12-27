@@ -32,6 +32,9 @@ func TestExactJSON(t *testing.T) {
 		{TimestampType, milli(1769853600123), `"2026-01-31 10:00:00.123Z"`},
 		{TimestampType, milli(1 << 55), "36028797018963968"},
 		{TimestampType, milli(-1 << 55), "-36028797018963968"},
+		{InetType, []byte{1, 2, 3, 4}, `"1.2.3.4"`},
+		{InetType, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 1, 2, 3, 4}, `"::ffff:1.2.3.4"`},
+		{InetType, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, `"::1"`},
 		{list, BuildCollection(2, [][]byte{double(1.5), double(math.Inf(1))}), `[1.5, "Infinity"]`},
 	} {
 		s := ExactJSON(c.t, c.v)

@@ -930,7 +930,8 @@ type Position_Part struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// None: every table requested that no other part has (when the client
 	// chooses a time).
-	Tables        []*Position_Table `protobuf:"bytes,1,rep,name=tables,proto3" json:"tables,omitempty"`
+	Tables []*Position_Table `protobuf:"bytes,1,rep,name=tables,proto3" json:"tables,omitempty"`
+	// None: the tables begin again, as StreamRequest.start says.
 	Ranges        []*Position_Range `protobuf:"bytes,2,rep,name=ranges,proto3" json:"ranges,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

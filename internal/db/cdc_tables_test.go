@@ -491,7 +491,8 @@ func TestCDCPosition(t *testing.T) {
 	}
 	ks := &table{Keyspace: "ks", Table: "t", Log: 3}
 	for name, parts := range map[string][]*part{
-		"no ranges":       {of(ks)},
+		"empty":           {of(nil)},
+		"begun twice":     {of(ks), of(ks)},
 		"no timestamp":    {of(ks, &rng{})},
 		"negative":        {of(ks, &rng{Timestamp: -1})},
 		"overlap":         {of(ks, &rng{Timestamp: 1}, &rng{Timestamp: 1})},

@@ -298,14 +298,22 @@ func run(ctx context.Context, cfg config, logf func(string, ...any)) error {
 
 	want := map[row]int64{}
 	for i := range cfg.tables {
-		iter := nodes[0].session.Query(fmt.Sprintf(`SELECT p, c, v FROM cdc.t%d`, i)).Iter()
-		r := row{table: i}
-		var v int64
-		for iter.Scan(&r.p, &r.c, &v) {
-			want[r] = v
-		}
-		if err := iter.Close(); err != nil {
-			return err
+		// Reads wait for the transactions the last kill left halfway, which
+		// takes some seconds to settle.
+		for deadline := time.Now().Add(30 * time.Second); ; {
+			iter := nodes[0].session.Query(fmt.Sprintf(`SELECT p, c, v FROM cdc.t%d`, i)).Iter()
+			r := row{table: i}
+			var v int64
+			for iter.Scan(&r.p, &r.c, &v) {
+				want[r] = v
+			}
+			err := iter.Close()
+			if err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				return err
+			}
 		}
 	}
 	// The consumer of the changes does not know the rows from before.

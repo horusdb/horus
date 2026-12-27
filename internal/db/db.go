@@ -211,7 +211,7 @@ func Open(dir string, opts Options) (*DB, error) {
 		}
 	}
 	for id := lsm.TableID(1); uint64(id) < d.schema.Load().NextStorageID; id++ {
-		if !d.schema.Load().storage[id] {
+		if s := d.schema.Load(); !s.storage[id] && (opts.Cluster == nil || s.endedBy[id] == nil) { // (see freeEnded)
 			if err := e.DropTable(id); err != nil && !errors.Is(err, lsm.ErrUnknownTable) {
 				e.Close()
 				return nil, err
