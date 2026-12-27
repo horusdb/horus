@@ -248,3 +248,48 @@ func TestCDCSinceLater(t *testing.T) {
 		})
 	}
 }
+
+// TestCDCSinceMissed: a client that asked for a time at which the table's
+// changes were not captured is told so, though capture stopped before, and
+// some ranges of its position were read to the end of the log then.
+func TestCDCSinceMissed(t *testing.T) {
+	c := newCDCCluster(t, 3, nil)
+	c.createTables(1, 1, cdcTestTable)
+	at := time.Now().Add(4 * time.Second)
+	req := &changestream.StreamRequest{Start: changestream.Start_START_LATEST, Tables: selects("t0"), Position: since(at.UnixMicro())}
+	s := c.stream(0, req)
+	s.recv()
+	c.kill(2) // its ranges stay behind
+	c.ok(0, one, `ALTER TABLE ks.t0 WITH cdc = false`)
+	end := c.nodes[0].schema.Load().Epoch
+	ranges := func() (ended, behind int) {
+		for _, p := range s.pos.GetParts() {
+			for _, r := range p.Ranges {
+				if r.Epoch >= end {
+					ended++
+				} else {
+					behind++
+				}
+			}
+		}
+		return ended, behind
+	}
+	for ended, _ := ranges(); ended == 0; ended, _ = ranges() {
+		s.recv()
+	}
+	_, behind := ranges()
+	require.NotZero(t, behind)
+	req.Position = s.pos
+	require.True(t, time.Now().Before(at), "too slow to test it")
+	time.Sleep(time.Until(at) + 100*time.Millisecond)
+	c.ok(0, one, `ALTER TABLE ks.t0 WITH cdc = true`)
+	c.restart(2)
+	s = c.stream(0, req)
+	require.Eventually(t, func() bool {
+		r, err := s.s.Recv()
+		require.NoError(t, err)
+		return slices.ContainsFunc(r.Tables, func(tb *changestream.TableChanges) bool {
+			return tb.Event == changestream.Event_CAPTURE_STOPPED
+		})
+	}, 15*time.Second, time.Millisecond, "changes were missed without a word")
+}
