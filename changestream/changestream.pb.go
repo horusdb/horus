@@ -236,7 +236,7 @@ func (x Column_Kind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Column_Kind.Descriptor instead.
 func (Column_Kind) EnumDescriptor() ([]byte, []int) {
-	return file_changestream_proto_rawDescGZIP(), []int{11, 0}
+	return file_changestream_proto_rawDescGZIP(), []int{9, 0}
 }
 
 type StreamRequest struct {
@@ -254,7 +254,13 @@ type StreamRequest struct {
 	// Only these tokens (all of them if empty), so that several clients can
 	// share tables. With a position, they select a part of its ranges and
 	// must lie within them.
-	Ranges        []*TokenRange `protobuf:"bytes,4,rep,name=ranges,proto3" json:"ranges,omitempty"`
+	Ranges []*TokenRange `protobuf:"bytes,4,rep,name=ranges,proto3" json:"ranges,omitempty"`
+	// Send whole transactions, in the order they were made, across all tables
+	// and token ranges: see TableChanges.transaction. Ranges that are ahead
+	// wait for the one furthest behind, so changes may come later.
+	// Otherwise, changes are in order for each row only, and those of a
+	// transaction may be in several responses.
+	Transactions  bool `protobuf:"varint,5,opt,name=transactions,proto3" json:"transactions,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -317,16 +323,30 @@ func (x *StreamRequest) GetRanges() []*TokenRange {
 	return nil
 }
 
+func (x *StreamRequest) GetTransactions() bool {
+	if x != nil {
+		return x.Transactions
+	}
+	return false
+}
+
+// One of the two.
 type TableRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The table and its columns, as a CQL SELECT without conditions:
-	// "SELECT * FROM shop.orders", or "SELECT id, state FROM shop.orders".
-	// The columns of the primary key are always sent. Every change of the
-	// table is sent, also those of other columns only.
+	// A table, its columns and its rows, as a CQL SELECT:
+	// "SELECT * FROM shop.orders", or
+	// "SELECT id, state FROM shop.orders WHERE state = 'paid'".
+	// The columns of the primary key are always sent, and so is every change
+	// of a row that WHERE selects, also those of other columns only.
+	// An update that makes WHERE select the row is sent as an INSERT, and one
+	// after which it does not any more as a DELETE. Of the changes of static
+	// columns, WHERE only looks at the partition key.
 	Select string `protobuf:"bytes,1,opt,name=select,proto3" json:"select,omitempty"`
-	// Begin again as StreamRequest.start says, whatever position has of this
-	// table: after OUT_OF_RANGE, for the table it names.
-	Restart       bool `protobuf:"varint,2,opt,name=restart,proto3" json:"restart,omitempty"`
+	// Every table that captures its changes, and that the user may read, whose
+	// name (keyspace.table) this regular expression (RE2) matches as a whole:
+	// "shop\\..*". Those created later are found too, and sent from their first
+	// change. Tables with a select are left to it.
+	Match         string `protobuf:"bytes,2,opt,name=match,proto3" json:"match,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -368,11 +388,11 @@ func (x *TableRequest) GetSelect() string {
 	return ""
 }
 
-func (x *TableRequest) GetRestart() bool {
+func (x *TableRequest) GetMatch() string {
 	if x != nil {
-		return x.Restart
+		return x.Match
 	}
-	return false
+	return ""
 }
 
 // Murmur3 tokens first to last, both included.
@@ -438,8 +458,11 @@ func (x *TokenRange) GetLast() int64 {
 //
 // It fails with OUT_OF_RANGE if changes made since may not be there.
 type Position struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Parts         []*Position_Part       `protobuf:"bytes,1,rep,name=parts,proto3" json:"parts,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Parts []*Position_Part       `protobuf:"bytes,1,rep,name=parts,proto3" json:"parts,omitempty"`
+	// The version of the metadata up to which TableRequest.match looked for
+	// tables: one that is created later is new. Only set with a match.
+	MatchEpoch    int64 `protobuf:"varint,2,opt,name=match_epoch,json=matchEpoch,proto3" json:"match_epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -481,6 +504,13 @@ func (x *Position) GetParts() []*Position_Part {
 	return nil
 }
 
+func (x *Position) GetMatchEpoch() int64 {
+	if x != nil {
+		return x.MatchEpoch
+	}
+	return 0
+}
+
 type StreamResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// What is new of the tables that have something new: handle all of it,
@@ -489,9 +519,11 @@ type StreamResponse struct {
 	// The position after these changes, to send back as
 	// StreamRequest.position. Always set. A response without tables (a
 	// heartbeat) only moves it.
+	// The tables are copied once none of its ranges is copying.
 	Position *Position `protobuf:"bytes,2,opt,name=position,proto3" json:"position,omitempty"`
-	// Whether some table is still being copied at position.
-	Copying       bool `protobuf:"varint,3,opt,name=copying,proto3" json:"copying,omitempty"`
+	// The clock of the node (microseconds since 1970), like
+	// Change.timestamp: the difference is how late a change is.
+	CurrentTime   int64 `protobuf:"varint,3,opt,name=current_time,json=currentTime,proto3" json:"current_time,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -540,11 +572,11 @@ func (x *StreamResponse) GetPosition() *Position {
 	return nil
 }
 
-func (x *StreamResponse) GetCopying() bool {
+func (x *StreamResponse) GetCurrentTime() int64 {
 	if x != nil {
-		return x.Copying
+		return x.CurrentTime
 	}
-	return false
+	return 0
 }
 
 type TableChanges struct {
@@ -560,9 +592,11 @@ type TableChanges struct {
 	// What happened to the table after these changes, and before those of the
 	// next responses.
 	Event Event `protobuf:"varint,5,opt,name=event,proto3,enum=horus.changestream.v1.Event" json:"event,omitempty"`
-	// Whether some ranges of the table are still being copied at position. A
-	// response has the table when that changes.
-	Copying       bool `protobuf:"varint,6,opt,name=copying,proto3" json:"copying,omitempty"`
+	// With StreamRequest.transactions: the transaction that made all these
+	// changes. The next elements of tables may have its changes of other
+	// tables; it is complete where another begins, and at the end of the
+	// response. Not set for rows that are copied.
+	Transaction   string `protobuf:"bytes,6,opt,name=transaction,proto3" json:"transaction,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -632,31 +666,36 @@ func (x *TableChanges) GetEvent() Event {
 	return Event_NONE
 }
 
-func (x *TableChanges) GetCopying() bool {
+func (x *TableChanges) GetTransaction() string {
 	if x != nil {
-		return x.Copying
+		return x.Transaction
 	}
-	return false
+	return ""
 }
 
 type Change struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	Operation Operation              `protobuf:"varint,1,opt,name=operation,proto3,enum=horus.changestream.v1.Operation" json:"operation,omitempty"`
-	// The row before and after the change: its primary key columns (of a
-	// static change, the partition key's only), and the others that are
-	// selected.
-	// before is not set if the row did not exist (or is copied), after if it
+	// The row before and after the change, as JSON:
+	//
+	//   {"id": 7, "state": "paid", "total": 12.50}
+	//
+	// It has the primary key's columns, then the others that are selected and
+	// not null. Values are written as SELECT JSON does, but exactly: a double
+	// may also be "NaN", "Infinity" or "-Infinity". (Read numbers with all their
+	// digits: a bigint or decimal may not fit in a double.)
+	// The changes of a partition's static columns are changes of their own,
+	// without the clustering columns.
+	// before is empty if the row did not exist (or is copied), after if it
 	// does not any more.
-	Before *Row `protobuf:"bytes,2,opt,name=before,proto3" json:"before,omitempty"`
-	After  *Row `protobuf:"bytes,3,opt,name=after,proto3" json:"after,omitempty"`
+	Before string `protobuf:"bytes,2,opt,name=before,proto3" json:"before,omitempty"`
+	After  string `protobuf:"bytes,3,opt,name=after,proto3" json:"after,omitempty"`
 	// When the change was made (microseconds since 1970): it grows with every
 	// change of a row, and is its cells' WRITETIME. Of a copied row, the
 	// newest of its cells'.
 	// With the table and the primary key, it identifies the change: it is the same
 	// every time the change is sent, by any node.
-	Timestamp int64 `protobuf:"varint,4,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
-	// The change is of the partition's static columns, not of a row.
-	Static        bool `protobuf:"varint,5,opt,name=static,proto3" json:"static,omitempty"`
+	Timestamp     int64 `protobuf:"varint,4,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -698,18 +737,18 @@ func (x *Change) GetOperation() Operation {
 	return Operation_OPERATION_UNSPECIFIED
 }
 
-func (x *Change) GetBefore() *Row {
+func (x *Change) GetBefore() string {
 	if x != nil {
 		return x.Before
 	}
-	return nil
+	return ""
 }
 
-func (x *Change) GetAfter() *Row {
+func (x *Change) GetAfter() string {
 	if x != nil {
 		return x.After
 	}
-	return nil
+	return ""
 }
 
 func (x *Change) GetTimestamp() int64 {
@@ -719,129 +758,19 @@ func (x *Change) GetTimestamp() int64 {
 	return 0
 }
 
-func (x *Change) GetStatic() bool {
-	if x != nil {
-		return x.Static
-	}
-	return false
-}
-
-// A row's columns that are not null.
-type Row struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Values        []*Value               `protobuf:"bytes,1,rep,name=values,proto3" json:"values,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *Row) Reset() {
-	*x = Row{}
-	mi := &file_changestream_proto_msgTypes[7]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *Row) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*Row) ProtoMessage() {}
-
-func (x *Row) ProtoReflect() protoreflect.Message {
-	mi := &file_changestream_proto_msgTypes[7]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use Row.ProtoReflect.Descriptor instead.
-func (*Row) Descriptor() ([]byte, []int) {
-	return file_changestream_proto_rawDescGZIP(), []int{7}
-}
-
-func (x *Row) GetValues() []*Value {
-	if x != nil {
-		return x.Values
-	}
-	return nil
-}
-
-type Value struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// The column, by its index in Schema.columns.
-	Column uint32 `protobuf:"varint,1,opt,name=column,proto3" json:"column,omitempty"`
-	// Its value, as the native protocol (v5) encodes its type.
-	Value         []byte `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *Value) Reset() {
-	*x = Value{}
-	mi := &file_changestream_proto_msgTypes[8]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *Value) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*Value) ProtoMessage() {}
-
-func (x *Value) ProtoReflect() protoreflect.Message {
-	mi := &file_changestream_proto_msgTypes[8]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use Value.ProtoReflect.Descriptor instead.
-func (*Value) Descriptor() ([]byte, []int) {
-	return file_changestream_proto_rawDescGZIP(), []int{8}
-}
-
-func (x *Value) GetColumn() uint32 {
-	if x != nil {
-		return x.Column
-	}
-	return 0
-}
-
-func (x *Value) GetValue() []byte {
-	if x != nil {
-		return x.Value
-	}
-	return nil
-}
-
 type Schema struct {
-	state    protoimpl.MessageState `protogen:"open.v1"`
-	Keyspace string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
-	Table    string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`
-	// Changes whenever the definition does.
-	Version uint64 `protobuf:"varint,3,opt,name=version,proto3" json:"version,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
 	// Partition key, clustering columns, then the others selected, by name.
-	Columns []*Column `protobuf:"bytes,4,rep,name=columns,proto3" json:"columns,omitempty"`
+	Columns []*Column `protobuf:"bytes,1,rep,name=columns,proto3" json:"columns,omitempty"`
 	// The user-defined types the columns use, each after those it uses.
-	UserTypes     []*UserType `protobuf:"bytes,5,rep,name=user_types,json=userTypes,proto3" json:"user_types,omitempty"`
+	UserTypes     []*UserType `protobuf:"bytes,2,rep,name=user_types,json=userTypes,proto3" json:"user_types,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Schema) Reset() {
 	*x = Schema{}
-	mi := &file_changestream_proto_msgTypes[9]
+	mi := &file_changestream_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -853,7 +782,7 @@ func (x *Schema) String() string {
 func (*Schema) ProtoMessage() {}
 
 func (x *Schema) ProtoReflect() protoreflect.Message {
-	mi := &file_changestream_proto_msgTypes[9]
+	mi := &file_changestream_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -866,28 +795,7 @@ func (x *Schema) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Schema.ProtoReflect.Descriptor instead.
 func (*Schema) Descriptor() ([]byte, []int) {
-	return file_changestream_proto_rawDescGZIP(), []int{9}
-}
-
-func (x *Schema) GetKeyspace() string {
-	if x != nil {
-		return x.Keyspace
-	}
-	return ""
-}
-
-func (x *Schema) GetTable() string {
-	if x != nil {
-		return x.Table
-	}
-	return ""
-}
-
-func (x *Schema) GetVersion() uint64 {
-	if x != nil {
-		return x.Version
-	}
-	return 0
+	return file_changestream_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *Schema) GetColumns() []*Column {
@@ -914,7 +822,7 @@ type UserType struct {
 
 func (x *UserType) Reset() {
 	*x = UserType{}
-	mi := &file_changestream_proto_msgTypes[10]
+	mi := &file_changestream_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -926,7 +834,7 @@ func (x *UserType) String() string {
 func (*UserType) ProtoMessage() {}
 
 func (x *UserType) ProtoReflect() protoreflect.Message {
-	mi := &file_changestream_proto_msgTypes[10]
+	mi := &file_changestream_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -939,7 +847,7 @@ func (x *UserType) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserType.ProtoReflect.Descriptor instead.
 func (*UserType) Descriptor() ([]byte, []int) {
-	return file_changestream_proto_rawDescGZIP(), []int{10}
+	return file_changestream_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *UserType) GetName() string {
@@ -968,7 +876,7 @@ type Column struct {
 
 func (x *Column) Reset() {
 	*x = Column{}
-	mi := &file_changestream_proto_msgTypes[11]
+	mi := &file_changestream_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -980,7 +888,7 @@ func (x *Column) String() string {
 func (*Column) ProtoMessage() {}
 
 func (x *Column) ProtoReflect() protoreflect.Message {
-	mi := &file_changestream_proto_msgTypes[11]
+	mi := &file_changestream_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -993,7 +901,7 @@ func (x *Column) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Column.ProtoReflect.Descriptor instead.
 func (*Column) Descriptor() ([]byte, []int) {
-	return file_changestream_proto_rawDescGZIP(), []int{11}
+	return file_changestream_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *Column) GetName() string {
@@ -1030,7 +938,7 @@ type Position_Part struct {
 
 func (x *Position_Part) Reset() {
 	*x = Position_Part{}
-	mi := &file_changestream_proto_msgTypes[12]
+	mi := &file_changestream_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1042,7 +950,7 @@ func (x *Position_Part) String() string {
 func (*Position_Part) ProtoMessage() {}
 
 func (x *Position_Part) ProtoReflect() protoreflect.Message {
-	mi := &file_changestream_proto_msgTypes[12]
+	mi := &file_changestream_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1082,17 +990,16 @@ type Position_Table struct {
 	Log uint64 `protobuf:"varint,3,opt,name=log,proto3" json:"log,omitempty"`
 	// The columns selected by name (none: all).
 	Columns []string `protobuf:"bytes,4,rep,name=columns,proto3" json:"columns,omitempty"`
-	// The log was read to its end, at the metadata version end_epoch, and
-	// the table has no other yet.
-	Ended         bool  `protobuf:"varint,5,opt,name=ended,proto3" json:"ended,omitempty"`
-	EndEpoch      int64 `protobuf:"varint,6,opt,name=end_epoch,json=endEpoch,proto3" json:"end_epoch,omitempty"`
+	// Set if the log was read to its end, and the table has no other yet:
+	// the version of the metadata that ended it.
+	EndEpoch      int64 `protobuf:"varint,5,opt,name=end_epoch,json=endEpoch,proto3" json:"end_epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Position_Table) Reset() {
 	*x = Position_Table{}
-	mi := &file_changestream_proto_msgTypes[13]
+	mi := &file_changestream_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1104,7 +1011,7 @@ func (x *Position_Table) String() string {
 func (*Position_Table) ProtoMessage() {}
 
 func (x *Position_Table) ProtoReflect() protoreflect.Message {
-	mi := &file_changestream_proto_msgTypes[13]
+	mi := &file_changestream_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1148,13 +1055,6 @@ func (x *Position_Table) GetColumns() []string {
 	return nil
 }
 
-func (x *Position_Table) GetEnded() bool {
-	if x != nil {
-		return x.Ended
-	}
-	return false
-}
-
 func (x *Position_Table) GetEndEpoch() int64 {
 	if x != nil {
 		return x.EndEpoch
@@ -1187,7 +1087,7 @@ type Position_Range struct {
 
 func (x *Position_Range) Reset() {
 	*x = Position_Range{}
-	mi := &file_changestream_proto_msgTypes[14]
+	mi := &file_changestream_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1199,7 +1099,7 @@ func (x *Position_Range) String() string {
 func (*Position_Range) ProtoMessage() {}
 
 func (x *Position_Range) ProtoReflect() protoreflect.Message {
-	mi := &file_changestream_proto_msgTypes[14]
+	mi := &file_changestream_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1267,7 +1167,7 @@ type UserType_Field struct {
 
 func (x *UserType_Field) Reset() {
 	*x = UserType_Field{}
-	mi := &file_changestream_proto_msgTypes[15]
+	mi := &file_changestream_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1279,7 +1179,7 @@ func (x *UserType_Field) String() string {
 func (*UserType_Field) ProtoMessage() {}
 
 func (x *UserType_Field) ProtoReflect() protoreflect.Message {
-	mi := &file_changestream_proto_msgTypes[15]
+	mi := &file_changestream_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1292,7 +1192,7 @@ func (x *UserType_Field) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserType_Field.ProtoReflect.Descriptor instead.
 func (*UserType_Field) Descriptor() ([]byte, []int) {
-	return file_changestream_proto_rawDescGZIP(), []int{10, 0}
+	return file_changestream_proto_rawDescGZIP(), []int{8, 0}
 }
 
 func (x *UserType_Field) GetName() string {
@@ -1313,67 +1213,60 @@ var File_changestream_proto protoreflect.FileDescriptor
 
 const file_changestream_proto_rawDesc = "" +
 	"\n" +
-	"\x12changestream.proto\x12\x15horus.changestream.v1\"\xf8\x01\n" +
+	"\x12changestream.proto\x12\x15horus.changestream.v1\"\x9c\x02\n" +
 	"\rStreamRequest\x12;\n" +
 	"\x06tables\x18\x01 \x03(\v2#.horus.changestream.v1.TableRequestR\x06tables\x12;\n" +
 	"\bposition\x18\x02 \x01(\v2\x1f.horus.changestream.v1.PositionR\bposition\x122\n" +
 	"\x05start\x18\x03 \x01(\x0e2\x1c.horus.changestream.v1.StartR\x05start\x129\n" +
-	"\x06ranges\x18\x04 \x03(\v2!.horus.changestream.v1.TokenRangeR\x06ranges\"@\n" +
+	"\x06ranges\x18\x04 \x03(\v2!.horus.changestream.v1.TokenRangeR\x06ranges\x12\"\n" +
+	"\ftransactions\x18\x05 \x01(\bR\ftransactions\"<\n" +
 	"\fTableRequest\x12\x16\n" +
-	"\x06select\x18\x01 \x01(\tR\x06select\x12\x18\n" +
-	"\arestart\x18\x02 \x01(\bR\arestart\"6\n" +
+	"\x06select\x18\x01 \x01(\tR\x06select\x12\x14\n" +
+	"\x05match\x18\x02 \x01(\tR\x05match\"6\n" +
 	"\n" +
 	"TokenRange\x12\x14\n" +
 	"\x05first\x18\x01 \x01(\x12R\x05first\x12\x12\n" +
-	"\x04last\x18\x02 \x01(\x12R\x04last\"\xa9\x04\n" +
+	"\x04last\x18\x02 \x01(\x12R\x04last\"\xb4\x04\n" +
 	"\bPosition\x12:\n" +
-	"\x05parts\x18\x01 \x03(\v2$.horus.changestream.v1.Position.PartR\x05parts\x1a\x84\x01\n" +
+	"\x05parts\x18\x01 \x03(\v2$.horus.changestream.v1.Position.PartR\x05parts\x12\x1f\n" +
+	"\vmatch_epoch\x18\x02 \x01(\x03R\n" +
+	"matchEpoch\x1a\x84\x01\n" +
 	"\x04Part\x12=\n" +
 	"\x06tables\x18\x01 \x03(\v2%.horus.changestream.v1.Position.TableR\x06tables\x12=\n" +
-	"\x06ranges\x18\x02 \x03(\v2%.horus.changestream.v1.Position.RangeR\x06ranges\x1a\x98\x01\n" +
+	"\x06ranges\x18\x02 \x03(\v2%.horus.changestream.v1.Position.RangeR\x06ranges\x1a\x82\x01\n" +
 	"\x05Table\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x14\n" +
 	"\x05table\x18\x02 \x01(\tR\x05table\x12\x10\n" +
 	"\x03log\x18\x03 \x01(\x04R\x03log\x12\x18\n" +
-	"\acolumns\x18\x04 \x03(\tR\acolumns\x12\x14\n" +
-	"\x05ended\x18\x05 \x01(\bR\x05ended\x12\x1b\n" +
-	"\tend_epoch\x18\x06 \x01(\x03R\bendEpoch\x1a\xbe\x01\n" +
+	"\acolumns\x18\x04 \x03(\tR\acolumns\x12\x1b\n" +
+	"\tend_epoch\x18\x05 \x01(\x03R\bendEpoch\x1a\xbe\x01\n" +
 	"\x05Range\x129\n" +
 	"\x06tokens\x18\x01 \x01(\v2!.horus.changestream.v1.TokenRangeR\x06tokens\x12\x1c\n" +
 	"\ttimestamp\x18\x02 \x01(\x03R\ttimestamp\x12\x14\n" +
 	"\x05epoch\x18\x03 \x01(\x03R\x05epoch\x12\x18\n" +
 	"\acopying\x18\x04 \x01(\bR\acopying\x12\x16\n" +
 	"\x06copied\x18\x05 \x01(\tR\x06copied\x12\x14\n" +
-	"\x05since\x18\x06 \x01(\x03R\x05since\"\xa4\x01\n" +
+	"\x05since\x18\x06 \x01(\x03R\x05since\"\xad\x01\n" +
 	"\x0eStreamResponse\x12;\n" +
 	"\x06tables\x18\x01 \x03(\v2#.horus.changestream.v1.TableChangesR\x06tables\x12;\n" +
-	"\bposition\x18\x02 \x01(\v2\x1f.horus.changestream.v1.PositionR\bposition\x12\x18\n" +
-	"\acopying\x18\x03 \x01(\bR\acopying\"\xfe\x01\n" +
+	"\bposition\x18\x02 \x01(\v2\x1f.horus.changestream.v1.PositionR\bposition\x12!\n" +
+	"\fcurrent_time\x18\x03 \x01(\x03R\vcurrentTime\"\x86\x02\n" +
 	"\fTableChanges\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x14\n" +
 	"\x05table\x18\x02 \x01(\tR\x05table\x125\n" +
 	"\x06schema\x18\x03 \x01(\v2\x1d.horus.changestream.v1.SchemaR\x06schema\x127\n" +
 	"\achanges\x18\x04 \x03(\v2\x1d.horus.changestream.v1.ChangeR\achanges\x122\n" +
-	"\x05event\x18\x05 \x01(\x0e2\x1c.horus.changestream.v1.EventR\x05event\x12\x18\n" +
-	"\acopying\x18\x06 \x01(\bR\acopying\"\xe4\x01\n" +
+	"\x05event\x18\x05 \x01(\x0e2\x1c.horus.changestream.v1.EventR\x05event\x12 \n" +
+	"\vtransaction\x18\x06 \x01(\tR\vtransaction\"\x94\x01\n" +
 	"\x06Change\x12>\n" +
-	"\toperation\x18\x01 \x01(\x0e2 .horus.changestream.v1.OperationR\toperation\x122\n" +
-	"\x06before\x18\x02 \x01(\v2\x1a.horus.changestream.v1.RowR\x06before\x120\n" +
-	"\x05after\x18\x03 \x01(\v2\x1a.horus.changestream.v1.RowR\x05after\x12\x1c\n" +
-	"\ttimestamp\x18\x04 \x01(\x03R\ttimestamp\x12\x16\n" +
-	"\x06static\x18\x05 \x01(\bR\x06static\";\n" +
-	"\x03Row\x124\n" +
-	"\x06values\x18\x01 \x03(\v2\x1c.horus.changestream.v1.ValueR\x06values\"5\n" +
-	"\x05Value\x12\x16\n" +
-	"\x06column\x18\x01 \x01(\rR\x06column\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value\"\xcd\x01\n" +
-	"\x06Schema\x12\x1a\n" +
-	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x14\n" +
-	"\x05table\x18\x02 \x01(\tR\x05table\x12\x18\n" +
-	"\aversion\x18\x03 \x01(\x04R\aversion\x127\n" +
-	"\acolumns\x18\x04 \x03(\v2\x1d.horus.changestream.v1.ColumnR\acolumns\x12>\n" +
+	"\toperation\x18\x01 \x01(\x0e2 .horus.changestream.v1.OperationR\toperation\x12\x16\n" +
+	"\x06before\x18\x02 \x01(\tR\x06before\x12\x14\n" +
+	"\x05after\x18\x03 \x01(\tR\x05after\x12\x1c\n" +
+	"\ttimestamp\x18\x04 \x01(\x03R\ttimestamp\"\x81\x01\n" +
+	"\x06Schema\x127\n" +
+	"\acolumns\x18\x01 \x03(\v2\x1d.horus.changestream.v1.ColumnR\acolumns\x12>\n" +
 	"\n" +
-	"user_types\x18\x05 \x03(\v2\x1f.horus.changestream.v1.UserTypeR\tuserTypes\"\x8e\x01\n" +
+	"user_types\x18\x02 \x03(\v2\x1f.horus.changestream.v1.UserTypeR\tuserTypes\"\x8e\x01\n" +
 	"\bUserType\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12=\n" +
 	"\x06fields\x18\x02 \x03(\v2%.horus.changestream.v1.UserType.FieldR\x06fields\x1a/\n" +
@@ -1426,7 +1319,7 @@ func file_changestream_proto_rawDescGZIP() []byte {
 }
 
 var file_changestream_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_changestream_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_changestream_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_changestream_proto_goTypes = []any{
 	(Start)(0),             // 0: horus.changestream.v1.Start
 	(Event)(0),             // 1: horus.changestream.v1.Event
@@ -1439,45 +1332,40 @@ var file_changestream_proto_goTypes = []any{
 	(*StreamResponse)(nil), // 8: horus.changestream.v1.StreamResponse
 	(*TableChanges)(nil),   // 9: horus.changestream.v1.TableChanges
 	(*Change)(nil),         // 10: horus.changestream.v1.Change
-	(*Row)(nil),            // 11: horus.changestream.v1.Row
-	(*Value)(nil),          // 12: horus.changestream.v1.Value
-	(*Schema)(nil),         // 13: horus.changestream.v1.Schema
-	(*UserType)(nil),       // 14: horus.changestream.v1.UserType
-	(*Column)(nil),         // 15: horus.changestream.v1.Column
-	(*Position_Part)(nil),  // 16: horus.changestream.v1.Position.Part
-	(*Position_Table)(nil), // 17: horus.changestream.v1.Position.Table
-	(*Position_Range)(nil), // 18: horus.changestream.v1.Position.Range
-	(*UserType_Field)(nil), // 19: horus.changestream.v1.UserType.Field
+	(*Schema)(nil),         // 11: horus.changestream.v1.Schema
+	(*UserType)(nil),       // 12: horus.changestream.v1.UserType
+	(*Column)(nil),         // 13: horus.changestream.v1.Column
+	(*Position_Part)(nil),  // 14: horus.changestream.v1.Position.Part
+	(*Position_Table)(nil), // 15: horus.changestream.v1.Position.Table
+	(*Position_Range)(nil), // 16: horus.changestream.v1.Position.Range
+	(*UserType_Field)(nil), // 17: horus.changestream.v1.UserType.Field
 }
 var file_changestream_proto_depIdxs = []int32{
 	5,  // 0: horus.changestream.v1.StreamRequest.tables:type_name -> horus.changestream.v1.TableRequest
 	7,  // 1: horus.changestream.v1.StreamRequest.position:type_name -> horus.changestream.v1.Position
 	0,  // 2: horus.changestream.v1.StreamRequest.start:type_name -> horus.changestream.v1.Start
 	6,  // 3: horus.changestream.v1.StreamRequest.ranges:type_name -> horus.changestream.v1.TokenRange
-	16, // 4: horus.changestream.v1.Position.parts:type_name -> horus.changestream.v1.Position.Part
+	14, // 4: horus.changestream.v1.Position.parts:type_name -> horus.changestream.v1.Position.Part
 	9,  // 5: horus.changestream.v1.StreamResponse.tables:type_name -> horus.changestream.v1.TableChanges
 	7,  // 6: horus.changestream.v1.StreamResponse.position:type_name -> horus.changestream.v1.Position
-	13, // 7: horus.changestream.v1.TableChanges.schema:type_name -> horus.changestream.v1.Schema
+	11, // 7: horus.changestream.v1.TableChanges.schema:type_name -> horus.changestream.v1.Schema
 	10, // 8: horus.changestream.v1.TableChanges.changes:type_name -> horus.changestream.v1.Change
 	1,  // 9: horus.changestream.v1.TableChanges.event:type_name -> horus.changestream.v1.Event
 	2,  // 10: horus.changestream.v1.Change.operation:type_name -> horus.changestream.v1.Operation
-	11, // 11: horus.changestream.v1.Change.before:type_name -> horus.changestream.v1.Row
-	11, // 12: horus.changestream.v1.Change.after:type_name -> horus.changestream.v1.Row
-	12, // 13: horus.changestream.v1.Row.values:type_name -> horus.changestream.v1.Value
-	15, // 14: horus.changestream.v1.Schema.columns:type_name -> horus.changestream.v1.Column
-	14, // 15: horus.changestream.v1.Schema.user_types:type_name -> horus.changestream.v1.UserType
-	19, // 16: horus.changestream.v1.UserType.fields:type_name -> horus.changestream.v1.UserType.Field
-	3,  // 17: horus.changestream.v1.Column.kind:type_name -> horus.changestream.v1.Column.Kind
-	17, // 18: horus.changestream.v1.Position.Part.tables:type_name -> horus.changestream.v1.Position.Table
-	18, // 19: horus.changestream.v1.Position.Part.ranges:type_name -> horus.changestream.v1.Position.Range
-	6,  // 20: horus.changestream.v1.Position.Range.tokens:type_name -> horus.changestream.v1.TokenRange
-	4,  // 21: horus.changestream.v1.ChangeStream.Stream:input_type -> horus.changestream.v1.StreamRequest
-	8,  // 22: horus.changestream.v1.ChangeStream.Stream:output_type -> horus.changestream.v1.StreamResponse
-	22, // [22:23] is the sub-list for method output_type
-	21, // [21:22] is the sub-list for method input_type
-	21, // [21:21] is the sub-list for extension type_name
-	21, // [21:21] is the sub-list for extension extendee
-	0,  // [0:21] is the sub-list for field type_name
+	13, // 11: horus.changestream.v1.Schema.columns:type_name -> horus.changestream.v1.Column
+	12, // 12: horus.changestream.v1.Schema.user_types:type_name -> horus.changestream.v1.UserType
+	17, // 13: horus.changestream.v1.UserType.fields:type_name -> horus.changestream.v1.UserType.Field
+	3,  // 14: horus.changestream.v1.Column.kind:type_name -> horus.changestream.v1.Column.Kind
+	15, // 15: horus.changestream.v1.Position.Part.tables:type_name -> horus.changestream.v1.Position.Table
+	16, // 16: horus.changestream.v1.Position.Part.ranges:type_name -> horus.changestream.v1.Position.Range
+	6,  // 17: horus.changestream.v1.Position.Range.tokens:type_name -> horus.changestream.v1.TokenRange
+	4,  // 18: horus.changestream.v1.ChangeStream.Stream:input_type -> horus.changestream.v1.StreamRequest
+	8,  // 19: horus.changestream.v1.ChangeStream.Stream:output_type -> horus.changestream.v1.StreamResponse
+	19, // [19:20] is the sub-list for method output_type
+	18, // [18:19] is the sub-list for method input_type
+	18, // [18:18] is the sub-list for extension type_name
+	18, // [18:18] is the sub-list for extension extendee
+	0,  // [0:18] is the sub-list for field type_name
 }
 
 func init() { file_changestream_proto_init() }
@@ -1491,7 +1379,7 @@ func file_changestream_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_changestream_proto_rawDesc), len(file_changestream_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   16,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -104,6 +105,14 @@ func TestPositionFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(name, []byte("{}"), 0o600))
 	_, err = readPosition(name)
 	require.Error(t, err)
+}
+
+func TestLines(t *testing.T) {
+	out, err := lines(&changestream.TableChanges{Keyspace: "ks", Table: "t", Transaction: "9-1-n1", Event: changestream.Event_TRUNCATED, Changes: []*changestream.Change{
+		{Operation: changestream.Operation_INSERT, After: `{"id": 9007199254740993, "s": "<é>"}`, Timestamp: 9}}})
+	require.NoError(t, err)
+	require.Equal(t, `{"table":"ks.t","op":"insert","before":null,"after":{"id":9007199254740993,"s":"<é>"},"timestamp":9,"transaction":"9-1-n1"}`+"\n"+
+		`{"table":"ks.t","op":"truncated"}`+"\n", string(bytes.Join(out, nil)))
 }
 
 func TestParseTime(t *testing.T) {

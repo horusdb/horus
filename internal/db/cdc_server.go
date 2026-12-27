@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -174,7 +175,20 @@ func (c *ChangeStreamServer) Stream(req *changestream.StreamRequest, srv changes
 		return status.Error(codes.InvalidArgument, "no tables to stream")
 	}
 	sc := d.schema.Load()
+	s.transactions = req.Transactions
+	clip := len(req.Ranges) > 0
 	for _, r := range req.Tables {
+		if (r.Select == "") == (r.Match == "") {
+			return status.Error(codes.InvalidArgument, "a table request has either select or match")
+		}
+		if r.Match != "" {
+			m, err := parseStreamMatch(r.Match)
+			if err != nil {
+				return status.Errorf(codes.InvalidArgument, "%s: %v", r.Match, err)
+			}
+			s.matches = append(s.matches, m)
+			continue
+		}
 		t, err := parseStreamSelect(r.Select)
 		if err != nil {
 			return status.Errorf(codes.InvalidArgument, "%s: %v", r.Select, err)
@@ -182,57 +196,12 @@ func (c *ChangeStreamServer) Stream(req *changestream.StreamRequest, srv changes
 		if slices.ContainsFunc(s.tables, func(o *streamTable) bool { return o.keyspace == t.keyspace && o.name == t.name }) {
 			return status.Errorf(codes.InvalidArgument, "table %s is there twice", tableName(t.keyspace, t.name))
 		}
-		if at := cmp.Or(tok.table(t.keyspace, t.name), tok.rest); at != nil && !r.Restart {
-			t.cdcTokenTable.log, t.done, t.end = at.log, at.done, at.end
-			for _, pc := range at.pieces { // (tables may share them)
-				c := *pc
-				c.floor = c.cursor
-				if def := sc.byCDC[t.log]; def != nil {
-					if err := c.find(def); err != nil {
-						return status.Errorf(codes.InvalidArgument, "the position: %v", err)
-					}
-				}
-				t.pieces = append(t.pieces, &c)
-			}
-			if len(req.Ranges) > 0 {
-				var covered bool
-				if t.pieces, covered = clipPieces(t.pieces, s.ranges); !covered {
-					return status.Errorf(codes.InvalidArgument, "the position does not cover the token ranges of table %s", tableName(t.keyspace, t.name))
-				}
-			}
-			known := at.columns
-			if t.log == 0 {
-				if known, err = s.beginAt(t, sc); err != nil {
-					return err
-				}
-			}
-			if !t.done {
-				if sc.byCDC[t.log] == nil {
-					return t.tooOld()
-				}
-				if err := t.check(sc.byCDC[t.log], known); err != nil {
-					return err
-				}
-			}
-		} else {
-			def, err := sc.table(t.keyspace, t.name)
-			if err != nil {
-				return status.Error(codes.NotFound, err.Error())
-			}
-			// (First, so that who may not read a table does not learn of it.)
-			if err := s.allowed(t, def); err != nil {
-				return err
-			}
-			if def.CDCLog == 0 {
-				return status.Errorf(codes.FailedPrecondition, "table %s does not capture its changes: set cdc = true", tableName(t.keyspace, t.name))
-			}
-			if err := t.check(def, nil); err != nil {
-				return err
-			}
-			t.log = def.CDCLog
-			t.pieces = s.begin(s.ranges)
+		if err := s.open(t, tok, sc, clip); err != nil {
+			return err
 		}
-		s.tables = append(s.tables, t)
+	}
+	if err := s.openMatched(tok, sc, clip); err != nil {
+		return err
 	}
 	if err := s.check(); err != nil {
 		return err
@@ -240,6 +209,66 @@ func (c *ChangeStreamServer) Stream(req *changestream.StreamRequest, srv changes
 	d.metrics.changeStreams.Inc()
 	defer d.metrics.changeStreams.Dec()
 	return s.run(srv.Context())
+}
+
+// open has a table go on from the position, or begin as the request says, and
+// adds it to the stream. clip: the request names token ranges.
+func (s *cdcStream) open(t *streamTable, tok *cdcToken, sc *Schema, clip bool) error {
+	at := cmp.Or(tok.table(t.keyspace, t.name), tok.rest)
+	if at == nil {
+		def, err := sc.table(t.keyspace, t.name)
+		if err != nil {
+			return status.Error(codes.NotFound, err.Error())
+		}
+		// (First, so that who may not read a table does not learn of it.)
+		if err := s.allowed(t, def); err != nil {
+			return err
+		}
+		if def.CDCLog == 0 {
+			return status.Errorf(codes.FailedPrecondition, "table %s does not capture its changes: set cdc = true", tableName(t.keyspace, t.name))
+		}
+		if err := t.check(def, nil); err != nil {
+			return err
+		}
+		t.log = def.CDCLog
+		t.pieces = s.begin(s.ranges)
+		s.tables = append(s.tables, t)
+		return nil
+	}
+	t.log, t.done, t.end = at.log, at.done, at.end
+	for _, pc := range at.pieces { // (tables may share them)
+		c := *pc
+		c.floor = c.cursor
+		if def := sc.byCDC[t.log]; def != nil {
+			if err := c.find(def); err != nil {
+				return status.Errorf(codes.InvalidArgument, "the position: %v", err)
+			}
+		}
+		t.pieces = append(t.pieces, &c)
+	}
+	if clip {
+		var covered bool
+		if t.pieces, covered = clipPieces(t.pieces, s.ranges); !covered {
+			return status.Errorf(codes.InvalidArgument, "the position does not cover the token ranges of table %s", tableName(t.keyspace, t.name))
+		}
+	}
+	known := at.columns
+	if t.log == 0 {
+		var err error
+		if known, err = s.beginAt(t, sc); err != nil {
+			return err
+		}
+	}
+	if !t.done {
+		if sc.byCDC[t.log] == nil {
+			return t.tooOld()
+		}
+		if err := t.check(sc.byCDC[t.log], known); err != nil {
+			return err
+		}
+	}
+	s.tables = append(s.tables, t)
+	return nil
 }
 
 // beginAt has a table begin at the time its pieces have, in the log it had
@@ -271,34 +300,6 @@ func (s *cdcStream) beginAt(t *streamTable, sc *Schema) (columns []string, err e
 		columns = append(columns, c.Name)
 	}
 	return columns, nil
-}
-
-// parseStreamSelect reads which columns of a table to stream: a SELECT of
-// some or all columns, without anything else.
-func parseStreamSelect(query string) (*streamTable, error) {
-	st, err := cql.Parse(query)
-	if err != nil {
-		return nil, err
-	}
-	sel, ok := st.Statement.(*cql.Select)
-	if !ok {
-		return nil, errors.New("not a SELECT")
-	}
-	if sel.Keyspace == "" {
-		return nil, errors.New("the table needs its keyspace: SELECT ... FROM keyspace.table")
-	}
-	if sel.Distinct || sel.JSON || len(sel.Where) > 0 || len(sel.GroupBy) > 0 || len(sel.OrderBy) > 0 || sel.PerPartitionLimit != nil || sel.Limit != nil || sel.AllowFiltering {
-		return nil, errors.New("a stream selects columns only: SELECT columns FROM keyspace.table")
-	}
-	t := &streamTable{cdcTokenTable: cdcTokenTable{keyspace: sel.Keyspace, name: sel.Table}}
-	for _, x := range sel.Selectors {
-		c, ok := x.Expr.(*cql.ColumnSel)
-		if !ok || x.Alias != "" {
-			return nil, errors.New("a stream selects columns only, without functions or aliases")
-		}
-		t.columns = append(t.columns, c.Name)
-	}
-	return t, nil
 }
 
 // login authenticates a call: HTTP basic credentials in the authorization
@@ -338,6 +339,15 @@ type cdcStream struct {
 	ranges []tokens
 	copies bool
 	tables []*streamTable
+	// matches find more tables; they looked for them up to epoch looked.
+	matches []*regexp.Regexp
+	looked  int64
+	// transactions: whole ones are sent, and merge, while serving, holds
+	// those that are not yet.
+	transactions bool
+	merge        *cdcMerge
+	// last is when a response was last sent.
+	last time.Time
 	// checked is the metadata last checked for permissions and new logs.
 	checked *Schema
 	// avoid holds until when nodes that failed are passed over.
@@ -348,10 +358,14 @@ type cdcStream struct {
 // token order).
 type streamTable struct {
 	cdcTokenTable
-	// schema is the version last sent, and copying what was last sent of
-	// that.
-	schema  uint64
-	copying bool
+	// where selects rows, all if empty: filter is it on filterDef.
+	where     []cql.Relation
+	filter    *rowFilter
+	filterDef *Table
+	// matched: found by an expression. Once dropped, it is not of the stream.
+	matched bool
+	// schema is the version last sent.
+	schema uint64
 }
 
 // begin returns the pieces of a table that begins as the request says.
@@ -365,7 +379,7 @@ func (s *cdcStream) begin(ranges []tokens) []*cdcPiece {
 
 // tooOld ends a stream whose position in a table lies before what is kept.
 func (t *streamTable) tooOld() error {
-	return status.Errorf(codes.OutOfRange, "the position of table %s is too old: changes after it may no longer be kept. Begin again with the table (TableRequest.restart), with a copy", tableName(t.keyspace, t.name))
+	return status.Errorf(codes.OutOfRange, "the position of table %s is too old: changes after it may no longer be kept. Begin again with a copy of it: take the table out of the position", tableName(t.keyspace, t.name))
 }
 
 // check refuses columns the table does not have; known are those it had.
@@ -400,26 +414,20 @@ func (s *cdcStream) allowed(t *streamTable, def *Table) error {
 	if err := d.authorize(s.user, "SELECT", "data/"+def.Keyspace+"/"+def.Name); err != nil {
 		return status.Error(codes.PermissionDenied, err.Error())
 	}
-	if d.masked(def, s.user) && slices.ContainsFunc(t.selected(def), func(c streamColumn) bool { return c.Mask != nil }) {
+	if d.masked(def, s.user) && slices.ContainsFunc(t.selected(def), func(c *Column) bool { return c.Mask != nil }) ||
+		d.masked(def, s.user) && slices.ContainsFunc(def.AllColumns(), func(c *Column) bool { return c.Mask != nil && t.uses(c) }) {
 		return status.Errorf(codes.PermissionDenied, "User %s has no UNMASK permission on table %s, whose changes hold masked columns", s.user, tableName(def.Keyspace, def.Name))
 	}
 	return nil
 }
 
-// streamColumn is a column a client is sent, at its index in the schema it
-// has.
-type streamColumn struct {
-	*Column
-	index uint32
-}
-
 // selected returns the columns to send: the primary key's, and those the
 // client selected.
-func (t *streamTable) selected(def *Table) []streamColumn {
-	var out []streamColumn
+func (t *streamTable) selected(def *Table) []*Column {
+	var out []*Column
 	for _, c := range def.AllColumns() {
 		if t.columns == nil || c.Kind == PartitionKey || c.Kind == Clustering || slices.Contains(t.columns, c.Name) {
-			out = append(out, streamColumn{c, uint32(len(out))})
+			out = append(out, c)
 		}
 	}
 	return out
@@ -503,6 +511,7 @@ func (s *cdcStream) serve(parent context.Context) (time.Duration, error) {
 			}
 		}
 	}
+	s.tables = slices.DeleteFunc(s.tables, func(t *streamTable) bool { return t.matched && t.done })
 	// First, every range of the latest changes takes its start: a position
 	// lacking some would start them later when resumed.
 	starting := s.isStarting()
@@ -532,13 +541,23 @@ func (s *cdcStream) serve(parent context.Context) (time.Duration, error) {
 			}
 		}
 	}
+	if s.merge = nil; s.transactions && !starting {
+		s.merge = newCDCMerge(s.tables)
+		if unserved {
+			// Nothing would be whole. (It is tried again soon.)
+			clear(byNode)
+			if err := s.beat(); err != nil {
+				return 0, err
+			}
+		}
+	}
 	ctx, cancel := context.WithCancel(parent)
 	results := make(chan *cdcResult)
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer cancel()
 	for node, refs := range byNode {
-		r := &cdcReader{s: s, node: node, starting: starting, out: results}
+		r := &cdcReader{s: s, node: node, starting: starting, merge: s.merge, out: results}
 		for _, ref := range refs {
 			if n := len(r.tables); n == 0 || r.tables[n-1].table != ref.table {
 				r.tables = append(r.tables, readerTable{table: ref.table, log: ref.log, storage: sc.byCDC[ref.log].Storage})
@@ -657,13 +676,13 @@ func (s *cdcStream) finish(t *streamTable) error {
 		event := map[string]changestream.Event{logTruncated: changestream.Event_TRUNCATED, logDropped: changestream.Event_DROPPED,
 			logStopped: changestream.Event_CAPTURE_STOPPED}[l.why]
 		t.done, t.end = true, l.end
-		s.next(t)
-		change := &changestream.TableChanges{Keyspace: t.keyspace, Table: t.name, Event: event, Copying: t.isCopying()}
+		s.next(t, s.checked)
+		change := &changestream.TableChanges{Keyspace: t.keyspace, Table: t.name, Event: event}
 		// (The rows that follow have the next log's schema.)
 		if t.schema == 0 {
 			change.Schema, _ = streamSchema(l.t, t.selected(l.t))
 		}
-		t.schema, t.copying = 0, change.Copying
+		t.schema = 0
 		if err := s.respond(&changestream.StreamResponse{Tables: []*changestream.TableChanges{change}}); err != nil {
 			return err
 		}
@@ -674,8 +693,8 @@ func (s *cdcStream) finish(t *streamTable) error {
 // next has a table that is done with a log begin the next one, if there is
 // one: with a copy if the table had rows then and the request asks for
 // copies, and otherwise with its first change.
-func (s *cdcStream) next(t *streamTable) {
-	def := s.checked.logAfter(t.keyspace, t.name, t.end)
+func (s *cdcStream) next(t *streamTable, sc *Schema) {
+	def := sc.logAfter(t.keyspace, t.name, t.end)
 	if def == nil {
 		return
 	}
@@ -738,16 +757,17 @@ func (s *cdcStream) pick(reps []*cluster.Node) string {
 
 // check looks at the metadata, if it changed: it ends the stream if a log it
 // reads is forgotten, or its user may not read a table any more, and begins
-// the tables that were gone and are there again.
+// the tables that were gone and are there again, or that are found.
 func (s *cdcStream) check() error {
 	sc := s.p.d.schema.Load()
 	if sc == s.checked {
 		return nil
 	}
 	s.checked = sc
+	s.look(sc)
 	for _, t := range s.tables {
 		if t.done {
-			if s.next(t); t.done {
+			if s.next(t, sc); t.done {
 				continue
 			}
 		}
@@ -756,6 +776,9 @@ func (s *cdcStream) check() error {
 			return t.tooOld()
 		}
 		if err := s.allowed(t, def); err != nil {
+			return err
+		}
+		if err := t.checkWhere(s.p.d, sc, def); err != nil {
 			return err
 		}
 	}
@@ -789,24 +812,32 @@ func (s *cdcStream) send(ctx context.Context, r *cdcResult) (finished bool, err 
 		return false, err
 	}
 	finished = !slices.Equal(logs, s.logs())
-	sent := 0
 	for i, res := range r.tables {
 		t := res.table
 		if t.log != res.log || t.done {
 			continue // (it went on to another meanwhile)
 		}
-		def := s.checked.byCDC[t.log]
-		columns := t.selected(def)
+		if s.merge != nil {
+			for j, n := range res.index {
+				s.merge.read[t][n] = res.state[j]
+			}
+			if !r.copied {
+				for j, rec := range res.records {
+					s.merge.add(t, rec.Key, changes[i][j], len(rec.Key)+len(rec.Value))
+				}
+				continue
+			}
+		}
 		out := &changestream.TableChanges{Keyspace: t.keyspace, Table: t.name}
 		for j, rec := range res.records {
 			var ch *changestream.Change
 			if r.copied {
-				ch, err = copyOf(def, columns, rec)
+				ch, err = s.copyOf(t, rec)
 			} else {
-				ch, err = changeOf(def, columns, rec.Key, changes[i][j])
+				ch, err = s.changeOf(t, rec.Key, changes[i][j])
 			}
 			if err != nil {
-				return false, status.Errorf(codes.Internal, "corrupt change record: %v", err)
+				return false, err
 			}
 			if ch != nil {
 				out.Changes = append(out.Changes, ch)
@@ -817,7 +848,6 @@ func (s *cdcStream) send(ctx context.Context, r *cdcResult) (finished bool, err 
 			t.pieces[n] = &pc
 		}
 		if len(out.Changes) > 0 {
-			sent += len(out.Changes)
 			resp.Tables = append(resp.Tables, out)
 		}
 		if l := s.checked.EndedLogs[t.log]; l != nil && (t.isCopying() || t.atEnd(l)) {
@@ -827,24 +857,37 @@ func (s *cdcStream) send(ctx context.Context, r *cdcResult) (finished bool, err 
 	if s.isStarting() {
 		return finished, nil // there is no position yet
 	}
-	s.p.d.metrics.changesSent.Add(float64(sent))
-	return finished, s.respond(resp)
+	if s.merge == nil {
+		return finished, s.respond(resp)
+	}
+	if len(resp.Tables) > 0 { // copied rows
+		if err := s.respond(resp); err != nil {
+			return false, err
+		}
+	}
+	if err := s.flush(s.merge); err != nil {
+		return false, err
+	}
+	for _, t := range s.tables {
+		if l := s.checked.EndedLogs[t.log]; l != nil && !t.done && (t.isCopying() || t.atEnd(l)) {
+			finished = true
+		}
+	}
+	return finished, nil
 }
 
 // respond sends a response, with the stream's position, and what is new
 // about the tables: the schemas of those it has changes of, or that had none
-// yet, and whether they are being copied.
+// yet.
 func (s *cdcStream) respond(resp *changestream.StreamResponse) error {
 	tok := &cdcToken{}
 	for _, t := range s.tables {
 		tok.tables = append(tok.tables, &t.cdcTokenTable)
-		copying := t.isCopying()
-		resp.Copying = resp.Copying || copying
 		i := slices.IndexFunc(resp.Tables, func(c *changestream.TableChanges) bool { return c.Keyspace == t.keyspace && c.Table == t.name })
 		if i >= 0 && resp.Tables[i].Event != changestream.Event_NONE || t.done {
 			continue
 		}
-		if i < 0 && t.schema != 0 && copying == t.copying {
+		if i < 0 && t.schema != 0 {
 			continue
 		}
 		if i < 0 {
@@ -852,13 +895,22 @@ func (s *cdcStream) respond(resp *changestream.StreamResponse) error {
 			resp.Tables = append(resp.Tables, &changestream.TableChanges{Keyspace: t.keyspace, Table: t.name})
 		}
 		out := resp.Tables[i]
-		out.Copying, t.copying = copying, copying
 		def := s.checked.byCDC[t.log]
 		if sc, version := streamSchema(def, t.selected(def)); version != t.schema {
 			out.Schema, t.schema = sc, version
 		}
 	}
+	if len(s.matches) > 0 {
+		tok.looked = s.looked
+	}
+	sent := 0
+	for _, t := range resp.Tables {
+		sent += len(t.Changes)
+	}
+	s.p.d.metrics.changesSent.Add(float64(sent))
 	resp.Position = tok.encode(s.checked)
+	s.last = time.Now()
+	resp.CurrentTime = s.p.d.opts.Now().UnixMicro()
 	return s.srv.Send(resp)
 }
 
@@ -868,6 +920,7 @@ type cdcReader struct {
 	node     string
 	tables   []readerTable
 	starting bool
+	merge    *cdcMerge
 	out      chan<- *cdcResult
 }
 
@@ -961,11 +1014,16 @@ func (r *cdcReader) run(ctx context.Context) {
 		}
 		var which [][]int // the pieces asked for, by table of the request
 		var of []*readerTable
+		var wait <-chan struct{} // set if some pieces are to wait for others
 		for i := range r.tables {
 			t := &r.tables[i]
 			ask := cdcTableRequest{Storage: t.storage, Log: t.log}
 			var pieces []int
 			for j, pc := range t.state {
+				if waits, changed := r.merge.waits(pc.cursor); waits && !pc.copying {
+					wait, t.moved[j] = changed, time.Now()
+					continue
+				}
 				if !pc.copying && (!r.starting || len(pc.cursor) == 0) {
 					pieces = append(pieces, j)
 					ask.Segments = append(ask.Segments, cdcSegment{pc.tokens, pc.cursor, pc.since})
@@ -976,10 +1034,20 @@ func (r *cdcReader) run(ctx context.Context) {
 			}
 		}
 		if len(which) == 0 {
-			if copying < 0 {
+			switch {
+			case copying >= 0:
+			case wait != nil:
+				select {
+				case <-wait:
+				case <-ctx.Done():
+				}
+			default:
 				return // every piece started
 			}
 			continue
+		}
+		if wait != nil {
+			req.Wait = min(req.Wait, 100*time.Millisecond)
 		}
 		rep := r.ask(ctx, req)
 		if rep == nil {
@@ -1048,34 +1116,35 @@ func replyFull(rep *cdcReply) bool {
 
 // changeOf is a record of the CDC log, as if the columns dropped since had
 // never been, like a copy of the table (copyOf): a row that only had those
-// was not there. nil if nothing is left of the change.
-func changeOf(t *Table, columns []streamColumn, key []byte, c *cdcChange) (*changestream.Change, error) {
+// was not there. So is one that the client's WHERE does not select. nil if
+// nothing is left of the change.
+func (s *cdcStream) changeOf(t *streamTable, key []byte, c *cdcChange) (*changestream.Change, error) {
+	def := s.checked.byCDC[t.log]
 	hlc, _, pk, err := parseCDCKey(key)
 	if err != nil {
+		return nil, corrupt(err)
+	}
+	out := &changestream.Change{Timestamp: hlc}
+	if out.Before, err = s.rowOf(t, pk, c.suffix, knownRow(def, c.before)); err != nil {
 		return nil, err
 	}
-	before, after := knownRow(t, c.before), knownRow(t, c.after)
-	out := &changestream.Change{Timestamp: hlc, Static: c.static()}
+	if out.After, err = s.rowOf(t, pk, c.suffix, knownRow(def, c.after)); err != nil {
+		return nil, err
+	}
 	switch {
-	case before == nil && after == nil:
+	case out.Before == "" && out.After == "":
 		return nil, nil
-	case before == nil:
+	case out.Before == "":
 		out.Operation = changestream.Operation_INSERT
-	case after == nil:
+	case out.After == "":
 		out.Operation = changestream.Operation_DELETE
 	default:
 		out.Operation = changestream.Operation_UPDATE
 	}
-	if before != nil {
-		if out.Before, err = streamRow(t, columns, pk, c.suffix, before); err != nil {
-			return nil, err
-		}
-	}
-	if after != nil {
-		out.After, err = streamRow(t, columns, pk, c.suffix, after)
-	}
-	return out, err
+	return out, nil
 }
+
+func corrupt(err error) error { return status.Errorf(codes.Internal, "corrupt change record: %v", err) }
 
 // knownRow is a row without the cells of columns dropped since; nil if it
 // has no other.
@@ -1091,39 +1160,45 @@ func knownRow(t *Table, r *row.Row) *row.Row {
 }
 
 // copyOf is a row of the table that a copy read; nil if it only has columns
-// dropped since.
-func copyOf(t *Table, columns []streamColumn, rec cdcRecord) (*changestream.Change, error) {
+// dropped since, or WHERE does not select it.
+func (s *cdcStream) copyOf(t *streamTable, rec cdcRecord) (*changestream.Change, error) {
 	r, err := row.Decode(rec.Value)
 	if err != nil {
-		return nil, err
+		return nil, corrupt(err)
 	}
-	if r.Cells = knownCells(t, r.Cells); len(r.Cells) == 0 {
+	if r = knownRow(s.checked.byCDC[t.log], r); r == nil {
 		return nil, nil
 	}
 	_, pk, suffix, err := parsePartition(rec.Key)
 	if err != nil {
-		return nil, err
+		return nil, corrupt(err)
 	}
-	out := &changestream.Change{Operation: changestream.Operation_COPY,
-		Static: len(suffix) == 1 && suffix[0] == headerSuffix, Timestamp: row.NoTimestamp}
+	out := &changestream.Change{Operation: changestream.Operation_COPY, Timestamp: row.NoTimestamp}
 	for _, c := range r.Cells {
 		out.Timestamp = max(out.Timestamp, c.Timestamp)
 	}
-	out.After, err = streamRow(t, columns, pk, suffix, r)
-	return out, err
+	if out.After, err = s.rowOf(t, pk, suffix, r); err != nil || out.After == "" {
+		return nil, err
+	}
+	return out, nil
 }
 
-// streamRow is the row (or static row) of a key suffix with its live cells.
-func streamRow(t *Table, columns []streamColumn, pk, suffix []byte, r *row.Row) (*changestream.Row, error) {
+// rowOf is the row (or static row) of a key suffix with its live cells as
+// clients see it, in JSON; "" if there is none, or WHERE does not select it.
+func (s *cdcStream) rowOf(t *streamTable, pk, suffix []byte, r *row.Row) (string, error) {
+	if r == nil {
+		return "", nil
+	}
+	def := s.checked.byCDC[t.log]
 	static := len(suffix) == 1 && suffix[0] == headerSuffix
 	rd := &rowData{ck: [][]byte{}}
 	var err error
-	if rd.pk, err = splitPartitionKey(pk, len(t.PartitionKey)); err != nil {
-		return nil, err
+	if rd.pk, err = splitPartitionKey(pk, len(def.PartitionKey)); err != nil {
+		return "", corrupt(err)
 	}
-	if !static && len(t.Clustering) > 0 {
-		if rd.ck, err = parseClustering(t, suffix); err != nil {
-			return nil, err
+	if !static && len(def.Clustering) > 0 {
+		if rd.ck, err = parseClustering(def, suffix); err != nil {
+			return "", corrupt(err)
 		}
 	}
 	if static {
@@ -1131,30 +1206,30 @@ func streamRow(t *Table, columns []streamColumn, pk, suffix []byte, r *row.Row) 
 	} else {
 		rd.cells = r.Cells
 	}
-	out := &changestream.Row{}
-	for _, c := range columns {
-		switch c.Kind {
-		case PartitionKey:
-		case Clustering:
-			if static {
-				continue
-			}
-		default:
-			if (c.Kind == Static) != static {
-				continue
-			}
+	where, err := t.filterOf(s.p.d, def)
+	if err != nil {
+		return "", err
+	}
+	if ok, err := where.has(rd, static); err != nil || !ok {
+		return "", err
+	}
+	var columns []*Column
+	var vals [][]byte
+	for _, c := range t.selected(def) {
+		if c.Kind == Clustering && static || (c.Kind == Static || c.Kind == Regular) && (c.Kind == Static) != static {
+			continue
 		}
-		if v := rd.value(c.Column); v != nil {
-			out.Values = append(out.Values, &changestream.Value{Column: c.index, Value: v})
+		if v := rd.value(c); v != nil {
+			columns, vals = append(columns, c), append(vals, v)
 		}
 	}
-	return out, nil
+	return jsonRow(columns, vals), nil
 }
 
-// streamSchema is the definition of a table's columns for clients, and its
-// version.
-func streamSchema(t *Table, columns []streamColumn) (*changestream.Schema, uint64) {
-	out := &changestream.Schema{Keyspace: t.Keyspace, Table: t.Name}
+// streamSchema is the definition of a table's columns for clients, and a hash
+// of it.
+func streamSchema(t *Table, columns []*Column) (*changestream.Schema, uint64) {
+	out := &changestream.Schema{}
 	kinds := map[ColumnKind]changestream.Column_Kind{PartitionKey: changestream.Column_PARTITION_KEY, Clustering: changestream.Column_CLUSTERING,
 		Static: changestream.Column_STATIC, Regular: changestream.Column_REGULAR}
 	h := fnv.New64a()
@@ -1182,6 +1257,5 @@ func streamSchema(t *Table, columns []streamColumn) (*changestream.Schema, uint6
 		fmt.Fprintf(h, "|%s:%s:%d:%d", c.Name, c.Type, c.Kind, c.ID)
 		addTypes(c.Type)
 	}
-	out.Version = max(h.Sum64(), 1)
-	return out, out.Version
+	return out, max(h.Sum64(), 1)
 }

@@ -11,7 +11,8 @@ a copy of them.
   replica, as Cassandra's CDC does. After a failure, a client goes on from
   the last position it saved, and may receive again what followed it: the
   same changes, with the same timestamps.
-- **In order for each row.**
+- **In order for each row**, or, if asked for, whole transactions in the
+  order they were made.
 - **Nothing is skipped.** What was changed before a table was truncated or
   dropped is sent, then that it was, then what came after.
 
@@ -38,10 +39,17 @@ itself, and goes on where it was when started again:
 go run ./cmd/cdc-client -addrs 10.0.0.1:9142,10.0.0.2:9142 -tables shop.orders,shop.items -position-file shop.pos
 ```
 
-With `-select`, it prints some columns only:
+With `-select`, it prints some columns or rows only:
 
 ```bash
-go run ./cmd/cdc-client -addrs 10.0.0.1:9142 -select "SELECT id, state FROM shop.orders" -select "SELECT * FROM shop.items"
+go run ./cmd/cdc-client -addrs 10.0.0.1:9142 -select "SELECT id, state FROM shop.orders WHERE state = 'paid'" -select "SELECT * FROM shop.items"
+```
+
+With `-match`, every table whose name a regular expression matches, and with
+`-transactions`, whole transactions in order:
+
+```bash
+go run ./cmd/cdc-client -addrs 10.0.0.1:9142 -match 'shop\..*' -transactions
 ```
 
 With `-from`, it begins with the changes made since a time, or that long ago:
@@ -66,16 +74,17 @@ in the `authorization` metadata, and needs `SELECT` on each table (and
 
 `changestream/changestream.proto` defines it, and `changestream` is the Go
 client (`Consumer` reconnects). A request lists the tables, each as a CQL
-`SELECT` of its columns, and one of:
+`SELECT`, or a `match` that finds them, and one of:
 
 - a **position** to go on from, one for all the tables;
 - no position: **copy** the tables, then send what changed since
   (`START_COPY`), or only the changes **from now on** (`START_LATEST`).
 
 ```
-tables:   ["SELECT id, state FROM shop.orders", "SELECT * FROM shop.items"]
-position: (of the last response handled)
-start:    START_COPY
+tables:       [ { select: "SELECT id, state FROM shop.orders WHERE state = 'paid'" }, { match: "stock\\..*" } ]
+position:     (of the last response handled)
+start:        START_COPY
+transactions: true
 ```
 
 It may name token ranges, so that several clients share the tables. A position
@@ -90,10 +99,31 @@ Save the first position of a `START_LATEST` stream before anything else: a
 client that reconnects without one starts from now on again, and misses what
 changed in between.
 
+```
+tables: [ {
+  keyspace: "shop", table: "orders"
+  transaction: "1798353496545378-10-n1"
+  changes: [ {
+    operation: UPDATE
+    before: {"id": 1, "state": "new"}
+    after:  {"id": 1, "state": "paid"}
+    timestamp: 1798353496545378
+  } ]
+} ]
+position: ...
+current_time: 1798353496561020
+```
+
 A change has its operation, the row `before` and `after`, each with its
 primary key, and a timestamp, which tells the changes of a row apart: one
-received again has the same. The definition of a table comes before the first change it
-describes, and again when it is altered.
+received again has the same. `current_time` is the clock of the node, so that
+how late a change is does not depend on the client's.
+
+Rows are JSON, with the values as `SELECT JSON` writes them, but exact: `NaN`
+and the infinities are strings. Columns that are null are left out. Read numbers with all
+their digits: a `bigint` or `decimal` may not fit in a double. The definition
+of a table (`schema`), with its columns' types, comes before the first change
+it describes, and again when it is altered.
 
 ### The position
 
@@ -115,7 +145,8 @@ furthest behind, up to some seconds: nothing is sent again for it.
 `cdc-client` keeps it as JSON in its `-position-file`.
 
 While a table is copied, its ranges have `copying`, and the primary key of the
-last row copied: `copied: {"id": 9000000}`.
+last row copied: `copied: {"id": 9000000}`. The copy is done when no range has
+it (`Position.Copying` in Go).
 
 To resume, send it back as it is: `log`, `epoch`, `copied` and the others say
 exactly where the client was. To begin at a **time of its choice**, a client
@@ -130,16 +161,63 @@ It gets the changes made at that time or later, and what happened to the tables 
 some may be missing, as the time is before what is kept (`-cdc-retention`), or
 before `cdc` was turned on, it gets `OUT_OF_RANGE`. The rows from before are not copied.
 
-### Columns
+### Columns and rows
 
 `SELECT *` sends every column, also those added later. With a list, only
-those are sent, and always the primary key. Conditions, functions, aliases and
-limits are refused: a stream has every change of its tables, also an update of
-other columns only, whose `before` and `after` then look the same. A selected
-column that is dropped is no longer sent.
+those are sent, and always the primary key. An update of other columns only is
+sent too: its `before` and `after` then look the same. A selected
+column that is dropped is no longer sent. Functions, aliases and limits are
+refused.
 
-The nodes that serve the stream leave the others out: they are not sent to the
+With `WHERE`, the stream has the rows it selects, as if the table had no
+others:
+
+| The row was selected | It is after the change | Sent |
+| --- | --- | --- |
+| no | yes | `INSERT` |
+| yes | yes | `UPDATE` |
+| yes | no | `DELETE` |
+| no | no | nothing |
+
+Conditions are `=`, `IN`, `<`, `<=`, `>`, `>=`, `!=`, `CONTAINS`,
+`CONTAINS KEY` and `m[key] = value`, joined by `AND`, on any column but the
+static ones, and need no `ALLOW FILTERING`. A null matches none. Changes of static columns are
+sent if the partition key does. If a column of the `WHERE` is dropped, the
+stream ends with `INVALID_ARGUMENT`.
+
+The node that serves the stream leaves the rest out: it is not sent to the
 client.
+
+### Tables by their names
+
+`match: "shop\\..*"` is every table with `cdc` whose whole name, `keyspace.table`,
+the regular expression matches, with all its columns. Those the user may not
+read are left out. A table created later, or given `cdc`, is found by itself, and sent from
+its first change (with a copy first if it had rows and `start` is
+`START_COPY`), also if the client was away then: the position has how far it was looked for
+tables (`match_epoch`). A table with a `select` in the same request is left to
+that.
+
+### Whole transactions
+
+A transaction can change several rows, partitions and tables. By default each
+range of each table is sent as soon as it can be, so its changes come in
+parts. With `transactions: true`:
+
+- transactions come in the order they were made, across all the tables and
+  ranges of the stream;
+- `transaction` says which one the changes of an element of `tables` are of.
+  Elements that follow each other with the same one are one transaction, and a
+  response never has a part of one: where Vitess has `BEGIN` and `COMMIT`.
+
+It has what the stream asked for: not the changes of other tables, ranges or
+rows, nor, of a transaction made while the tables were being copied, what the copy already had.
+
+The price is that all wait for the range that is furthest behind: a node that is slow, or
+a range without a quorum, holds up the whole stream. No changes are sent
+until every table has begun its copy, and a copy must take less time than changes are kept. The node
+holds up to about 64 MiB of changes, and then reads on only the ranges that are
+behind. (Vitess's `minimize_skew` does this last part.)
 
 ### Adding and removing tables
 
@@ -159,20 +237,21 @@ if it comes back, it begins anew.
 An event comes after every change made before it, and before every one made
 after, also for a client that was away: as long as the changes are kept
 (`-cdc-retention`), so is what happened. Delete the table's rows from a copy at
-`TRUNCATED` and `DROPPED`. Of different tables, one may be ahead of another.
+`TRUNCATED` and `DROPPED`. Of different tables, one may be ahead of another,
+unless the stream has whole `transactions`.
 
 A table being copied when it is truncated stops being copied.
 
 **Applying a stream to a copy of the table**, safely for repeats and for rows
 that change while they are copied: for each primary key, keep the timestamp of the
 last change applied, and ignore a change with a lower one. Rows are whole, so
-the last one is all there is to keep. Static columns are changes of their own
-(`static`), whose rows have the partition key only.
+the last one is all there is to keep. Static columns are changes of their own,
+whose rows have no clustering columns.
 
 | Error | Meaning |
 | --- | --- |
 | `UNAVAILABLE` | The node stops, or no replica of a range answers: try again, on any node. |
-| `OUT_OF_RANGE` | The position of a table, which the message names, is older than the changes kept. Changes may have been missed: begin again with that table (`restart`), with a copy; the others go on. Never skipped silently. |
+| `OUT_OF_RANGE` | The position of a table, which the message names, is older than the changes kept. Changes may have been missed: take that table out of the position (`Position.Forget` in Go) to begin again with a copy of it; the others go on. Never skipped silently. |
 | `FAILED_PRECONDITION` | A table does not capture its changes. |
 | `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND`, `INVALID_ARGUMENT` | As they say. |
 
@@ -276,6 +355,11 @@ Watermarks run only for ranges someone streams, soon after a change applies
 read at a node share one, so that many cost about what one does. Each range of
 each table moves on by itself: a slow one does not hold up the others.
 
+For whole transactions, the node that serves the stream merges the ranges
+(`internal/db/cdc_merge.go`): below the lowest of their watermarks it has every
+change there is, and sends them in the order of their keys, which begin with
+the transaction.
+
 ### Serving
 
 The node a client connects to splits the tokens by the ring, and asks one
@@ -339,8 +423,8 @@ and a node applies them again before it starts (docs/accord.md).
 
 ## Limits
 
-- Changes are ordered for each row. Those of one transaction on several
-  partitions or tables have the same timestamp, but are not sent together.
+- Changes are ordered for each row only, and a transaction may come in parts,
+  unless the stream asks for `transactions`.
 - Not captured: rows that expire by their TTL, the rows a `TRUNCATE` or `DROP`
   removes (there is one event for them all), and rows imported or restored
   from snapshots.
@@ -360,6 +444,8 @@ and a node applies them again before it starts (docs/accord.md).
   after it, with messages lost and nodes crashing.
 - `internal/db/cdc_tables_test.go`: several tables in a stream, their columns,
   tables truncated and dropped under writes with nodes killed and moving.
+- `internal/db/cdc_select_test.go`: rows selected by `WHERE`, tables found by
+  their names, and whole transactions with nodes killed and clients resumed.
 - `internal/db/cdc_test.go`: what each statement records, copies under
   writes, nodes killed, losing power, joining, leaving and replaced; streams
   resumed at the same positions, and replicas' changes compared.

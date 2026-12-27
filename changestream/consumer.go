@@ -27,8 +27,7 @@ type Consumer struct {
 	// User and Password log in, on clusters with authentication.
 	User, Password string
 	// Request is the stream: its tables, where it begins, and its ranges.
-	// Run advances its Position, and clears its tables' Restart once they
-	// did.
+	// Run advances its Position.
 	Request *StreamRequest
 	// Handle handles a response, each of whose tables has its Schema. When
 	// it returns nil the changes are done with: the stream goes on from the
@@ -150,9 +149,6 @@ func (c *Consumer) stream(ctx context.Context, addr string) (progress bool, err 
 			return progress, handleError{err}
 		}
 		c.Request.Position = r.Position
-		for _, t := range c.Request.Tables {
-			t.Restart = false
-		}
 		progress = true
 	}
 }

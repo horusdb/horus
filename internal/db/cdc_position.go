@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -32,6 +31,9 @@ type cdcToken struct {
 	tables []*cdcTokenTable
 	// rest, if set, is where the tables that are not there begin.
 	rest *cdcTokenTable
+	// looked is the epoch up to which expressions looked for tables; 0 if
+	// there were none.
+	looked int64
 }
 
 type cdcTokenTable struct {
@@ -71,7 +73,7 @@ func (p *cdcPiece) plain() bool {
 // encode returns the position for the client; sc has the definitions of the
 // tables being copied.
 func (t *cdcToken) encode(sc *Schema) *changestream.Position {
-	out := &changestream.Position{}
+	out := &changestream.Position{MatchEpoch: t.looked}
 	low := t.common()
 	// Tables that were read equally far, as those read with the same
 	// requests are, share a part.
@@ -105,8 +107,12 @@ func (t *cdcToken) encode(sc *Schema) *changestream.Position {
 			parts[string(same)] = part
 			out.Parts = append(out.Parts, part)
 		}
+		var end int64
+		if tb.done {
+			end = tb.end
+		}
 		part.Tables = append(part.Tables, &changestream.Position_Table{Keyspace: tb.keyspace, Table: tb.name, Columns: tb.columns,
-			Log: uint64(tb.log), Ended: tb.done, EndEpoch: tb.end})
+			Log: uint64(tb.log), EndEpoch: end})
 	}
 	return out
 }
@@ -163,18 +169,23 @@ func keyJSON(t *Table, key []byte) (string, error) {
 		}
 		vals, columns = append(slices.Clone(vals), ck...), append(slices.Clone(columns), t.Clustering...)
 	}
-	out := []byte("{")
+	return jsonRow(columns, vals), nil
+}
+
+// jsonRow is a JSON object of columns' values.
+func jsonRow(columns []*Column, vals [][]byte) string {
+	var b strings.Builder
+	b.WriteByte('{')
 	for i, c := range columns {
 		if i > 0 {
-			out = append(out, ", "...)
+			b.WriteString(", ")
 		}
-		name, err := json.Marshal(c.Name)
-		if err != nil {
-			return "", err
-		}
-		out = append(append(append(out, name...), ": "...), types.ToJSON(c.Type, vals[i])...)
+		b.WriteString(types.ExactJSON(types.TextType, []byte(c.Name)))
+		b.WriteString(": ")
+		b.WriteString(types.ExactJSON(c.Type, vals[i]))
 	}
-	return string(append(out, '}')), nil
+	b.WriteByte('}')
+	return b.String()
 }
 
 // errOtherKey: the columns of a key are not the table's primary key.
@@ -282,6 +293,9 @@ func decodePosition(pos *changestream.Position, now time.Time) (*cdcToken, error
 	if pos == nil {
 		return tok, nil
 	}
+	if tok.looked = pos.MatchEpoch; tok.looked < 0 {
+		return nil, errors.New("a negative match_epoch")
+	}
 	for _, part := range pos.Parts {
 		var pieces []*cdcPiece
 		for _, r := range part.Ranges {
@@ -301,7 +315,7 @@ func decodePosition(pos *changestream.Position, now time.Time) (*cdcToken, error
 			}
 		}
 		table := func(t *changestream.Position_Table) (*cdcTokenTable, error) {
-			tb := &cdcTokenTable{keyspace: t.Keyspace, name: t.Table, columns: t.Columns, log: lsm.TableID(t.Log), done: t.Ended, end: t.EndEpoch}
+			tb := &cdcTokenTable{keyspace: t.Keyspace, name: t.Table, columns: t.Columns, log: lsm.TableID(t.Log), done: t.EndEpoch > 0, end: t.EndEpoch}
 			for _, p := range pieces {
 				c := *p
 				tb.pieces = append(tb.pieces, &c)
@@ -310,7 +324,7 @@ func decodePosition(pos *changestream.Position, now time.Time) (*cdcToken, error
 				return tb, nil
 			}
 			for _, r := range part.Ranges {
-				if r.Timestamp == 0 || r.Timestamp != part.Ranges[0].Timestamp || r.Copying || r.Epoch != 0 || t.Ended {
+				if r.Timestamp == 0 || r.Timestamp != part.Ranges[0].Timestamp || r.Copying || r.Epoch != 0 || t.EndEpoch != 0 {
 					return nil, errors.New("a table without its log begins at a time: one timestamp for all its ranges, and nothing else")
 				}
 			}

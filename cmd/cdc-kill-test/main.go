@@ -19,8 +19,9 @@
 package main
 
 import (
+	"cmp"
 	"context"
-	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -228,9 +229,11 @@ func run(ctx context.Context, cfg config, logf func(string, ...any)) error {
 	logf("%d nodes started", cfg.nodes)
 
 	// Two consumers: one of the changes from now on, which must get each of
-	// them, and one that copies the table while it changes.
+	// them, and one that copies the tables while they change, found by their
+	// names, and gets whole transactions.
 	changes := newFollower("changes", cfg.tables, streams, changestream.Start_START_LATEST)
 	copies := newFollower("copy", cfg.tables, streams, changestream.Start_START_COPY)
+	copies.tables, copies.transactions = []*changestream.TableRequest{{Match: `cdc\.t\d+`}}, true
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer cancel()
@@ -468,13 +471,17 @@ func (w *writers) halt() []write {
 // checks the stream as it goes. It crashes every so often: it goes on from
 // a position it saved a while before.
 type follower struct {
-	name    string
-	tables  []*changestream.TableRequest
-	addrs   []string
-	start   changestream.Start
-	steady  bool // never crashes
-	started chan struct{}
-	once    sync.Once
+	name   string
+	tables []*changestream.TableRequest
+	addrs  []string
+	start  changestream.Start
+	steady bool // never crashes
+	// transactions: whole ones, in order; order is the last one's epoch
+	// and time.
+	transactions bool
+	order        [2]int64
+	started      chan struct{}
+	once         sync.Once
 
 	mu       sync.Mutex
 	position *changestream.Position // saved
@@ -523,12 +530,14 @@ func (f *follower) run(ctx context.Context) {
 	for ctx.Err() == nil {
 		crash := time.Now().Add(time.Duration(500+rand.IntN(3000)) * time.Millisecond)
 		save := time.Now()
+		f.order = [2]int64{}
 		c := &changestream.Consumer{
 			Addrs: f.addrs, Dial: []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
-			Request: &changestream.StreamRequest{Tables: f.tables, Start: f.start, Position: f.position},
+			Request: &changestream.StreamRequest{Tables: f.tables, Start: f.start, Position: f.position, Transactions: f.transactions},
 			Broken: func(string, error) {
 				f.mu.Lock()
 				f.breaks++
+				f.order = [2]int64{}
 				f.mu.Unlock()
 			},
 			Handle: func(r *changestream.StreamResponse) error {
@@ -563,18 +572,16 @@ func (f *follower) run(ctx context.Context) {
 }
 
 // decode returns a row's key and value (columns p, c, v).
-func decode(r *changestream.Row) (k row, v int64) {
-	for _, x := range r.GetValues() {
-		switch x.Column {
-		case 0:
-			k.p = int32(binary.BigEndian.Uint32(x.Value))
-		case 1:
-			k.c = int32(binary.BigEndian.Uint32(x.Value))
-		case 2:
-			v = int64(binary.BigEndian.Uint64(x.Value))
-		}
+func decode(r string) (k row, v int64, err error) {
+	if r == "" {
+		return k, 0, nil
 	}
-	return k, v
+	var x struct {
+		P, C int32
+		V    int64
+	}
+	err = json.Unmarshal([]byte(r), &x)
+	return row{p: x.P, c: x.C}, x.V, err
 }
 
 func (f *follower) handle(r *changestream.StreamResponse) error {
@@ -582,6 +589,19 @@ func (f *follower) handle(r *changestream.StreamResponse) error {
 		var table int
 		if _, err := fmt.Sscanf(t.Table, "t%d", &table); err != nil {
 			return err
+		}
+		if (t.Transaction != "") != (f.transactions && len(t.Changes) > 0 && t.Changes[0].Operation != changestream.Operation_COPY) {
+			return fmt.Errorf("changes of %s are of transaction %q", t.Table, t.Transaction)
+		}
+		if t.Transaction != "" {
+			var at [2]int64
+			if _, err := fmt.Sscanf(t.Transaction, "%d-%d-", &at[1], &at[0]); err != nil {
+				return err
+			}
+			if slices.Compare(at[:], f.order[:]) < 0 {
+				return fmt.Errorf("transaction %s came after that of %v", t.Transaction, f.order)
+			}
+			f.order = at
 		}
 		if err := f.changes(table, t.Changes); err != nil {
 			return err
@@ -591,19 +611,22 @@ func (f *follower) handle(r *changestream.StreamResponse) error {
 			maps.DeleteFunc(f.rows, func(k row, _ int64) bool { return k.table == table })
 		}
 	}
-	f.copied = !r.Copying
+	f.copied = !r.Position.Copying()
 	return nil
 }
 
 func (f *follower) changes(table int, changes []*changestream.Change) error {
 	for _, c := range changes {
-		k, before := decode(c.Before)
-		of, after := decode(c.After)
-		if c.After != nil {
+		k, before, err := decode(c.Before)
+		of, after, err2 := decode(c.After)
+		if err := cmp.Or(err, err2); err != nil {
+			return err
+		}
+		if c.After != "" {
 			k = of
 		}
 		k.table = table
-		if c.After != nil {
+		if c.After != "" {
 			f.values[write{k, after}] = true
 		}
 		if c.Operation == changestream.Operation_COPY {
@@ -628,7 +651,7 @@ func (f *follower) changes(table int, changes []*changestream.Change) error {
 			continue
 		}
 		f.at[k] = c.Timestamp
-		if c.After == nil {
+		if c.After == "" {
 			delete(f.rows, k)
 		} else {
 			f.rows[k] = after

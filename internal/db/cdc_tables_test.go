@@ -87,9 +87,9 @@ func TestCDCTables(t *testing.T) {
 	require.Empty(t, s.queue)
 
 	// Begun again, though the position has it.
-	again := selects("t0", "t1")
-	again[1].Restart = true
-	s = c.stream(1, &changestream.StreamRequest{Tables: again, Position: s.pos})
+	require.True(t, s.pos.Forget("ks", "t1"))
+	require.False(t, s.pos.Forget("ks", "t1"))
+	s = c.stream(1, &changestream.StreamRequest{Tables: selects("t0", "t1"), Position: s.pos})
 	require.Equal(t, []string{"t1: COPY {p=1 c=1}: {-} -> {p=1 c=1 v=3}"}, s.next(1))
 }
 
@@ -390,6 +390,8 @@ func TestCDCTablesAuth(t *testing.T) {
 	require.Equal(t, codes.OK, code)
 	_, code = open(nil, `SELECT * FROM ks.a`)
 	require.Equal(t, codes.PermissionDenied, code)
+	_, code = open(pos, `SELECT v FROM ks.a WHERE m > 5`)
+	require.Equal(t, codes.PermissionDenied, code)
 	_, code = open(pos, `SELECT m FROM ks.a`)
 	require.Equal(t, codes.PermissionDenied, code)
 	_, code = open(nil, a, b)
@@ -431,6 +433,7 @@ func TestCDCPosition(t *testing.T) {
 			pc.floor = pc.cursor
 		}
 	}
+	tok.looked = 6
 	pos := tok.encode(sc)
 	require.Len(t, pos.Parts, 3)
 	require.Less(t, proto.Size(pos), 4000)
@@ -445,6 +448,7 @@ func TestCDCPosition(t *testing.T) {
 	back, err := decodePosition(sent, now)
 	require.NoError(t, err)
 	require.Len(t, back.tables, 50)
+	require.Equal(t, int64(6), back.looked)
 	for _, tb := range tok.tables {
 		got := back.table(tb.keyspace, tb.name)
 		require.ElementsMatch(t, tb.columns, got.columns)
@@ -524,9 +528,9 @@ func TestCDCKeyText(t *testing.T) {
 	for want, k := range map[string][]byte{
 		`{"a": "x\"y", "B": -1, "c": "2026-01-31 10:00:00.123Z", "d": "0x00ff", "e": 1.5}`: key("x\"y", -1, 1.5),
 		`{"a": "x", "B": 1}`: static,
-		// What JSON has no form of, or another one.
-		"0x" + hex.EncodeToString(key("x", 1, math.NaN())): key("x", 1, math.NaN()),
-		"0x" + hex.EncodeToString(key("\xff", 1, 1)):       key("\xff", 1, 1),
+		`{"a": "<é>", "B": 1, "c": "2026-01-31 10:00:00.123Z", "d": "0x00ff", "e": "-Infinity"}`: key("<é>", 1, math.Inf(-1)),
+		// What JSON has no form of.
+		"0x" + hex.EncodeToString(key("\xff", 1, 1)): key("\xff", 1, 1),
 	} {
 		require.Equal(t, want, keyText(def, k))
 		p := &cdcPiece{tokens: whole, copying: true, copied: want}
@@ -570,7 +574,7 @@ func TestCDCCopyResumed(t *testing.T) {
 					seen[changedKey(sc, ch)]++
 				}
 			}
-			pos, copying = r.Position, r.Copying
+			pos, copying = r.Position, r.Position.Copying()
 			for _, p := range pos.Parts {
 				for _, rg := range p.Ranges {
 					at += rg.Copied

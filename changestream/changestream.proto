@@ -30,17 +30,30 @@ message StreamRequest {
   // share tables. With a position, they select a part of its ranges and
   // must lie within them.
   repeated TokenRange ranges = 4;
+  // Send whole transactions, in the order they were made, across all tables
+  // and token ranges: see TableChanges.transaction. Ranges that are ahead
+  // wait for the one furthest behind, so changes may come later.
+  // Otherwise, changes are in order for each row only, and those of a
+  // transaction may be in several responses.
+  bool transactions = 5;
 }
 
+// One of the two.
 message TableRequest {
-  // The table and its columns, as a CQL SELECT without conditions:
-  // "SELECT * FROM shop.orders", or "SELECT id, state FROM shop.orders".
-  // The columns of the primary key are always sent. Every change of the
-  // table is sent, also those of other columns only.
+  // A table, its columns and its rows, as a CQL SELECT:
+  // "SELECT * FROM shop.orders", or
+  // "SELECT id, state FROM shop.orders WHERE state = 'paid'".
+  // The columns of the primary key are always sent, and so is every change
+  // of a row that WHERE selects, also those of other columns only.
+  // An update that makes WHERE select the row is sent as an INSERT, and one
+  // after which it does not any more as a DELETE. Of the changes of static
+  // columns, WHERE only looks at the partition key.
   string select = 1;
-  // Begin again as StreamRequest.start says, whatever position has of this
-  // table: after OUT_OF_RANGE, for the table it names.
-  bool restart = 2;
+  // Every table that captures its changes, and that the user may read, whose
+  // name (keyspace.table) this regular expression (RE2) matches as a whole:
+  // "shop\\..*". Those created later are found too, and sent from their first
+  // change. Tables with a select are left to it.
+  string match = 2;
 }
 
 enum Start {
@@ -67,6 +80,9 @@ message TokenRange {
 // It fails with OUT_OF_RANGE if changes made since may not be there.
 message Position {
   repeated Part parts = 1;
+  // The version of the metadata up to which TableRequest.match looked for
+  // tables: one that is created later is new. Only set with a match.
+  int64 match_epoch = 2;
 
   // Tables that are read equally far.
   message Part {
@@ -85,10 +101,9 @@ message Position {
     uint64 log = 3;
     // The columns selected by name (none: all).
     repeated string columns = 4;
-    // The log was read to its end, at the metadata version end_epoch, and
-    // the table has no other yet.
-    bool ended = 5;
-    int64 end_epoch = 6;
+    // Set if the log was read to its end, and the table has no other yet:
+    // the version of the metadata that ended it.
+    int64 end_epoch = 5;
   }
 
   message Range {
@@ -119,9 +134,11 @@ message StreamResponse {
   // The position after these changes, to send back as
   // StreamRequest.position. Always set. A response without tables (a
   // heartbeat) only moves it.
+  // The tables are copied once none of its ranges is copying.
   Position position = 2;
-  // Whether some table is still being copied at position.
-  bool copying = 3;
+  // The clock of the node (microseconds since 1970), like
+  // Change.timestamp: the difference is how late a change is.
+  int64 current_time = 3;
 }
 
 message TableChanges {
@@ -136,9 +153,11 @@ message TableChanges {
   // What happened to the table after these changes, and before those of the
   // next responses.
   Event event = 5;
-  // Whether some ranges of the table are still being copied at position. A
-  // response has the table when that changes.
-  bool copying = 6;
+  // With StreamRequest.transactions: the transaction that made all these
+  // changes. The next elements of tables may have its changes of other
+  // tables; it is complete where another begins, and at the end of the
+  // response. Not set for rows that are copied.
+  string transaction = 6;
 }
 
 enum Event {
@@ -157,21 +176,26 @@ enum Event {
 
 message Change {
   Operation operation = 1;
-  // The row before and after the change: its primary key columns (of a
-  // static change, the partition key's only), and the others that are
-  // selected.
-  // before is not set if the row did not exist (or is copied), after if it
+  // The row before and after the change, as JSON:
+  //
+  //   {"id": 7, "state": "paid", "total": 12.50}
+  //
+  // It has the primary key's columns, then the others that are selected and
+  // not null. Values are written as SELECT JSON does, but exactly: a double
+  // may also be "NaN", "Infinity" or "-Infinity". (Read numbers with all their
+  // digits: a bigint or decimal may not fit in a double.)
+  // The changes of a partition's static columns are changes of their own,
+  // without the clustering columns.
+  // before is empty if the row did not exist (or is copied), after if it
   // does not any more.
-  Row before = 2;
-  Row after = 3;
+  string before = 2;
+  string after = 3;
   // When the change was made (microseconds since 1970): it grows with every
   // change of a row, and is its cells' WRITETIME. Of a copied row, the
   // newest of its cells'.
   // With the table and the primary key, it identifies the change: it is the same
   // every time the change is sent, by any node.
   int64 timestamp = 4;
-  // The change is of the partition's static columns, not of a row.
-  bool static = 5;
 }
 
 enum Operation {
@@ -183,27 +207,11 @@ enum Operation {
   COPY = 4;
 }
 
-// A row's columns that are not null.
-message Row {
-  repeated Value values = 1;
-}
-
-message Value {
-  // The column, by its index in Schema.columns.
-  uint32 column = 1;
-  // Its value, as the native protocol (v5) encodes its type.
-  bytes value = 2;
-}
-
 message Schema {
-  string keyspace = 1;
-  string table = 2;
-  // Changes whenever the definition does.
-  uint64 version = 3;
   // Partition key, clustering columns, then the others selected, by name.
-  repeated Column columns = 4;
+  repeated Column columns = 1;
   // The user-defined types the columns use, each after those it uses.
-  repeated UserType user_types = 5;
+  repeated UserType user_types = 2;
 }
 
 message UserType {

@@ -1,9 +1,11 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -151,47 +153,68 @@ func (c *cdcCluster) createTable(rf int, def string) {
 	c.ok(0, one, `CREATE TABLE ks.t (`+def+`) WITH transactional_mode = 'full' AND cdc = true`)
 }
 
-// text formats a row's values: int columns as numbers, others as they are.
-func streamText(sc *changestream.Schema, r *changestream.Row) string {
-	if r == nil {
+// rowField is a column of a row a stream sent.
+type rowField struct{ name, value string }
+
+func rowFields(r string) (out []rowField) {
+	d := json.NewDecoder(strings.NewReader(r))
+	_, err := d.Token()
+	for err == nil && d.More() {
+		var name json.Token
+		var v json.RawMessage
+		if name, err = d.Token(); err == nil {
+			err = d.Decode(&v)
+		}
+		var s string
+		if json.Unmarshal(v, &s) != nil {
+			s = string(v)
+		}
+		out = append(out, rowField{fmt.Sprint(name), s})
+	}
+	if err != nil {
+		panic(fmt.Sprintf("the row %s: %v", r, err))
+	}
+	return out
+}
+
+// streamText formats a row's values, or those of the primary key only.
+func streamText(sc *changestream.Schema, r string, key bool) string {
+	if r == "" {
 		return "-"
 	}
 	var out []string
-	for _, v := range r.Values {
-		col := sc.Columns[v.Column]
-		s := string(v.Value)
-		switch {
-		case col.Type == "int":
-			s = fmt.Sprint(int32(binary.BigEndian.Uint32(v.Value)))
-		case strings.Contains(col.Type, "<"):
-			s = fmt.Sprintf("%x", v.Value)
+	for _, f := range rowFields(r) {
+		i := slices.IndexFunc(sc.Columns, func(c *changestream.Column) bool { return c.Name == f.name })
+		if k := sc.Columns[i].Kind; !key || k == changestream.Column_PARTITION_KEY || k == changestream.Column_CLUSTERING {
+			out = append(out, f.name+"="+f.value)
 		}
-		out = append(out, col.Name+"="+s)
 	}
 	return strings.Join(out, " ")
 }
 
 // changedKey is the primary key of the row that a change is of.
 func changedKey(sc *changestream.Schema, c *changestream.Change) string {
-	r := c.After
-	if r == nil {
-		r = c.Before
-	}
-	key := &changestream.Row{}
-	for _, v := range r.Values {
-		if k := sc.Columns[v.Column].Kind; k == changestream.Column_PARTITION_KEY || k == changestream.Column_CLUSTERING {
-			key.Values = append(key.Values, v)
+	return streamText(sc, cmp.Or(c.After, c.Before), true)
+}
+
+// isStatic reports whether a change is of static columns: it lacks the
+// clustering columns.
+func isStatic(sc *changestream.Schema, c *changestream.Change) bool {
+	n := 0
+	for _, col := range sc.Columns {
+		if col.Kind == changestream.Column_PARTITION_KEY || col.Kind == changestream.Column_CLUSTERING {
+			n++
 		}
 	}
-	return streamText(sc, key)
+	return strings.Count(changedKey(sc, c), "=") < n
 }
 
 func changeText(sc *changestream.Schema, c *changestream.Change) string {
 	op := c.Operation.String()
-	if c.Static {
+	if isStatic(sc, c) {
 		op += " STATIC"
 	}
-	return fmt.Sprintf("%s {%s}: {%s} -> {%s}", op, changedKey(sc, c), streamText(sc, c.Before), streamText(sc, c.After))
+	return fmt.Sprintf("%s {%s}: {%s} -> {%s}", op, changedKey(sc, c), streamText(sc, c.Before, false), streamText(sc, c.After, false))
 }
 
 // testStream is a stream, read in the test's goroutine.
@@ -233,7 +256,7 @@ func (s *testStream) recv() {
 	r, err := s.s.Recv()
 	require.NoError(s.t, err)
 	require.NotNil(s.t, r.Position)
-	s.pos, s.copied = r.Position, !r.Copying
+	s.pos, s.copied = r.Position, !r.Position.Copying()
 	for _, t := range r.Tables {
 		if t.Schema != nil {
 			s.schema[t.Table] = t.Schema
@@ -283,8 +306,8 @@ func TestCDCChanges(t *testing.T) {
 		{`INSERT INTO ks.t (p, c, v) VALUES (1, 1, 10)`, []string{`INSERT {p=1 c=1}: {-} -> {p=1 c=1 v=10}`}},
 		{`UPDATE ks.t SET w = 'x' WHERE p = 1 AND c = 1`, []string{`UPDATE {p=1 c=1}: {p=1 c=1 v=10} -> {p=1 c=1 v=10 w=x}`}},
 		{`UPDATE ks.t SET s = 'st' WHERE p = 1`, []string{`INSERT STATIC {p=1}: {-} -> {p=1 s=st}`}},
-		{`UPDATE ks.t SET m = {'a': 1} WHERE p = 1 AND c = 2`, []string{`INSERT {p=1 c=2}: {-} -> {p=1 c=2 m=000000010000000161000000040000` + `0001}`}},
-		{`UPDATE ks.t SET m = m - {'a'} WHERE p = 1 AND c = 2`, []string{`DELETE {p=1 c=2}: {p=1 c=2 m=0000000100000001610000000400000001} -> {-}`}},
+		{`UPDATE ks.t SET m = {'a': 1} WHERE p = 1 AND c = 2`, []string{`INSERT {p=1 c=2}: {-} -> {p=1 c=2 m={"a": 1}}`}},
+		{`UPDATE ks.t SET m = m - {'a'} WHERE p = 1 AND c = 2`, []string{`DELETE {p=1 c=2}: {p=1 c=2 m={"a": 1}} -> {-}`}},
 		{`INSERT INTO ks.t (p, c, v) VALUES (1, 1, 99) IF NOT EXISTS`, nil},
 		{`UPDATE ks.t SET v = 11 WHERE p = 1 AND c = 1 IF v = 10`, []string{`UPDATE {p=1 c=1}: {p=1 c=1 v=10 w=x} -> {p=1 c=1 v=11 w=x}`}},
 		{`DELETE w FROM ks.t WHERE p = 1 AND c = 1`, []string{`UPDATE {p=1 c=1}: {p=1 c=1 v=11 w=x} -> {p=1 c=1 v=11}`}},
@@ -424,20 +447,19 @@ func TestCDCRefused(t *testing.T) {
 	require.Equal(t, codes.FailedPrecondition, status.Code(notOn), notOn)
 	c.ok(0, one, `CREATE TABLE ks.u (p int PRIMARY KEY, v int) WITH transactional_mode = 'full' AND cdc = true`)
 	for q, code := range map[string]codes.Code{
-		`SELECT * FROM ks.nope`:              codes.NotFound,
-		`SELECT * FROM nope.u`:               codes.NotFound,
-		`SELECT nope FROM ks.u`:              codes.InvalidArgument,
-		`SELECT * FROM u`:                    codes.InvalidArgument,
-		`SELECT * FROM ks.u WHERE p = 1`:     codes.InvalidArgument,
-		`SELECT * FROM ks.u LIMIT 1`:         codes.InvalidArgument,
-		`SELECT DISTINCT p FROM ks.u`:        codes.InvalidArgument,
-		`SELECT JSON * FROM ks.u`:            codes.InvalidArgument,
-		`SELECT v AS w FROM ks.u`:            codes.InvalidArgument,
-		`SELECT writetime(v) FROM ks.u`:      codes.InvalidArgument,
-		`SELECT count(*) FROM ks.u`:          codes.InvalidArgument,
-		`INSERT INTO ks.u (p) VALUES (1)`:    codes.InvalidArgument,
-		`nonsense`:                           codes.InvalidArgument,
-		`SELECT * FROM ks.u ALLOW FILTERING`: codes.InvalidArgument,
+		`SELECT * FROM ks.nope`:             codes.NotFound,
+		`SELECT * FROM nope.u`:              codes.NotFound,
+		`SELECT nope FROM ks.u`:             codes.InvalidArgument,
+		`SELECT * FROM u`:                   codes.InvalidArgument,
+		`SELECT * FROM ks.u WHERE nope = 1`: codes.InvalidArgument,
+		`SELECT * FROM ks.u LIMIT 1`:        codes.InvalidArgument,
+		`SELECT DISTINCT p FROM ks.u`:       codes.InvalidArgument,
+		`SELECT JSON * FROM ks.u`:           codes.InvalidArgument,
+		`SELECT v AS w FROM ks.u`:           codes.InvalidArgument,
+		`SELECT writetime(v) FROM ks.u`:     codes.InvalidArgument,
+		`SELECT count(*) FROM ks.u`:         codes.InvalidArgument,
+		`INSERT INTO ks.u (p) VALUES (1)`:   codes.InvalidArgument,
+		`nonsense`:                          codes.InvalidArgument,
 	} {
 		err := c.stream(0, &changestream.StreamRequest{Tables: []*changestream.TableRequest{{Select: q}}}).err()
 		require.Equal(t, code, status.Code(err), "%s: %v", q, err)
@@ -489,7 +511,7 @@ func TestCDCRefused(t *testing.T) {
 	d.opts.Now = now
 	require.Len(t, d.schema.Load().EndedLogs, 1)
 	tooOld()
-	both.Tables[0].Restart = true
+	require.True(t, both.Position.Forget("ks", "t"))
 	s = c.stream(0, both)
 	c.ok(0, one, `INSERT INTO ks.u (p) VALUES (5)`)
 	require.Equal(t, []string{"u: INSERT {p=5}: {-} -> {p=5}"}, s.next(1))
@@ -643,15 +665,15 @@ func (f *follower) handle(schemas map[string]*changestream.Schema, r *changestre
 			maps.DeleteFunc(f.rows, func(k, _ string) bool { return strings.HasPrefix(k, t.Table+" ") })
 		}
 	}
-	f.position, f.copied = r.Position, !r.Copying
+	f.position, f.copied = r.Position, !r.Position.Copying()
 }
 
 func (f *follower) change(table string, sc *changestream.Schema, c *changestream.Change) {
 	key := table + " " + changedKey(sc, c)
-	if c.Static {
+	if isStatic(sc, c) {
 		key = table + " static " + changedKey(sc, c)
 	}
-	after := table + " " + streamText(sc, c.After)
+	after := table + " " + streamText(sc, c.After, false)
 	if c.Operation == changestream.Operation_COPY {
 		if c.Timestamp >= f.at[key] {
 			f.rows[key], f.at[key] = after, c.Timestamp
@@ -672,7 +694,7 @@ func (f *follower) change(table string, sc *changestream.Schema, c *changestream
 		}
 		f.last[key] = c.Timestamp
 	}
-	if c.After != nil {
+	if c.After != "" {
 		f.values[after] = true
 	}
 	// The rule for changes received again, or copied already.
@@ -680,7 +702,7 @@ func (f *follower) change(table string, sc *changestream.Schema, c *changestream
 		return
 	}
 	f.at[key] = c.Timestamp
-	if c.After == nil {
+	if c.After == "" {
 		delete(f.rows, key)
 	} else {
 		f.rows[key] = after
