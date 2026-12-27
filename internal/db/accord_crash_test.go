@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/datastax/go-cassandra-native-protocol/message"
 	"github.com/stretchr/testify/require"
 )
@@ -18,12 +17,7 @@ func TestClusterAccordPowerLoss(t *testing.T) {
 	c.tweak = func(o *ClusterOptions) { o.AccordDurabilityInterval = 100 * time.Millisecond }
 	for i := range 3 {
 		c.add()
-		fs := vfs.NewCrashableMem()
-		require.NoError(t, fs.MkdirAll("db", 0o755)) // (it exists, as a volume does)
-		root, err := fs.OpenDir("/")
-		require.NoError(t, err)
-		require.NoError(t, root.Sync())
-		c.fs[i] = fs
+		c.fs[i] = newPowerFS(t)
 		c.start(i)
 	}
 	c.waitConverged()
@@ -51,8 +45,8 @@ func TestClusterAccordPowerLoss(t *testing.T) {
 		return rows
 	}
 	require.Eventually(t, func() bool { return local(c.nodes[2]) == n }, 10*time.Second, 10*time.Millisecond)
-	left := c.fs[2].(*vfs.MemFS).CrashClone(vfs.CrashCloneCfg{})
-	c.stop(2)
+	left := c.fs[2].(*powerFS).cut()
+	_ = c.nodes[2].Close() // (it fails to write its last)
 	c.fs[2] = left
 	c.start(2)
 	// (The last one may not have been in the journal yet, nor acknowledged by

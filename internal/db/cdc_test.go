@@ -112,7 +112,9 @@ func (c *cdcCluster) client(d *DB) changestream.ChangeStreamClient {
 }
 
 // kill stops a node and its streams.
-func (c *cdcCluster) kill(i int) {
+func (c *cdcCluster) kill(i int) { require.NoError(c.t, c.shut(i)) }
+
+func (c *cdcCluster) shut(i int) error {
 	c.mu.Lock()
 	d := c.nodes[i]
 	conn := c.conns[d]
@@ -123,7 +125,7 @@ func (c *cdcCluster) kill(i int) {
 		conn.srv.Stop()
 		conn.cc.Close()
 	}
-	require.NoError(c.t, d.Close())
+	return d.Close()
 }
 
 func (c *cdcCluster) restart(i int) {
@@ -979,15 +981,7 @@ func TestCDCMoves(t *testing.T) {
 // and applied again at the start. A consumer that had received changes of
 // them, and those that had not, go on without a gap.
 func TestCDCPowerLoss(t *testing.T) {
-	c := newCDCClusterOn(t, 3, func() vfs.FS {
-		// (The data directory itself exists, as a volume does.)
-		fs := vfs.NewCrashableMem()
-		require.NoError(t, fs.MkdirAll("db", 0o755))
-		root, err := fs.OpenDir("/")
-		require.NoError(t, err)
-		require.NoError(t, root.Sync())
-		return fs
-	}, func(o *ClusterOptions) {
+	c := newCDCClusterOn(t, 3, func() vfs.FS { return newPowerFS(t) }, func(o *ClusterOptions) {
 		// Accord forgets transactions meanwhile.
 		o.AccordDurabilityInterval = 200 * time.Millisecond
 	})
@@ -998,15 +992,9 @@ func TestCDCPowerLoss(t *testing.T) {
 	f := c.follow(changestream.Start_START_LATEST, 0.8)
 	stop := c.load(6)
 	time.Sleep(1500 * time.Millisecond)
-	// The disks as they are now, at every node in turn while the others
-	// write on, as an outage does it.
+	// The power goes at every node in turn, while the others write on.
 	for i := range c.nodes {
-		c.mu.Lock()
-		fs := c.fs[i].(*vfs.MemFS)
-		c.mu.Unlock()
-		left := fs.CrashClone(vfs.CrashCloneCfg{})
-		c.kill(i)
-		c.fs[i] = left
+		c.cutPower(i)
 	}
 	acked := func() []string {
 		for i := range c.nodes {
@@ -1015,6 +1003,12 @@ func TestCDCPowerLoss(t *testing.T) {
 		return stop()
 	}()
 	c.waitConverged()
+	// Reads wait for the transactions that the outage left halfway, which
+	// takes some seconds to settle.
+	require.Eventually(t, func() bool {
+		_, bad := c.exec(0, quorum, `SELECT p, c, v FROM ks.t`).(message.Error)
+		return !bad
+	}, 30*time.Second, 10*time.Millisecond)
 	c.wait(f)
 	c.received(acked, f)
 	c.checkLogs(len(acked))
@@ -1026,14 +1020,7 @@ func TestCDCPowerLoss(t *testing.T) {
 // are durable once it has them, although the commit log is synced
 // periodically: it could not get them back from Accord's journal.
 func TestCDCFetchDurable(t *testing.T) {
-	c := newCDCClusterOn(t, 2, func() vfs.FS {
-		fs := vfs.NewCrashableMem()
-		require.NoError(t, fs.MkdirAll("db", 0o755))
-		root, err := fs.OpenDir("/")
-		require.NoError(t, err)
-		require.NoError(t, root.Sync())
-		return fs
-	}, nil)
+	c := newCDCClusterOn(t, 2, func() vfs.FS { return newPowerFS(t) }, nil)
 	c.createTable(1, cdcTestTable)
 	for i := range 50 {
 		c.ok(0, one, fmt.Sprintf(`INSERT INTO ks.t (p, c) VALUES (%d, 0)`, i))
@@ -1050,11 +1037,9 @@ func TestCDCFetchDurable(t *testing.T) {
 	require.NoError(t, to.engine.SyncWAL())
 	log := to.schema.Load().Keyspaces["ks"].Tables["t"].CDCLog
 	require.NoError(t, to.proxy.fetchCDCLog(context.Background(), from.proxy.self, log, []tokens{{math.MinInt64, math.MaxInt64}}))
-	left := c.fs[1].(*vfs.MemFS).CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
 	require.Equal(t, 50, count(to))
 
-	c.kill(1)
-	c.fs[1] = left
+	c.cutPower(1)
 	c.restart(1)
 	require.Equal(t, 50, count(c.nodes[1]), "changes copied were lost with the power")
 }
