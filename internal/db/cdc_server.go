@@ -682,17 +682,22 @@ func (r *cdcReader) run(ctx context.Context) {
 
 // ---- changes as clients see them ----
 
-// changeOf is a record of the CDC log.
+// changeOf is a record of the CDC log, as if the columns dropped since had
+// never been, like a copy of the table (copyOf): a row that only had those
+// was not there. nil if nothing is left of the change.
 func changeOf(t *Table, key []byte, c *cdcChange) (*changestream.Change, error) {
 	hlc, _, pk, err := parseCDCKey(key)
 	if err != nil {
 		return nil, err
 	}
+	before, after := knownRow(t, c.before), knownRow(t, c.after)
 	out := &changestream.Change{Timestamp: hlc, Position: key, Static: c.static()}
 	switch {
-	case c.before == nil:
+	case before == nil && after == nil:
+		return nil, nil
+	case before == nil:
 		out.Operation = changestream.Operation_INSERT
-	case c.after == nil:
+	case after == nil:
 		out.Operation = changestream.Operation_DELETE
 	default:
 		out.Operation = changestream.Operation_UPDATE
@@ -700,15 +705,28 @@ func changeOf(t *Table, key []byte, c *cdcChange) (*changestream.Change, error) 
 	if out.Key, err = streamRow(t, pk, c.suffix, nil); err != nil {
 		return nil, err
 	}
-	if c.before != nil {
-		if out.Before, err = streamRow(t, pk, c.suffix, c.before); err != nil {
+	if before != nil {
+		if out.Before, err = streamRow(t, pk, c.suffix, before); err != nil {
 			return nil, err
 		}
 	}
-	if c.after != nil {
-		out.After, err = streamRow(t, pk, c.suffix, c.after)
+	if after != nil {
+		out.After, err = streamRow(t, pk, c.suffix, after)
 	}
 	return out, err
+}
+
+// knownRow is a row without the cells of columns dropped since; nil if it
+// has no other.
+func knownRow(t *Table, r *row.Row) *row.Row {
+	if r == nil {
+		return nil
+	}
+	cells := knownCells(t, slices.Clone(r.Cells))
+	if len(cells) == 0 {
+		return nil
+	}
+	return &row.Row{Deletion: r.Deletion, Cells: cells}
 }
 
 // copyOf is a row of the table that a copy read; nil if it only has columns

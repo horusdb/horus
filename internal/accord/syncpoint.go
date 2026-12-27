@@ -59,7 +59,7 @@ func (s *store) syncProposeLocked2(r *syncReq) (*syncReply, error) {
 	c.Txn, c.Status, c.ExecuteAt = r.Txn, Accepted, r.ID.Timestamp
 	deps := Deps{}
 	for _, rg := range r.Txn.Ranges {
-		s.barriers = addBound(s.barriers, rg, r.ID.Timestamp)
+		s.barriers.add(rg, r.ID.Timestamp)
 		i := sort.Search(len(s.sorted), func(i int) bool { return s.sorted[i].key.Token >= rg.Lo })
 		for ; i < len(s.sorted) && s.sorted[i].key.Token <= rg.Hi; i++ {
 			f := s.sorted[i]
@@ -127,7 +127,7 @@ func (s *store) markRedundantLocked2(id TxnID, ranges []Range) error {
 	for _, r := range ranges {
 		s.redundant = addBound(s.redundant, r, id.Timestamp)
 		s.covers = nil
-		s.barriers = addBound(s.barriers, r, id.Timestamp)
+		s.barriers.add(r, id.Timestamp)
 	}
 	s.boundsMoved = true
 	c := s.get(id)
@@ -149,7 +149,7 @@ func (s *store) markMajority(id TxnID, ranges []Range) {
 	defer s.mu.Unlock()
 	for _, r := range ranges {
 		s.majority = addBound(s.majority, r, id.Timestamp)
-		s.barriers = addBound(s.barriers, r, id.Timestamp)
+		s.barriers.add(r, id.Timestamp)
 	}
 	s.boundsMoved = true
 }

@@ -1033,7 +1033,7 @@ func (n *Node) Stats() Stats {
 			}
 		}
 		st.Keys += len(s.keys)
-		st.Barriers, st.Redundant = max(st.Barriers, len(s.barriers)), max(st.Redundant, len(s.redundant))
+		st.Barriers, st.Redundant = max(st.Barriers, len(s.barriers.bounds)), max(st.Redundant, len(s.redundant))
 		st.Bootstrapped = max(st.Bootstrapped, len(s.bootstrapped))
 		st.CacheBytes += s.cache.heavy
 	}
