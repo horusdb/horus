@@ -1618,16 +1618,14 @@ func (s *store) forgottenLocked(id TxnID, keys []Key) bool {
 // belowRedundantLocked reports whether a transaction's id is below the
 // redundancy bound on all of its keys here.
 func (s *store) belowRedundantLocked(id TxnID, keys []Key) bool {
-	owned := s.mine(s.n.owned(keys, id.Epoch))
-	if len(s.redundant) == 0 || len(owned) == 0 {
+	below := func(k Key) bool { return id.Timestamp.Less(boundFor(s.redundant, k)) }
+	// First, as it is quick, and few are: every transaction kept is looked
+	// at when a bound moves, while others wait for the store.
+	if !slices.ContainsFunc(keys, below) {
 		return false
 	}
-	for _, k := range owned {
-		if !id.Timestamp.Less(boundFor(s.redundant, k)) {
-			return false
-		}
-	}
-	return true
+	owned := s.mine(s.n.owned(keys, id.Epoch))
+	return len(owned) > 0 && !slices.ContainsFunc(owned, func(k Key) bool { return !below(k) })
 }
 
 // forgetRecordLocked removes a command's journal record.

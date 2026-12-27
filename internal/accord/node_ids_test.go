@@ -2,7 +2,9 @@ package accord
 
 import (
 	"math"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -100,4 +102,22 @@ func TestSyncPointCoverCached(t *testing.T) {
 	s.mu.Unlock()
 	require.Equal(t, 5000, kept)
 	require.LessOrEqual(t, calls, len(ranges), "ranges split %d times for 5000 records over %d ranges", calls, len(ranges))
+}
+
+// TestStallAfterRestart: a transaction whose coordinator started again since
+// it made it is taken over as soon as one whose coordinator is down.
+func TestStallAfterRestart(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 1)
+	var started atomic.Int64
+	n := c.node(1)
+	n.cfg.Started = func(NodeID) time.Time { return time.UnixMicro(started.Load()) }
+	id, own := c.node(0).newTxnID(Write), n.newTxnID(Write)
+	started.Store(id.HLC)
+	require.Equal(t, 2*time.Second, n.stallAfter(id, 2*time.Second))
+	started.Store(id.HLC + 1)
+	require.Equal(t, 200*time.Millisecond, n.stallAfter(id, 2*time.Second))
+	require.Equal(t, 2*time.Second, n.stallAfter(own, 2*time.Second))
+	c.crash(1)
+	c.start(1)
+	require.Equal(t, 200*time.Millisecond, c.node(1).stallAfter(own, 2*time.Second), "its own, from before")
 }

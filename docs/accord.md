@@ -276,7 +276,7 @@ journal when needed (`AccordCommandStore.loadCommand`).
   recovery to unblock itself). In both cases it waits `RecoverAfter`
   (default 2 s), or `RecoverAfter / 10` (200 ms, at least
   `ProgressInterval`) once the stalled transaction's coordinator is known
-  to be down (`Config.Alive`).
+  to be down or to have restarted since (`Config.Alive`).
   When `T` triggers recovery of an unknown dependency `D` (whose `Txn` and
   full key list the replica doesn't have yet), it starts recovery using
   only the key(s) where `D` appeared in `T.Deps` (`depKeys(T.Deps, D)`).

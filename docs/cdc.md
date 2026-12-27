@@ -251,7 +251,7 @@ whose rows have no clustering columns.
 | Error | Meaning |
 | --- | --- |
 | `UNAVAILABLE` | The node stops, or no replica of a range answers: try again, on any node. |
-| `OUT_OF_RANGE` | The position of a table, which the message names, is older than the changes kept. Changes may have been missed: have that table begin again, with a copy of it; the others go on. In Go, `Position.Forget` does it. Otherwise take the table out of the position and, if it has a `match_epoch`, add a part that names it without `ranges`: `{"tables": [{"keyspace": "shop", "table": "orders"}]}`. Never skipped silently. |
+| `OUT_OF_RANGE` | The position of a table, which the message names, is older than the changes kept. Changes may have been missed: have that table begin again, with a copy of it; the others go on. In Go, `Position.Forget` does it. Otherwise take the table out of the position and, if it has a `match_epoch` or a part without `tables`, add a part that names it without `ranges`: `{"tables": [{"keyspace": "shop", "table": "orders"}]}`. Never skipped silently. |
 | `FAILED_PRECONDITION` | A table does not capture its changes. |
 | `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND`, `INVALID_ARGUMENT` | As they say. |
 

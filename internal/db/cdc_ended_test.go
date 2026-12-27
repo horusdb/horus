@@ -29,7 +29,7 @@ func (c *cdcCluster) refuse(i int, no func(kind string) bool) {
 // table was truncated or dropped meanwhile: also what it wrote to another
 // table.
 func TestCDCEndedUnfinished(t *testing.T) {
-	for _, stmt := range []string{`TRUNCATE ks.t0`, `DROP TABLE ks.t0`, `DROP KEYSPACE ks2`} {
+	for _, stmt := range []string{`TRUNCATE ks.t0`, `DROP TABLE ks.t0`, `DROP KEYSPACE ks2`, `DROP TYPE ks2.u`} {
 		for _, restart := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s restart=%t", stmt, restart), func(t *testing.T) {
 				testCDCEndedUnfinished(t, stmt, restart)
@@ -44,9 +44,12 @@ func testCDCEndedUnfinished(t *testing.T, stmt string, restart bool) {
 	c.ok(0, one, `CREATE KEYSPACE ks2 WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}`)
 	c.ok(0, one, `CREATE TYPE ks2.u (a int)`)
 	c.ok(0, one, `CREATE TABLE ks2.t (p int, c int, v int, u frozen<u>, PRIMARY KEY (p, c)) WITH transactional_mode = 'full' AND cdc = true`)
-	first := "ks.t0"
-	if stmt == `DROP KEYSPACE ks2` {
+	first, let := "ks.t0", ""
+	switch stmt {
+	case `DROP KEYSPACE ks2`:
 		first = "ks2.t"
+	case `DROP TYPE ks2.u`: // after the table, by a type the statement names
+		first, let = "ks2.t", `LET r = (SELECT mask_null((frozen<u>) {a: 1}) AS m FROM ks2.t WHERE p = 1 AND c = 1); `
 	}
 	c.ok(0, quorum, `INSERT INTO `+first+` (p, c, v) VALUES (1, 1, 1)`)
 	id := func(ks, name string) lsm.TableID {
@@ -82,13 +85,16 @@ func testCDCEndedUnfinished(t *testing.T, stmt string, restart bool) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		c.exec(2, quorum, fmt.Sprintf(`BEGIN TRANSACTION UPDATE %s SET v += 1 WHERE p = 1 AND c = 1; INSERT INTO ks.t1 (p, c, v) VALUES (1, 1, 1); COMMIT TRANSACTION`, first))
+		c.exec(2, quorum, fmt.Sprintf(`BEGIN TRANSACTION %sUPDATE %s SET v += 1 WHERE p = 1 AND c = 1; INSERT INTO ks.t1 (p, c, v) VALUES (1, 1, 1); COMMIT TRANSACTION`, let, first))
 	}()
 	require.Eventually(t, func() bool { return rows(c.nodes[2], other) > before }, 10*time.Second, time.Millisecond)
 	silent.Store(true)
 	<-done
 	c.kill(2)
 	require.Zero(t, rows(c.nodes[0], other)+rows(c.nodes[1], other))
+	if let != "" {
+		c.ok(0, one, `DROP TABLE ks2.t`)
+	}
 	c.ok(0, one, stmt)
 	epoch := c.nodes[0].schema.Load().Epoch
 	require.Eventually(t, func() bool { return c.nodes[1].schema.Load().Epoch >= epoch }, 10*time.Second, 10*time.Millisecond)
@@ -170,11 +176,34 @@ func TestCDCForgetMatched(t *testing.T) {
 	}
 }
 
+// TestCDCForgetSince: so does one of a position that is only a time.
+func TestCDCForgetSince(t *testing.T) {
+	c := newCDCCluster(t, 3, nil)
+	c.createTables(3, 2, cdcTestTable)
+	c.ok(0, quorum, `INSERT INTO ks.t0 (p, c, v) VALUES (1, 1, 1)`)
+	c.ok(0, quorum, `INSERT INTO ks.t1 (p, c, v) VALUES (1, 1, 1)`)
+	pos := since(time.Now().UnixMicro())
+	require.True(t, pos.Forget("ks", "t0"))
+	require.False(t, pos.Forget("ks", "t0"), "again")
+	require.Len(t, pos.Parts, 2)
+	s := c.stream(0, &changestream.StreamRequest{Position: pos, Tables: selects("t0", "t1")})
+	require.Equal(t, []string{"t0: COPY {p=1 c=1}: {-} -> {p=1 c=1 v=1}"}, s.next(1))
+	c.ok(0, quorum, `INSERT INTO ks.t1 (p, c, v) VALUES (2, 1, 1)`)
+	require.Equal(t, []string{"t1: INSERT {p=2 c=1}: {-} -> {p=2 c=1 v=1}"}, s.next(1))
+}
+
 // TestCDCSinceLater: a stream from a time a little in the future has no
-// change from before, also if the table is truncated meanwhile.
+// change from before, no rows, and no word of a TRUNCATE before, also if
+// capture stops and starts again meanwhile.
 func TestCDCSinceLater(t *testing.T) {
-	for _, transactions := range []bool{false, true} {
-		t.Run(fmt.Sprintf("transactions=%t", transactions), func(t *testing.T) {
+	truncate := []string{`TRUNCATE ks.t0`}
+	restart := []string{`ALTER TABLE ks.t0 WITH cdc = false`, `ALTER TABLE ks.t0 WITH cdc = true`}
+	for _, m := range []struct {
+		transactions bool
+		stmts        []string
+	}{{false, truncate}, {true, truncate}, {false, restart}} {
+		transactions := m.transactions
+		t.Run(fmt.Sprintf("%s transactions=%t", m.stmts[0], transactions), func(t *testing.T) {
 			c := newCDCCluster(t, 3, nil)
 			c.createTables(3, 1, cdcTestTable)
 			at := time.Now().Add(4 * time.Second)
@@ -189,7 +218,9 @@ func TestCDCSinceLater(t *testing.T) {
 					case <-time.After(50 * time.Millisecond):
 					}
 					if i == 20 {
-						c.ok(0, one, `TRUNCATE ks.t0`)
+						for _, stmt := range m.stmts {
+							c.ok(0, one, stmt)
+						}
 					}
 					c.ok(0, quorum, `INSERT INTO ks.t0 (p, c, v) VALUES (?, 1, 1)`, i)
 				}
@@ -201,7 +232,10 @@ func TestCDCSinceLater(t *testing.T) {
 				r, err := s.s.Recv()
 				require.NoError(t, err)
 				for _, tb := range r.Tables {
+					// (Capture may not have started again yet.)
+					require.Contains(t, []changestream.Event{0, changestream.Event_CAPTURE_STOPPED}, tb.Event)
 					for _, ch := range tb.Changes {
+						require.NotEqual(t, changestream.Operation_COPY, ch.Operation)
 						require.GreaterOrEqual(t, ch.Timestamp, at.UnixMicro())
 						got++
 					}

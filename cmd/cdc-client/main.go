@@ -35,6 +35,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/horusdb/horus/changestream"
+	"github.com/horusdb/horus/internal/cql"
 	"github.com/horusdb/horus/internal/tlsfiles"
 )
 
@@ -99,7 +100,10 @@ func main() {
 		}
 	}
 	for _, t := range splitList(*restart) {
-		ks, name := tableName(t)
+		ks, name, err := tableName(t)
+		if err != nil {
+			log.Fatalf("-restart %s: %v", t, err)
+		}
 		if req.Position != nil && !req.Position.Forget(ks, name) && req.Position.MatchEpoch == 0 {
 			log.Fatalf("-restart %s: the saved position does not have it", t)
 		}
@@ -167,16 +171,17 @@ func splitList(s string) []string {
 	return strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' })
 }
 
-// tableName splits keyspace.table, either of which may be quoted as in CQL.
-func tableName(s string) (keyspace, table string) {
-	unquote := func(s string) string {
-		if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-			return s[1 : len(s)-1]
-		}
-		return s
+// tableName reads keyspace.table as CQL does: in lower case unless quoted.
+func tableName(s string) (keyspace, table string, err error) {
+	q, err := cql.Parse("SELECT * FROM " + s)
+	if err != nil {
+		return "", "", err
 	}
-	keyspace, table, _ = strings.Cut(s, ".")
-	return unquote(keyspace), unquote(table)
+	sel, ok := q.Statement.(*cql.Select)
+	if !ok || sel.Keyspace == "" {
+		return "", "", errors.New("not keyspace.table")
+	}
+	return sel.Keyspace, sel.Table, nil
 }
 
 func parseRanges(s string) ([]*changestream.TokenRange, error) {

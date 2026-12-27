@@ -131,10 +131,11 @@ func TestParseTime(t *testing.T) {
 
 func TestTableName(t *testing.T) {
 	for s, want := range map[string][2]string{
-		`ks.t`: {"ks", "t"}, `ks."MyTable"`: {"ks", "MyTable"}, `"Ks"."T"`: {"Ks", "T"}, `ks.MyTable`: {"ks", "MyTable"}, `t`: {"t", ""},
+		`ks.t`: {"ks", "t"}, `ks."MyTable"`: {"ks", "MyTable"}, `"Ks"."T"`: {"Ks", "T"}, `ks.MyTable`: {"ks", "mytable"},
+		`ks."a""b.c"`: {"ks", `a"b.c`}, `t`: {}, `ks.t WHERE`: {},
 	} {
-		if ks, name := tableName(s); ks != want[0] || name != want[1] {
-			t.Errorf("%s: %q, %q", s, ks, name)
+		if ks, name, err := tableName(s); ks != want[0] || name != want[1] || (err == nil) != (ks != "") {
+			t.Errorf("%s: %q, %q, %v", s, ks, name, err)
 		}
 	}
 }

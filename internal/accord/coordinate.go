@@ -1953,10 +1953,10 @@ func (n *Node) readOrder(nodes []NodeID) []NodeID {
 // (accord's home shard progress log); the others only if those fail.
 // stallAfter is how long a transaction may stall before this node steps
 // in: after, or a tenth of it (at least a progress interval) once its
-// coordinator is known to be down (Config.Alive), as then nobody else is
-// completing it. Recoveries still back off and wait for the home shard.
+// coordinator is known to be down or to have started again (coordinating), as
+// then nobody else is completing it. Recoveries still back off and wait for the home shard.
 func (n *Node) stallAfter(id TxnID, after time.Duration) time.Duration {
-	if n.alive(n.coordinator(id)) {
+	if n.coordinating(id) {
 		return after
 	}
 	return max(after/10, n.cfg.ProgressInterval)

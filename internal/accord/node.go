@@ -127,6 +127,9 @@ type Config struct {
 	// detector's view): a bootstrap's sync point does not wait for those
 	// that are not to apply it.
 	Alive func(NodeID) bool
+	// Started, if set, is when a node last started; zero if not known. A
+	// transaction it made before has no coordinator any more.
+	Started func(NodeID) time.Time
 	// Canonical, if set, returns the id a node has in the topologies for
 	// another id of it that a transaction's id may carry (one made before
 	// node ids changed form: by a node of an older version, or kept in the
@@ -203,6 +206,8 @@ type Node struct {
 	// work (see background).
 	ctx    context.Context
 	cancel context.CancelFunc
+	// started is when this node was made (Config.Started).
+	started time.Time
 	// bgMu orders starting background work against Stop.
 	bgMu sync.Mutex
 	// recovering marks transactions this node is recovering or fetching.
@@ -238,7 +243,7 @@ func NewNode(cfg Config) (*Node, error) {
 	if cfg.Journal == nil {
 		cfg.Journal = &MemJournal{}
 	}
-	n := &Node{cfg: cfg, clock: NewClock(cfg.Now), topos: map[int64]*Topology{}, stop: make(chan struct{}),
+	n := &Node{cfg: cfg, started: cfg.Now(), clock: NewClock(cfg.Now), topos: map[int64]*Topology{}, stop: make(chan struct{}),
 		persisting: make(chan struct{}, maxPersisting)}
 	n.ctx, n.cancel = context.WithCancel(context.Background())
 	if err := n.loadJournal(); err != nil {
@@ -263,6 +268,20 @@ func NewNode(cfg Config) (*Node, error) {
 // alive reports whether a node is believed up.
 func (n *Node) alive(id NodeID) bool {
 	return id == n.cfg.ID || n.cfg.Alive == nil || n.cfg.Alive(id)
+}
+
+// coordinating reports whether the node that made a transaction may still
+// complete it: it is up, and has not started again since.
+func (n *Node) coordinating(id TxnID) bool {
+	by := n.coordinator(id)
+	started := n.started
+	if by != n.cfg.ID {
+		started = time.Time{}
+		if n.cfg.Started != nil {
+			started = n.cfg.Started(by)
+		}
+	}
+	return n.alive(by) && (started.IsZero() || id.HLC >= started.UnixMicro())
 }
 
 // coordinator returns the id, as the topologies have it, of the node that
