@@ -10,7 +10,7 @@ a copy of them.
 - **At least once, and once per change.** A change is not repeated for each
   replica, as Cassandra's CDC does. After a failure, a client goes on from
   the last position it saved, and may receive again what followed it: the
-  same changes, at the same positions.
+  same changes, with the same timestamps.
 - **In order for each row.**
 - **Nothing is skipped.** What was changed before a table was truncated or
   dropped is sent, then that it was, then what came after.
@@ -84,8 +84,9 @@ Save the first position of a `START_LATEST` stream before anything else: a
 client that reconnects without one starts from now on again, and misses what
 changed in between.
 
-A change has its operation, key, the row `before` and `after`, a timestamp and
-its own position. The definition of a table comes before the first change it
+A change has its operation, key, the row `before` and `after`, and a
+timestamp, which tells the changes of a row apart: one received again has the
+same. The definition of a table comes before the first change it
 describes, and again when it is altered.
 
 ### Columns
@@ -322,7 +323,7 @@ and a node applies them again before it starts (docs/accord.md).
 - `cmd/cdc-kill-test` does it with real processes: it writes to several
   tables, truncates and drops one, kills nodes
   with SIGKILL, crashes the consumers, and checks that every acknowledged
-  write has its change, that repeats are the same at the same positions, and
+  write has its change, that repeats are the same, and
   that every node sends the same changes again.
 
 ```bash

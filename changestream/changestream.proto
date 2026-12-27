@@ -112,13 +112,11 @@ message Change {
   // When the change was made (microseconds since 1970): it grows with every
   // change of a row, and is its cells' WRITETIME. Of a copied row, the
   // newest of its cells'.
+  // With the table and the key, it identifies the change: it is the same
+  // every time the change is sent, by any node.
   int64 timestamp = 5;
-  // Identifies the change: the same every time it is sent, by any node.
-  // Compared as bytes, it grows with every change of a row. Of a copied
-  // row, the position its range's copy began at.
-  bytes position = 6;
   // The change is of the partition's static columns, not of a row.
-  bool static = 7;
+  bool static = 6;
 }
 
 enum Operation {

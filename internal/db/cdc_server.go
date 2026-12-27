@@ -923,7 +923,7 @@ func (s *cdcStream) send(ctx context.Context, r *cdcResult) (finished bool, err 
 		for j, rec := range res.records {
 			var ch *changestream.Change
 			if r.copied {
-				ch, err = copyOf(def, columns, rec, res.state[0].cursor)
+				ch, err = copyOf(def, columns, rec)
 			} else {
 				ch, err = changeOf(def, columns, rec.Key, changes[i][j])
 			}
@@ -1155,7 +1155,7 @@ func changeOf(t *Table, columns []streamColumn, key []byte, c *cdcChange) (*chan
 		return nil, err
 	}
 	before, after := knownRow(t, c.before), knownRow(t, c.after)
-	out := &changestream.Change{Timestamp: hlc, Position: key, Static: c.static()}
+	out := &changestream.Change{Timestamp: hlc, Static: c.static()}
 	switch {
 	case before == nil && after == nil:
 		return nil, nil
@@ -1195,7 +1195,7 @@ func knownRow(t *Table, r *row.Row) *row.Row {
 
 // copyOf is a row of the table that a copy read; nil if it only has columns
 // dropped since.
-func copyOf(t *Table, columns []streamColumn, rec cdcRecord, position []byte) (*changestream.Change, error) {
+func copyOf(t *Table, columns []streamColumn, rec cdcRecord) (*changestream.Change, error) {
 	r, err := row.Decode(rec.Value)
 	if err != nil {
 		return nil, err
@@ -1207,7 +1207,7 @@ func copyOf(t *Table, columns []streamColumn, rec cdcRecord, position []byte) (*
 	if err != nil {
 		return nil, err
 	}
-	out := &changestream.Change{Operation: changestream.Operation_COPY, Position: position,
+	out := &changestream.Change{Operation: changestream.Operation_COPY,
 		Static: len(suffix) == 1 && suffix[0] == headerSuffix, Timestamp: row.NoTimestamp}
 	for _, c := range r.Cells {
 		out.Timestamp = max(out.Timestamp, c.Timestamp)

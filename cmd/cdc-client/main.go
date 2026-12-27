@@ -255,8 +255,7 @@ func (p *tablePrinter) line(table string, sc *changestream.Schema, c *changestre
 		Before    json.RawMessage `json:"before"`
 		After     json.RawMessage `json:"after"`
 		Timestamp int64           `json:"timestamp"`
-		Position  string          `json:"position"`
-	}{table, strings.ToLower(c.Operation.String()), c.Static, p.row(sc, c.Key), p.row(sc, c.Before), p.row(sc, c.After), c.Timestamp, hex.EncodeToString(c.Position)})
+	}{table, strings.ToLower(c.Operation.String()), c.Static, p.row(sc, c.Key), p.row(sc, c.Before), p.row(sc, c.After), c.Timestamp})
 }
 
 func (p *tablePrinter) schema(sc *changestream.Schema) error {

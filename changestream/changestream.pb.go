@@ -600,13 +600,11 @@ type Change struct {
 	// When the change was made (microseconds since 1970): it grows with every
 	// change of a row, and is its cells' WRITETIME. Of a copied row, the
 	// newest of its cells'.
+	// With the table and the key, it identifies the change: it is the same
+	// every time the change is sent, by any node.
 	Timestamp int64 `protobuf:"varint,5,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
-	// Identifies the change: the same every time it is sent, by any node.
-	// Compared as bytes, it grows with every change of a row. Of a copied
-	// row, the position its range's copy began at.
-	Position []byte `protobuf:"bytes,6,opt,name=position,proto3" json:"position,omitempty"`
 	// The change is of the partition's static columns, not of a row.
-	Static        bool `protobuf:"varint,7,opt,name=static,proto3" json:"static,omitempty"`
+	Static        bool `protobuf:"varint,6,opt,name=static,proto3" json:"static,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -674,13 +672,6 @@ func (x *Change) GetTimestamp() int64 {
 		return x.Timestamp
 	}
 	return 0
-}
-
-func (x *Change) GetPosition() []byte {
-	if x != nil {
-		return x.Position
-	}
-	return nil
 }
 
 func (x *Change) GetStatic() bool {
@@ -1060,15 +1051,14 @@ const file_changestream_proto_rawDesc = "" +
 	"\x06schema\x18\x03 \x01(\v2\x1d.horus.changestream.v1.SchemaR\x06schema\x127\n" +
 	"\achanges\x18\x04 \x03(\v2\x1d.horus.changestream.v1.ChangeR\achanges\x122\n" +
 	"\x05event\x18\x05 \x01(\x0e2\x1c.horus.changestream.v1.EventR\x05event\x12\x18\n" +
-	"\acopying\x18\x06 \x01(\bR\acopying\"\xae\x02\n" +
+	"\acopying\x18\x06 \x01(\bR\acopying\"\x92\x02\n" +
 	"\x06Change\x12>\n" +
 	"\toperation\x18\x01 \x01(\x0e2 .horus.changestream.v1.OperationR\toperation\x12,\n" +
 	"\x03key\x18\x02 \x01(\v2\x1a.horus.changestream.v1.RowR\x03key\x122\n" +
 	"\x06before\x18\x03 \x01(\v2\x1a.horus.changestream.v1.RowR\x06before\x120\n" +
 	"\x05after\x18\x04 \x01(\v2\x1a.horus.changestream.v1.RowR\x05after\x12\x1c\n" +
-	"\ttimestamp\x18\x05 \x01(\x03R\ttimestamp\x12\x1a\n" +
-	"\bposition\x18\x06 \x01(\fR\bposition\x12\x16\n" +
-	"\x06static\x18\a \x01(\bR\x06static\";\n" +
+	"\ttimestamp\x18\x05 \x01(\x03R\ttimestamp\x12\x16\n" +
+	"\x06static\x18\x06 \x01(\bR\x06static\";\n" +
 	"\x03Row\x124\n" +
 	"\x06values\x18\x01 \x03(\v2\x1c.horus.changestream.v1.ValueR\x06values\"5\n" +
 	"\x05Value\x12\x16\n" +

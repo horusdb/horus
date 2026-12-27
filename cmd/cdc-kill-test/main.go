@@ -481,8 +481,8 @@ type follower struct {
 	begin    []byte // the first one
 	rows     map[row]int64
 	at       map[row]int64     // the timestamp of the rows' last change or copy
-	last     map[row]string    // the position of the rows' last change
-	seen     map[string]string // the changes, by position
+	last     map[row]int64     // the timestamp of the rows' last change
+	seen     map[string]string // the changes, by row and timestamp
 	values   map[write]bool    // every state of a row received
 	copied   bool
 	repeats  int
@@ -499,7 +499,7 @@ func newFollower(name string, tables int, addrs []string, start changestream.Sta
 		selects = append(selects, &changestream.TableRequest{Select: fmt.Sprintf("SELECT * FROM cdc.t%d", i)})
 	}
 	return &follower{name: name, tables: selects, addrs: addrs, start: start, started: make(chan struct{}), rows: map[row]int64{}, at: map[row]int64{},
-		last: map[row]string{}, seen: map[string]string{}, values: map[write]bool{}}
+		last: map[row]int64{}, seen: map[string]string{}, values: map[write]bool{}}
 }
 
 func (f *follower) String() string {
@@ -607,18 +607,18 @@ func (f *follower) changes(table int, changes []*changestream.Change) error {
 		if c.Operation == changestream.Operation_COPY {
 			f.copies++
 		} else {
-			pos, text := fmt.Sprint(table, " ")+string(c.Position), fmt.Sprintf("%s of %v: %d -> %d at %d", c.Operation, k, before, after, c.Timestamp)
-			if old, ok := f.seen[pos]; ok {
+			id, text := fmt.Sprintf("%v at %d", k, c.Timestamp), fmt.Sprintf("%s of %v: %d -> %d at %d", c.Operation, k, before, after, c.Timestamp)
+			if old, ok := f.seen[id]; ok {
 				f.repeats++
 				if old != text {
-					return fmt.Errorf("position %x was %q and is now %q", pos, old, text)
+					return fmt.Errorf("the change of %s was %q and is now %q", id, old, text)
 				}
 			} else {
-				f.seen[pos] = text
-				if pos <= f.last[k] {
-					return fmt.Errorf("%s: position %x came after %x", text, pos, f.last[k])
+				f.seen[id] = text
+				if last, ok := f.last[k]; ok && c.Timestamp <= last {
+					return fmt.Errorf("%s: timestamp %d came after %d", text, c.Timestamp, last)
 				}
-				f.last[k] = pos
+				f.last[k] = c.Timestamp
 			}
 		}
 		// A change received before, or in the row as copied.
