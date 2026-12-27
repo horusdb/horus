@@ -366,6 +366,10 @@ journal when needed (`AccordCommandStore.loadCommand`).
      same keys. `TestRecoverRefused`.) A replica that pre-accepted `T`
      before the barrier, on the slow path, refused nothing: it remembers
      that (`Command.Witnessed`), and the sync point has `T` from it.
+     Enough refusals together are a proof, also without a quorum of answers
+     (`refusedForGood`): with 2 replicas, one. Needed when the other has
+     left the cluster: `T`, of the epoch before, could never be recovered,
+     and what follows on its keys would wait for it.
   2. **Wait and retry (`simpleWait`, `rep.Wait`):** if an earlier
      transaction (`O.TxnID = 50 < T.TxnID (100)`) is only `Accepted` at
      `ExecuteAt = 200` without `T`, seeing `O (50)` before `T (100)` did

@@ -47,6 +47,13 @@ func (s *Shard) privilegedFastQuorum() int {
 	return max((rf+rf-s.slowQuorum()+1)/2, rf/2+1)
 }
 
+// refusedQuorum is how many replicas have to refuse a transaction for it never
+// to commit, given the size of its fast quorum.
+func (s *Shard) refusedQuorum(fast int) int {
+	n, slow := len(s.Nodes), s.slowQuorum()
+	return min(slow, 2*n-slow-fast+1)
+}
+
 // shards groups keys by replica set at a topology.
 func (t *Topology) shards(keys []Key) []*Shard {
 	byNodes := map[string]*Shard{}

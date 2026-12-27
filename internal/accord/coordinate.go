@@ -909,11 +909,9 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 				txn = r.reply.Txn
 			}
 		}
-		if tr.impossible() {
-			return ErrTimeout
-		}
+		// (Without a quorum too, what the others say may settle it.)
 	}
-	if !tr.done() {
+	if !tr.done() && txn == nil {
 		return ErrTimeout
 	}
 	if req.Txn == nil && txn != nil && !sameKeys(keys, txn.Keys) {
@@ -922,6 +920,12 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 		// does not touch has no votes for it, which would read as "no fast
 		// path" and could invalidate a transaction decided on the fast path.
 		return n.recoverFrom(ctx, id, txn, txn.Keys, wide)
+	}
+	if !tr.done() {
+		if n.refusedForGood(id, ts, oks) {
+			return n.commitInvalidate(ts, id, keys)
+		}
+		return ErrTimeout
 	}
 	// The most advanced state found (by phase, then ballot).
 	var best *recoverReply
@@ -1080,6 +1084,37 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 	}
 	_, err := n.propose(ctx, ballot, id, txn, id.Timestamp, deps, false)
 	return err
+}
+
+// refusedForGood reports whether so many replicas refused a transaction, for
+// a barrier (recoverReply.Refused), that it never commits, whatever those say
+// that did not answer. It matters when they never will: replicas of the
+// transaction's epoch that left the cluster since. Too few are left to
+// recover it then, and what follows would wait for it.
+//
+// Every slow quorum has a replica that refused it, so its coordinator could
+// not commit it, and every recovery either finds more of them than a fast
+// quorum leaves out, or (as many as a slow quorum refused it) does not commit
+// it for what it finds: TestRefusedNeverCommits.
+func (n *Node) refusedForGood(id TxnID, ts *Topologies, oks map[NodeID]*recoverReply) bool {
+	for _, r := range oks {
+		if r.Status != PreAccepted && r.Status != NotDefined {
+			return false
+		}
+	}
+	fq := n.fastQuorumOf(id)
+	return slices.ContainsFunc(ts.Shards, func(s *Shard) bool {
+		if s.Epoch != id.Epoch || len(s.Nodes) == 0 {
+			return false
+		}
+		refused := 0
+		for _, node := range s.Nodes {
+			if r := oks[node]; r != nil && r.Refused {
+				refused++
+			}
+		}
+		return refused >= s.refusedQuorum(fq(s))
+	})
 }
 
 // depsPart is the decided dependencies one replica holds, and the keys

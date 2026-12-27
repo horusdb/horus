@@ -669,13 +669,17 @@ func TestRefusedNeverCommits(t *testing.T) {
 	// Whatever the size of the shard, and which of the replicas answer.
 	for n := 1; n <= 15; n++ {
 		s := &Shard{Nodes: make([]NodeID, n)}
-		slow, fast := s.slowQuorum(), s.fastQuorum()
-		for refused := slow; refused <= n; refused++ {
-			for answers := slow; answers <= n; answers++ {
-				for against := refused + answers - n; against <= min(refused, answers); against++ {
-					invalidated := against > n-fast
-					asksMore := against > 0 && answers-against <= n-slow
-					require.True(t, invalidated || asksMore, "%d of %d refused it, %d of %d answers", refused, n, against, answers)
+		for _, fast := range []int{s.fastQuorum(), s.privilegedFastQuorum()} {
+			slow := s.slowQuorum()
+			for refused := s.refusedQuorum(fast); refused <= n; refused++ {
+				require.Greater(t, refused, n-slow, "its coordinator could have it accepted")
+				require.Greater(t, refused, n-fast, "or take the fast path")
+				for answers := slow; answers <= n; answers++ {
+					for against := max(0, refused+answers-n); against <= min(refused, answers); against++ {
+						invalidated := against > n-fast
+						asksMore := against > 0 && answers-against <= n-slow
+						require.True(t, invalidated || asksMore, "%d of %d refused it, %d of %d answers", refused, n, against, answers)
+					}
 				}
 			}
 		}
@@ -698,4 +702,48 @@ func TestRefusedByOneStore(t *testing.T) {
 		require.Equal(t, stale, rep.Outcome)
 		require.True(t, rep.Refused)
 	}
+}
+
+// TestRefusedReplicaGone: one of a key's two replicas left the cluster, and
+// the other refuses a transaction of the epoch before, made by a node that did
+// not know yet. No quorum of that epoch is left to recover it, but it can never
+// commit, and is not left for others to wait for.
+func TestRefusedReplicaGone(t *testing.T) {
+	c := newSimCluster(t, 3, 2, 1)
+	c.setRanges(false, 0)
+	k := c.keys[0]
+	before := c.replicas(k)
+	var stays, gone, other int
+	for i, id := range c.ids {
+		switch id {
+		case before[0]:
+			stays = i
+		case before[1]:
+			gone = i
+		default:
+			other = i
+		}
+	}
+	txn := appendTxn(t, k, 1)
+	id := c.node(other).newTxnID(Write, k)
+	now := []NodeID{c.ids[stays], c.ids[other]}
+	for _, i := range []int{stays, other} {
+		n := c.node(i)
+		n.SetTopology(&Topology{Epoch: id.Epoch + 1, Replicas: func(Key) []NodeID { return now }, Nodes: now})
+	}
+	c.crash(gone)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	// Not without a barrier: the one that is gone may have committed it.
+	early := c.node(other).newTxnID(Write, k)
+	early.Epoch = id.Epoch
+	require.ErrorIs(t, c.node(other).recover(ctx, early, txn, txn.Keys), ErrTimeout)
+	c.barrier(stays, k, early)
+	id = c.node(other).newTxnID(Write, k)
+	id.Epoch, id.HLC = early.Epoch, early.HLC-1
+	require.NoError(t, c.node(other).recover(ctx, id, txn, txn.Keys))
+	require.Eventually(t, func() bool {
+		return c.node(stays).s.checkStatus(id, nil).Status == Invalidated && c.node(other).s.checkStatus(id, nil).Status == Invalidated
+	}, 10*time.Second, time.Millisecond)
+	require.ErrorIs(t, c.node(other).recover(ctx, early, txn, txn.Keys), ErrTimeout, "witnessed before the barrier")
 }
