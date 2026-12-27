@@ -134,7 +134,7 @@ func (c *Consumer) stream(ctx context.Context, addr string) (progress bool, err 
 		if err != nil {
 			return progress, err
 		}
-		if len(r.Position) == 0 {
+		if r.Position == nil {
 			return progress, fmt.Errorf("changestream: %s sent a response without a position", addr)
 		}
 		for _, t := range r.Tables {

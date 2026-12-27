@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -55,186 +54,16 @@ type cdcPiece struct {
 	// changes above cursor follow.
 	copying bool
 	after   []byte
+	// since, if not 0, is the time a client chose to begin at: until cursor
+	// is at a watermark, changes made before it are not sent.
+	since int64
+	// floor is the last change sent, or the cursor the range began at: the
+	// client may go on from anywhere between it and cursor just as well.
+	floor []byte
 }
 
 func (a *cdcPiece) sameState(b *cdcPiece) bool {
-	return a.copying == b.copying && len(a.after) == 0 && len(b.after) == 0 && bytes.Equal(a.cursor, b.cursor)
-}
-
-// cdcToken is a stream's position.
-type cdcToken struct{ tables []*cdcTokenTable }
-
-type cdcTokenTable struct {
-	keyspace, name string
-	// columns are those selected by name, nil if all: one of them that was
-	// dropped since is no mistake of the client's.
-	columns []string
-	log     lsm.TableID
-	// done: the log was read to its end, at the epoch end, and there was
-	// none after it.
-	done   bool
-	end    int64
-	pieces []*cdcPiece
-}
-
-func (t *cdcToken) encode() []byte {
-	// Ranges read by the same requests share their cursors, and tables that
-	// were read equally far their pieces.
-	var cursors [][]byte
-	index := map[string]int{}
-	var bodies [][]byte
-	bodyIndex := map[string]int{}
-	var tables []byte
-	for _, tb := range t.tables {
-		pieces := mergePieces(tb.pieces)
-		body := binary.AppendUvarint(nil, uint64(len(pieces)))
-		next := int64(math.MinInt64)
-		for i, p := range pieces {
-			c, ok := index[string(p.cursor)]
-			if !ok {
-				c = len(cursors)
-				index[string(p.cursor)] = c
-				cursors = append(cursors, p.cursor)
-			}
-			var flags byte
-			if p.copying {
-				flags |= pieceCopying
-			}
-			if p.Lo != next || i > 0 && next == math.MinInt64 {
-				flags |= pieceApart
-			}
-			if p.Hi == math.MaxInt64 {
-				flags |= pieceLast
-			}
-			body = append(body, flags)
-			if flags&pieceApart != 0 {
-				body = binary.BigEndian.AppendUint64(body, uint64(p.Lo))
-			}
-			if flags&pieceLast == 0 {
-				body = binary.BigEndian.AppendUint64(body, uint64(p.Hi))
-				next = p.Hi + 1
-			}
-			body = binary.AppendUvarint(body, uint64(c))
-			if p.copying {
-				body = appendBytes(body, p.after)
-			}
-		}
-		n, ok := bodyIndex[string(body)]
-		if !ok {
-			n = len(bodies)
-			bodyIndex[string(body)] = n
-			bodies = append(bodies, body)
-		}
-		tables = appendBytes(tables, []byte(tb.keyspace))
-		tables = appendBytes(tables, []byte(tb.name))
-		tables = binary.AppendUvarint(tables, uint64(len(tb.columns)))
-		for _, c := range tb.columns {
-			tables = appendBytes(tables, []byte(c))
-		}
-		tables = binary.AppendUvarint(tables, uint64(tb.log))
-		if tb.done {
-			tables = binary.AppendUvarint(append(tables, 1), uint64(tb.end))
-		} else {
-			tables = append(tables, 0)
-		}
-		tables = binary.AppendUvarint(tables, uint64(n))
-	}
-	b := binary.AppendUvarint(nil, uint64(len(cursors)))
-	for _, c := range cursors {
-		b = appendBytes(b, c)
-	}
-	b = binary.AppendUvarint(b, uint64(len(bodies)))
-	for _, body := range bodies {
-		b = append(b, body...)
-	}
-	b = binary.AppendUvarint(b, uint64(len(t.tables)))
-	return append(b, tables...)
-}
-
-// Flags of a piece in a position.
-const (
-	pieceCopying = 1 << iota
-	pieceApart   // it does not start where the one before ends
-	pieceLast    // it ends with the last token
-)
-
-func decodeCDCToken(b []byte) (*cdcToken, error) {
-	r := &recordReader{b: b}
-	fixed := func() int64 {
-		var v int64
-		for range 8 {
-			v = v<<8 | int64(r.byte())
-		}
-		return v
-	}
-	var cursors [][]byte
-	for n := r.uvarint(); n > 0 && r.err == nil; n-- {
-		c := r.bytes()
-		if _, err := cdcPositionHLC(c); len(c) > 0 && err != nil {
-			return nil, err
-		}
-		cursors = append(cursors, c)
-	}
-	var bodies [][]*cdcPiece
-	for n := r.uvarint(); n > 0 && r.err == nil; n-- {
-		var pieces []*cdcPiece
-		next, last := int64(math.MinInt64), false
-		for m := r.uvarint(); m > 0 && r.err == nil; m-- {
-			flags := r.byte()
-			p := &cdcPiece{tokens: tokens{Lo: next, Hi: math.MaxInt64}, copying: flags&pieceCopying != 0}
-			if flags&pieceApart != 0 {
-				p.Lo = fixed()
-			}
-			if last || p.Lo < next || flags >= pieceLast<<1 {
-				return nil, errBadKey
-			}
-			if last = flags&pieceLast != 0; !last {
-				if p.Hi = fixed(); p.Hi == math.MaxInt64 {
-					return nil, errBadKey
-				}
-				next = p.Hi + 1
-			}
-			i := r.uvarint()
-			if p.copying {
-				p.after = r.bytes()
-			}
-			if i >= uint64(len(cursors)) || p.Lo > p.Hi {
-				return nil, errBadKey
-			}
-			if p.cursor = cursors[i]; len(p.cursor) == 0 && !p.copying {
-				return nil, errBadKey
-			}
-			pieces = append(pieces, p)
-		}
-		if len(pieces) == 0 {
-			return nil, errBadKey
-		}
-		bodies = append(bodies, pieces)
-	}
-	t := &cdcToken{}
-	for n := r.uvarint(); n > 0 && r.err == nil; n-- {
-		tb := &cdcTokenTable{keyspace: string(r.bytes()), name: string(r.bytes())}
-		for m := r.uvarint(); m > 0 && r.err == nil; m-- {
-			tb.columns = append(tb.columns, string(r.bytes()))
-		}
-		tb.log = lsm.TableID(r.uvarint())
-		if tb.done = r.byte() == 1; tb.done {
-			tb.end = int64(r.uvarint())
-		}
-		i := r.uvarint()
-		if i >= uint64(len(bodies)) {
-			return nil, errBadKey
-		}
-		for _, p := range bodies[i] {
-			c := *p
-			tb.pieces = append(tb.pieces, &c)
-		}
-		t.tables = append(t.tables, tb)
-	}
-	if r.err == nil && (len(r.b) > 0 || len(t.tables) == 0) {
-		return nil, errBadKey
-	}
-	return t, r.err
+	return a.copying == b.copying && a.since == b.since && len(a.after) == 0 && len(b.after) == 0 && bytes.Equal(a.cursor, b.cursor)
 }
 
 // mergePieces joins neighbours at the same position.
@@ -245,6 +74,9 @@ func mergePieces(in []*cdcPiece) []*cdcPiece {
 			if l := out[n-1]; l.Hi != math.MaxInt64 && l.Hi+1 == p.Lo && l.sameState(p) {
 				merged := *l
 				merged.Hi = p.Hi
+				if bytes.Compare(p.floor, merged.floor) > 0 {
+					merged.floor = p.floor
+				}
 				out[n-1] = &merged
 				continue
 			}
@@ -332,11 +164,9 @@ func (c *ChangeStreamServer) Stream(req *changestream.StreamRequest, srv changes
 			}
 		}
 	}
-	tok := &cdcToken{}
-	if len(req.Position) > 0 {
-		if tok, err = decodeCDCToken(req.Position); err != nil {
-			return status.Error(codes.InvalidArgument, "the position is not one of a change stream")
-		}
+	tok, err := decodePosition(req.Position, d.opts.Now())
+	if err != nil {
+		return status.Errorf(codes.InvalidArgument, "the position: %v", err)
 	}
 	if len(req.Tables) == 0 {
 		return status.Error(codes.InvalidArgument, "no tables to stream")
@@ -350,21 +180,30 @@ func (c *ChangeStreamServer) Stream(req *changestream.StreamRequest, srv changes
 		if slices.ContainsFunc(s.tables, func(o *streamTable) bool { return o.keyspace == t.keyspace && o.name == t.name }) {
 			return status.Errorf(codes.InvalidArgument, "table %s is there twice", tableName(t.keyspace, t.name))
 		}
-		i := slices.IndexFunc(tok.tables, func(o *cdcTokenTable) bool { return o.keyspace == t.keyspace && o.name == t.name })
-		if i >= 0 && !r.Restart {
-			at := tok.tables[i]
-			t.cdcTokenTable.log, t.done, t.end, t.pieces = at.log, at.done, at.end, at.pieces
+		if at := cmp.Or(tok.table(t.keyspace, t.name), tok.rest); at != nil && !r.Restart {
+			t.cdcTokenTable.log, t.done, t.end = at.log, at.done, at.end
+			for _, pc := range at.pieces { // (tables may share them)
+				c := *pc
+				c.floor = c.cursor
+				t.pieces = append(t.pieces, &c)
+			}
 			if len(req.Ranges) > 0 {
 				var covered bool
 				if t.pieces, covered = clipPieces(at.pieces, s.ranges); !covered {
 					return status.Errorf(codes.InvalidArgument, "the position does not cover the token ranges of table %s", tableName(t.keyspace, t.name))
 				}
 			}
+			known := at.columns
+			if t.log == 0 {
+				if known, err = s.beginAt(t, sc); err != nil {
+					return err
+				}
+			}
 			if !t.done {
 				if sc.byCDC[t.log] == nil {
 					return t.tooOld()
 				}
-				if err := t.check(sc.byCDC[t.log], at.columns); err != nil {
+				if err := t.check(sc.byCDC[t.log], known); err != nil {
 					return err
 				}
 			}
@@ -394,6 +233,37 @@ func (c *ChangeStreamServer) Stream(req *changestream.StreamRequest, srv changes
 	d.metrics.changeStreams.Inc()
 	defer d.metrics.changeStreams.Dec()
 	return s.run(srv.Context())
+}
+
+// beginAt has a table begin at the time its pieces have, in the log it had
+// then. It returns the columns the table has now, which that log's
+// definition may lack.
+func (s *cdcStream) beginAt(t *streamTable, sc *Schema) (columns []string, err error) {
+	hlc, err := cdcPositionHLC(t.pieces[0].cursor)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	last, err := sc.table(t.keyspace, t.name)
+	if err != nil {
+		if last = sc.logAfter(t.keyspace, t.name, 0); last == nil {
+			return nil, status.Error(codes.NotFound, err.Error())
+		}
+	}
+	if err := s.allowed(t, last); err != nil {
+		return nil, err
+	}
+	def := sc.logAt(t.keyspace, t.name, hlc)
+	if def == nil {
+		if last.CDCLog == 0 {
+			return nil, status.Errorf(codes.FailedPrecondition, "table %s does not capture its changes: set cdc = true", tableName(t.keyspace, t.name))
+		}
+		return nil, t.tooOld()
+	}
+	t.log = def.CDCLog
+	for _, c := range last.AllColumns() {
+		columns = append(columns, c.Name)
+	}
+	return columns, nil
 }
 
 // parseStreamSelect reads which columns of a table to stream: a SELECT of
@@ -763,6 +633,7 @@ func (t *streamTable) atEnd(l *endedLog) bool {
 		if len(pc.cursor) == 0 {
 			// (With a time: it is how old the position is.)
 			pc.cursor = cdcPosition(accord.Timestamp{Epoch: l.end, HLC: l.at})
+			pc.floor = pc.cursor
 		}
 	}
 	return !slices.ContainsFunc(t.pieces, func(pc *cdcPiece) bool { return bytes.Compare(pc.cursor, end) < 0 })
@@ -1064,11 +935,12 @@ func (r *cdcReader) run(ctx context.Context) {
 			i := slices.IndexFunc(t.state, isPieceCopying)
 			pc := t.state[i]
 			rep := r.ask(ctx, &cdcRequest{Op: "copy", After: pc.after,
-				Tables: []cdcTableRequest{{Storage: t.storage, Log: t.log, Segments: []cdcSegment{{pc.tokens, pc.cursor}}}}})
+				Tables: []cdcTableRequest{{Storage: t.storage, Log: t.log, Segments: []cdcSegment{{Range: pc.tokens, Cursor: pc.cursor}}}}})
 			if rep == nil {
 				return
 			}
 			pc.cursor, pc.after = rep.Tables[0].Cursors[0], rep.Next
+			pc.floor = pc.cursor
 			pc.copying = len(rep.Next) > 0
 			t.state[i], t.moved[i] = pc, time.Now()
 			if !r.emit(ctx, &cdcResult{copied: true, epoch: rep.Epoch, tables: []cdcTableResult{
@@ -1089,7 +961,7 @@ func (r *cdcReader) run(ctx context.Context) {
 			for j, pc := range t.state {
 				if !pc.copying && (!r.starting || len(pc.cursor) == 0) {
 					pieces = append(pieces, j)
-					ask.Segments = append(ask.Segments, cdcSegment{pc.tokens, pc.cursor})
+					ask.Segments = append(ask.Segments, cdcSegment{pc.tokens, pc.cursor, pc.since})
 				}
 			}
 			if len(pieces) > 0 {
@@ -1110,10 +982,31 @@ func (r *cdcReader) run(ctx context.Context) {
 		res := &cdcResult{epoch: rep.Epoch}
 		for n, t := range of {
 			out := cdcTableResult{table: t.table, log: t.log, records: rep.Tables[n].Records}
+			for _, rec := range out.records { // (in the order of their keys)
+				tok, err := cdcKeyToken(rec.Key)
+				if err != nil {
+					r.emit(ctx, &cdcResult{err: err})
+					return
+				}
+				if j, ok := slices.BinarySearchFunc(t.state, tok, func(pc cdcPiece, tok int64) int {
+					if pc.contains(tok) {
+						return 0
+					}
+					return cmp.Compare(pc.Lo, tok)
+				}); ok {
+					t.state[j].floor = rec.Key
+				}
+			}
 			for m, j := range which[n] {
 				pc := &t.state[j]
 				if cursor := rep.Tables[n].Cursors[m]; !bytes.Equal(pc.cursor, cursor) {
+					if len(pc.cursor) == 0 {
+						pc.floor = cursor
+					}
 					pc.cursor, t.moved[j] = cursor, time.Now()
+					if len(cursor) == cdcPlainCursor {
+						pc.since = 0 // (at a watermark)
+					}
 				} else if time.Since(t.moved[j]) > 4*heartbeat+cdcWatermarkTimeout {
 					if rep.First != 0 || len(rep.Tables) > 1 && replyFull(rep) {
 						continue // others' turn first
@@ -1166,9 +1059,6 @@ func changeOf(t *Table, columns []streamColumn, key []byte, c *cdcChange) (*chan
 	default:
 		out.Operation = changestream.Operation_UPDATE
 	}
-	if out.Key, err = streamRow(t, columns, pk, c.suffix, nil); err != nil {
-		return nil, err
-	}
 	if before != nil {
 		if out.Before, err = streamRow(t, columns, pk, c.suffix, before); err != nil {
 			return nil, err
@@ -1212,15 +1102,11 @@ func copyOf(t *Table, columns []streamColumn, rec cdcRecord) (*changestream.Chan
 	for _, c := range r.Cells {
 		out.Timestamp = max(out.Timestamp, c.Timestamp)
 	}
-	if out.Key, err = streamRow(t, columns, pk, suffix, nil); err != nil {
-		return nil, err
-	}
 	out.After, err = streamRow(t, columns, pk, suffix, r)
 	return out, err
 }
 
-// streamRow is the row (or static row) of a key suffix with its live cells;
-// with nil, only its key.
+// streamRow is the row (or static row) of a key suffix with its live cells.
 func streamRow(t *Table, columns []streamColumn, pk, suffix []byte, r *row.Row) (*changestream.Row, error) {
 	static := len(suffix) == 1 && suffix[0] == headerSuffix
 	rd := &rowData{ck: [][]byte{}}
@@ -1233,12 +1119,10 @@ func streamRow(t *Table, columns []streamColumn, pk, suffix []byte, r *row.Row) 
 			return nil, err
 		}
 	}
-	if r != nil {
-		if static {
-			rd.statics = r.Cells
-		} else {
-			rd.cells = r.Cells
-		}
+	if static {
+		rd.statics = r.Cells
+	} else {
+		rd.cells = r.Cells
 	}
 	out := &changestream.Row{}
 	for _, c := range columns {
@@ -1249,7 +1133,7 @@ func streamRow(t *Table, columns []streamColumn, pk, suffix []byte, r *row.Row) 
 				continue
 			}
 		default:
-			if r == nil || (c.Kind == Static) != static {
+			if (c.Kind == Static) != static {
 				continue
 			}
 		}

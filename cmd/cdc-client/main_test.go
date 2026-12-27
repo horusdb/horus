@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/horusdb/horus/changestream"
 	"github.com/horusdb/horus/internal/tlsfiles"
 )
 
@@ -85,4 +87,35 @@ func TestTLSConfig(t *testing.T) {
 	require.Error(t, connect(serverCert, serverKey, &tlsfiles.Files{CertFile: clientCert, KeyFile: clientKey}), "an unknown CA")
 	_, err := tlsConfig(&tlsfiles.Files{CertFile: clientCert})
 	require.Error(t, err, "no key")
+}
+
+func TestPositionFile(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "pos")
+	pos, err := readPosition(name)
+	require.NoError(t, err)
+	require.Nil(t, pos)
+	want := &changestream.Position{Parts: []*changestream.Position_Part{{
+		Tables: []*changestream.Position_Table{{Keyspace: "ks", Table: "t", Log: 3}},
+		Ranges: []*changestream.Position_Range{{Timestamp: 1798353496545378, Epoch: 10, Within: []byte{0, 1}}}}}}
+	require.NoError(t, savePosition(name, want))
+	pos, err = readPosition(name)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(want, pos))
+	require.NoError(t, os.WriteFile(name, []byte("{}"), 0o600))
+	_, err = readPosition(name)
+	require.Error(t, err)
+}
+
+func TestParseTime(t *testing.T) {
+	now := time.Unix(10_000, 0)
+	at, err := parseTime("1h30m", now)
+	require.NoError(t, err)
+	require.Equal(t, now.Add(-90*time.Minute), at)
+	at, err = parseTime("2026-01-31T10:00:00Z", now)
+	require.NoError(t, err)
+	require.Equal(t, int64(1769853600), at.Unix())
+	for _, s := range []string{"", "yesterday", "-1h"} {
+		_, err = parseTime(s, now)
+		require.Error(t, err, s)
+	}
 }

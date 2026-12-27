@@ -44,6 +44,12 @@ With `-select`, it prints some columns only:
 go run ./cmd/cdc-client -addrs 10.0.0.1:9142 -select "SELECT id, state FROM shop.orders" -select "SELECT * FROM shop.items"
 ```
 
+With `-from`, it begins with the changes made since a time, or that long ago:
+
+```bash
+go run ./cmd/cdc-client -addrs 10.0.0.1:9142 -tables shop.orders -from 1h30m
+```
+
 | Flag | |
 | --- | --- |
 | `-change-stream-addr` | Where a node serves streams. Empty (the default): it serves none. |
@@ -84,10 +90,42 @@ Save the first position of a `START_LATEST` stream before anything else: a
 client that reconnects without one starts from now on again, and misses what
 changed in between.
 
-A change has its operation, key, the row `before` and `after`, and a
-timestamp, which tells the changes of a row apart: one received again has the
-same. The definition of a table comes before the first change it
+A change has its operation, the row `before` and `after`, each with its
+primary key, and a timestamp, which tells the changes of a row apart: one
+received again has the same. The definition of a table comes before the first change it
 describes, and again when it is altered.
+
+### The position
+
+It says how far each token range of each table is read:
+
+```
+parts: [ {
+  tables: [ { keyspace: "shop", table: "orders", log: 2 }, { keyspace: "shop", table: "items", log: 4 } ]
+  ranges: [ { timestamp: 1798353496545378, epoch: 10 } ]
+} ]
+```
+
+The changes made at `timestamp` (the `WRITETIME`, in microseconds) or later are
+to come. So how far a client is behind is the time since the lowest one. Tables
+read equally far share a part, and a range without `tokens` is all of them.
+Ranges that had no change lately are given with the timestamp of the one
+furthest behind, up to some seconds: nothing is sent again for it.
+
+`cdc-client` keeps it as JSON in its `-position-file`.
+
+To resume, send it back as it is: `log`, `epoch`, `copied` and the others say
+exactly where the client was. To begin at a **time of its choice**, a client
+writes a timestamp and nothing else, for tables it names, or, without `tables`,
+all those requested:
+
+```
+parts: [ { ranges: [ { timestamp: 1798353496545378 } ] } ]
+```
+
+It gets the changes made at that time or later, and what happened to the tables since. If
+some may be missing, as the time is before what is kept (`-cdc-retention`), or
+before `cdc` was turned on, it gets `OUT_OF_RANGE`. The rows from before are not copied.
 
 ### Columns
 
@@ -123,10 +161,10 @@ after, also for a client that was away: as long as the changes are kept
 A table being copied when it is truncated stops being copied.
 
 **Applying a stream to a copy of the table**, safely for repeats and for rows
-that change while they are copied: for each key, keep the timestamp of the
+that change while they are copied: for each primary key, keep the timestamp of the
 last change applied, and ignore a change with a lower one. Rows are whole, so
 the last one is all there is to keep. Static columns are changes of their own
-(`static`), with the partition key as their key.
+(`static`), whose rows have the partition key only.
 
 | Error | Meaning |
 | --- | --- |
@@ -241,8 +279,8 @@ The node a client connects to splits the tokens by the ring, and asks one
 replica of each range (itself, or the nearest) for what follows the client's
 position, up to the watermark, for all the tables with one request. The replica answers as soon as there is
 something. If it fails, another goes on from the same position, which means
-the same there. The position a client holds has one entry for each range
-of each table (`cdcToken`; equal ones are written once), and is adapted when
+the same there. The position a client holds has how far each range
+of each table is (`internal/db/cdc_position.go`), and is adapted when
 the ring changes. A client that reads slowly
 slows down its own stream only.
 
@@ -278,7 +316,11 @@ and a node applies them again before it starts (docs/accord.md).
   `horus_cdc_commitlog_bytes` has what is kept now. There is no limit
   by size (Cassandra has `cdc_total_space`): choose the retention to fit the
   disk.
-- Resuming from an old position reads those segments again.
+- Resuming from an old position reads those segments again. Beginning at a time
+  reads all that is kept once: changes are ordered by the metadata's epoch
+  first, and a time does not tell it.
+- A position takes about 40 bytes for each range that changed lately: with 50
+  tables, 0.7 KB when idle, and 18 KB when all of them are written to.
 - One stream of 50 tables, on 3 nodes in one process, against 50 streams of
   one, as it had to be before:
 

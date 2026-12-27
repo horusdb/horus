@@ -13,7 +13,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -26,10 +25,12 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/horusdb/horus/changestream"
 	"github.com/horusdb/horus/internal/tlsfiles"
@@ -45,6 +46,7 @@ func main() {
 		return nil
 	})
 	restart := flag.String("restart", "", "Comma-separated tables, keyspace.table, to begin again whatever the saved position has of them")
+	from := flag.String("from", "", "Begin with the changes made since a time, such as 2026-01-31T10:00:00Z, or that long ago, such as 1h30m; not used once the position file exists")
 	latest := flag.Bool("latest", false, "Begin with the changes from now on, instead of a copy of the tables")
 	ranges := flag.String("ranges", "", "Only these tokens: comma-separated first:last, both included (all if empty)")
 	positionFile := flag.String("position-file", "", "Keep the position in this file, and go on from it if it exists")
@@ -95,6 +97,14 @@ func main() {
 		if req.Position, err = readPosition(*positionFile); err != nil {
 			log.Fatal(err)
 		}
+	}
+	if *from != "" && req.Position == nil {
+		at, err := parseTime(*from, time.Now())
+		if err != nil {
+			log.Fatal(err)
+		}
+		req.Position = &changestream.Position{Parts: []*changestream.Position_Part{
+			{Ranges: []*changestream.Position_Range{{Timestamp: at.UnixMicro()}}}}}
 	}
 	out := bufio.NewWriter(os.Stdout)
 	p := printer{}
@@ -170,8 +180,20 @@ func parseRanges(s string) ([]*changestream.TokenRange, error) {
 	return out, nil
 }
 
+// parseTime reads a time, or how long before now it was.
+func parseTime(s string, now time.Time) (time.Time, error) {
+	if d, err := time.ParseDuration(s); err == nil && d >= 0 {
+		return now.Add(-d), nil
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return t, fmt.Errorf("bad time %q: want one such as 2026-01-31T10:00:00Z, or 1h30m", s)
+	}
+	return t, nil
+}
+
 // readPosition returns the saved position, nil if there is none.
-func readPosition(name string) ([]byte, error) {
+func readPosition(name string) (*changestream.Position, error) {
 	b, err := os.ReadFile(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -179,22 +201,26 @@ func readPosition(name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	pos, err := hex.DecodeString(strings.TrimSpace(string(b)))
-	if err != nil || len(pos) == 0 {
+	pos := &changestream.Position{}
+	if err := protojson.Unmarshal(b, pos); err != nil || len(pos.Parts) == 0 {
 		return nil, fmt.Errorf("%s does not hold a position", name)
 	}
 	return pos, nil
 }
 
-// savePosition replaces the position file at once, so that a crash leaves
+// savePosition replaces the position file, which has it as JSON, at once, so that a crash leaves
 // the old position or the new one.
-func savePosition(name string, pos []byte) error {
+func savePosition(name string, pos *changestream.Position) error {
+	b, err := protojson.Marshal(pos)
+	if err != nil {
+		return err
+	}
 	f, err := os.CreateTemp(filepath.Dir(name), filepath.Base(name)+".tmp*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name()) // (once renamed: nothing)
-	if _, err = f.WriteString(hex.EncodeToString(pos) + "\n"); err == nil {
+	if _, err = f.Write(append(b, '\n')); err == nil {
 		err = f.Sync()
 	}
 	if cerr := f.Close(); err == nil {
@@ -251,11 +277,10 @@ func (p *tablePrinter) line(table string, sc *changestream.Schema, c *changestre
 		Table     string          `json:"table"`
 		Op        string          `json:"op"`
 		Static    bool            `json:"static,omitempty"`
-		Key       json.RawMessage `json:"key"`
 		Before    json.RawMessage `json:"before"`
 		After     json.RawMessage `json:"after"`
 		Timestamp int64           `json:"timestamp"`
-	}{table, strings.ToLower(c.Operation.String()), c.Static, p.row(sc, c.Key), p.row(sc, c.Before), p.row(sc, c.After), c.Timestamp})
+	}{table, strings.ToLower(c.Operation.String()), c.Static, p.row(sc, c.Before), p.row(sc, c.After), c.Timestamp})
 }
 
 func (p *tablePrinter) schema(sc *changestream.Schema) error {

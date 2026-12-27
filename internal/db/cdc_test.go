@@ -171,12 +171,27 @@ func streamText(sc *changestream.Schema, r *changestream.Row) string {
 	return strings.Join(out, " ")
 }
 
+// keyText is the primary key of the row that a change is of.
+func keyText(sc *changestream.Schema, c *changestream.Change) string {
+	r := c.After
+	if r == nil {
+		r = c.Before
+	}
+	key := &changestream.Row{}
+	for _, v := range r.Values {
+		if k := sc.Columns[v.Column].Kind; k == changestream.Column_PARTITION_KEY || k == changestream.Column_CLUSTERING {
+			key.Values = append(key.Values, v)
+		}
+	}
+	return streamText(sc, key)
+}
+
 func changeText(sc *changestream.Schema, c *changestream.Change) string {
 	op := c.Operation.String()
 	if c.Static {
 		op += " STATIC"
 	}
-	return fmt.Sprintf("%s {%s}: {%s} -> {%s}", op, streamText(sc, c.Key), streamText(sc, c.Before), streamText(sc, c.After))
+	return fmt.Sprintf("%s {%s}: {%s} -> {%s}", op, keyText(sc, c), streamText(sc, c.Before), streamText(sc, c.After))
 }
 
 // testStream is a stream, read in the test's goroutine.
@@ -184,7 +199,7 @@ type testStream struct {
 	t      testing.TB
 	s      changestream.ChangeStream_StreamClient
 	schema map[string]*changestream.Schema
-	pos    []byte
+	pos    *changestream.Position
 	// queue are the changes and events received, those of other tables than
 	// t with its name before them.
 	queue  []string
@@ -217,7 +232,7 @@ func (s *testStream) recv() {
 	defer timer.Stop()
 	r, err := s.s.Recv()
 	require.NoError(s.t, err)
-	require.NotEmpty(s.t, r.Position)
+	require.NotNil(s.t, r.Position)
 	s.pos, s.copied = r.Position, !r.Copying
 	for _, t := range r.Tables {
 		if t.Schema != nil {
@@ -432,7 +447,7 @@ func TestCDCRefused(t *testing.T) {
 	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = true`)
 	refused(`ALTER TABLE ks.t WITH transactional_mode = 'off'`, "cdc = false first")
 	refused(`ALTER KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}`, "has cdc enabled")
-	require.Equal(t, codes.InvalidArgument, status.Code(c.stream(0, &changestream.StreamRequest{Position: []byte("nonsense")}).err()))
+	require.Equal(t, codes.InvalidArgument, status.Code(c.stream(0, &changestream.StreamRequest{Position: &changestream.Position{Parts: []*changestream.Position_Part{{}}}}).err()))
 
 	// A deletion of too many rows at once, whose changes would be a huge
 	// transaction.
@@ -537,7 +552,7 @@ type follower struct {
 	seen     map[string]string // key and timestamp -> change
 	last     map[string]int64  // key -> timestamp of its last new change
 	values   map[string]bool   // key=value of every row state received
-	position []byte
+	position *changestream.Position
 	copied   bool
 	repeats  int
 	resumes  int
@@ -558,7 +573,7 @@ func (c *cdcCluster) follow(start changestream.Start, lag float64, ranges ...*ch
 	go func() {
 		defer f.wg.Done()
 		rng := rand.New(rand.NewPCG(1, 2))
-		var saved []byte
+		var saved *changestream.Position
 		for ctx.Err() == nil {
 			_, d := c.node(rng)
 			sctx, stop := context.WithCancel(ctx)
@@ -632,9 +647,9 @@ func (f *follower) handle(schemas map[string]*changestream.Schema, r *changestre
 }
 
 func (f *follower) change(table string, sc *changestream.Schema, c *changestream.Change) {
-	key := table + " " + streamText(sc, c.Key)
+	key := table + " " + keyText(sc, c)
 	if c.Static {
-		key = table + " static " + streamText(sc, c.Key)
+		key = table + " static " + keyText(sc, c)
 	}
 	after := table + " " + streamText(sc, c.After)
 	if c.Operation == changestream.Operation_COPY {
@@ -1052,7 +1067,7 @@ func TestCDCReplace(t *testing.T) {
 
 // replay reads the stream from an early position again, and checks that it
 // has the changes f received, at the same positions.
-func (c *cdcCluster) replay(node int, pos []byte, f *follower) {
+func (c *cdcCluster) replay(node int, pos *changestream.Position, f *follower) {
 	c.t.Helper()
 	again := &follower{c: c, rows: map[string]string{}, at: map[string]int64{}, seen: map[string]string{}, last: map[string]int64{}, values: map[string]bool{}}
 	s := c.stream(node, &changestream.StreamRequest{Position: pos})

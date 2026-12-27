@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/horusdb/horus/changestream"
 	"github.com/horusdb/horus/internal/accord"
@@ -365,7 +368,7 @@ func TestCDCTablesAuth(t *testing.T) {
 	admin(`CREATE TABLE ks.b (p int PRIMARY KEY) WITH transactional_mode = 'full' AND cdc = true`)
 	admin(`CREATE ROLE reader WITH PASSWORD = 'pw' AND LOGIN = true`)
 	admin(`GRANT SELECT ON ks.a TO reader`)
-	open := func(pos []byte, qs ...string) ([]byte, codes.Code) {
+	open := func(pos *changestream.Position, qs ...string) (*changestream.Position, codes.Code) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("reader:pw")))
@@ -397,47 +400,173 @@ func TestCDCTablesAuth(t *testing.T) {
 	conn.srv.Stop()
 }
 
-// TestCDCToken: positions of many tables are read back, and are small when
-// the tables were read equally far.
-func TestCDCToken(t *testing.T) {
+// TestCDCPosition: positions are read back as they were, those of tables
+// that were read equally far have one part, and what clients write is checked.
+func TestCDCPosition(t *testing.T) {
+	now := time.UnixMicro(1_000_000)
 	tok := &cdcToken{}
 	for i := range 50 {
 		tb := &cdcTokenTable{keyspace: "ks", name: fmt.Sprintf("table_%d", i), columns: []string{"a", "b"}[:i%3], log: 77}
 		for n := range int64(16) {
 			lo, hi := int64(math.MinInt64)+n<<60, int64(math.MinInt64)+(n+1)<<60-1
-			tb.pieces = append(tb.pieces, &cdcPiece{tokens: tokens{lo, hi}, cursor: fmt.Appendf(cdcPosition(tableTime(1)), "%d", n%4)})
+			tb.pieces = append(tb.pieces, &cdcPiece{tokens: tokens{lo, hi}, cursor: cdcPosition(tableTime(1 + n%4))})
 		}
 		tok.tables = append(tok.tables, tb)
 	}
-	tok.tables[3].pieces = []*cdcPiece{{tokens: tokens{-5, 5}, copying: true, cursor: cdcPosition(tableTime(2)), after: []byte("x")},
-		{tokens: tokens{6, 9}, copying: true}, {tokens: tokens{100, math.MaxInt64}, cursor: cdcPosition(tableTime(3))}}
+	key := cdcKey(accord.Timestamp{Epoch: 3, HLC: 9, Node: "n1"}, []byte("pk"), 2)
+	tok.tables[3].pieces = []*cdcPiece{{tokens: tokens{-5, 5}, copying: true, cursor: cdcPosition(tableTime(2)), after: partitionPrefix([]byte("x"))},
+		{tokens: tokens{6, 9}, copying: true}, {tokens: tokens{100, math.MaxInt64}, cursor: key, since: 7}}
 	tok.tables[4].done, tok.tables[4].end = true, 12
-	b := tok.encode()
-	require.Less(t, len(b), 2000)
-	back, err := decodeCDCToken(b)
+	tok.tables[5].pieces = []*cdcPiece{{tokens: tokens{math.MinInt64, math.MaxInt64}, cursor: cdcPosition(accord.Timestamp{HLC: 8}), since: 8}}
+	for _, tb := range tok.tables {
+		for _, pc := range tb.pieces {
+			pc.floor = pc.cursor
+		}
+	}
+	pos := tok.encode()
+	require.Len(t, pos.Parts, 3)
+	require.Less(t, proto.Size(pos), 4000)
+	js, err := protojson.Marshal(pos)
+	require.NoError(t, err)
+	sent := &changestream.Position{}
+	require.NoError(t, protojson.Unmarshal(js, sent))
+	back, err := decodePosition(sent, now)
 	require.NoError(t, err)
 	require.Len(t, back.tables, 50)
-	for i, tb := range tok.tables {
-		got := back.tables[i]
-		require.Equal(t, [2]string{tb.keyspace, tb.name}, [2]string{got.keyspace, got.name})
-		require.Equal(t, tb.log, got.log)
+	for _, tb := range tok.tables {
+		got := back.table(tb.keyspace, tb.name)
 		require.ElementsMatch(t, tb.columns, got.columns)
-		require.Equal(t, [2]any{tb.done, tb.end}, [2]any{got.done, got.end})
+		require.Equal(t, [3]any{tb.log, tb.done, tb.end}, [3]any{got.log, got.done, got.end})
 		require.Len(t, got.pieces, len(tb.pieces))
 		for j, pc := range tb.pieces {
 			require.Equal(t, pc.tokens, got.pieces[j].tokens)
-			require.Equal(t, pc.copying, got.pieces[j].copying)
+			require.True(t, pc.sameState(&cdcPiece{copying: got.pieces[j].copying, cursor: got.pieces[j].cursor, since: got.pieces[j].since}) || len(pc.after) > 0)
 			require.Equal(t, string(pc.cursor), string(got.pieces[j].cursor))
 			require.Equal(t, string(pc.after), string(got.pieces[j].after))
 		}
 	}
-	for i := range len(b) {
-		_, err := decodeCDCToken(b[:i])
-		require.Error(t, err)
-		bad := append([]byte(nil), b...)
-		bad[i] ^= byte(1 + rand.IntN(255))
-		_, _ = decodeCDCToken(bad) // (does not panic)
+
+	// Ranges without a change since the lowest are given with it.
+	at := func(n int64) []byte { return cdcPosition(tableTime(n)) }
+	quiet := &cdcToken{tables: []*cdcTokenTable{{keyspace: "ks", name: "a", log: 1, pieces: []*cdcPiece{
+		{tokens: tokens{math.MinInt64, 0}, cursor: at(5), floor: at(1)}, {tokens: tokens{1, 9}, cursor: at(8), floor: at(6)},
+		{tokens: tokens{10, math.MaxInt64}, cursor: at(7), floor: at(5)}}},
+		{keyspace: "ks", name: "b", log: 2, done: true, pieces: []*cdcPiece{{tokens: tokens{0, 1}, cursor: at(2)}}}}}
+	var times []int64
+	for _, p := range quiet.encode().Parts {
+		for _, r := range p.Ranges {
+			times = append(times, r.Timestamp)
+		}
 	}
+	require.Equal(t, []int64{5, 8, 5, 2}, times)
+
+	type (
+		part  = changestream.Position_Part
+		table = changestream.Position_Table
+		rng   = changestream.Position_Range
+	)
+	of := func(tb *table, rs ...*rng) *part {
+		p := &part{Ranges: rs}
+		if tb != nil {
+			p.Tables = []*table{tb}
+		}
+		return p
+	}
+	ks := &table{Keyspace: "ks", Table: "t", Log: 3}
+	for name, parts := range map[string][]*part{
+		"no ranges":       {of(ks)},
+		"no timestamp":    {of(ks, &rng{})},
+		"negative":        {of(ks, &rng{Timestamp: -1})},
+		"overlap":         {of(ks, &rng{Timestamp: 1}, &rng{Timestamp: 1})},
+		"backwards":       {of(ks, &rng{Timestamp: 1, Tokens: &changestream.TokenRange{First: 2, Last: 1}})},
+		"bad copied":      {of(ks, &rng{Timestamp: 1, Epoch: 1, Copying: true, Copied: []byte("x")})},
+		"copied alone":    {of(ks, &rng{Timestamp: 1, Epoch: 1, Copied: partitionPrefix([]byte("x"))})},
+		"twice":           {of(ks, &rng{Timestamp: 1}), of(ks, &rng{Timestamp: 2})},
+		"two rests":       {of(nil, &rng{Timestamp: 1}), of(nil, &rng{Timestamp: 2})},
+		"rest with epoch": {of(nil, &rng{Timestamp: 1, Epoch: 1})},
+		"future":          {of(nil, &rng{Timestamp: now.Add(time.Hour).UnixMicro()})},
+		"two times": {of(nil, &rng{Timestamp: 1, Tokens: &changestream.TokenRange{First: 1, Last: 1}},
+			&rng{Timestamp: 2, Tokens: &changestream.TokenRange{First: 2, Last: 2}})},
+	} {
+		_, err := decodePosition(&changestream.Position{Parts: parts}, now)
+		require.Error(t, err, name)
+	}
+}
+
+// since is a position of a time a client chose.
+func since(at int64) *changestream.Position {
+	return &changestream.Position{Parts: []*changestream.Position_Part{{Ranges: []*changestream.Position_Range{{Timestamp: at}}}}}
+}
+
+// TestCDCSince: streams that begin at a time have the changes made since,
+// and no others, across schema changes and TRUNCATE.
+func TestCDCSince(t *testing.T) {
+	c := newCDCCluster(t, 3, nil)
+	c.createTables(3, 2, cdcTestTable)
+	s := c.latest(0)
+	var at []int64 // of the changes, each of t0 and t1
+	insert := func(n int) {
+		for i := range 2 {
+			c.ok(n%3, quorum, fmt.Sprintf(`INSERT INTO ks.t%d (p, c, v) VALUES (?, 1, 1)`, i), n)
+			for got := false; !got; {
+				r, err := s.s.Recv()
+				require.NoError(t, err)
+				for _, tb := range r.Tables {
+					for _, ch := range tb.Changes {
+						at, got = append(at, ch.Timestamp), true
+					}
+				}
+			}
+		}
+	}
+	insert(1)
+	insert(2)
+	c.ok(0, one, `ALTER TABLE ks.t0 ADD w int`) // a new epoch
+	insert(3)
+	c.ok(0, one, `TRUNCATE ks.t0`)
+	insert(4)
+	change := func(tb, n int) string { return fmt.Sprintf("t%d: INSERT {p=%d c=1}: {-} -> {p=%d c=1 v=1}", tb, n, n) }
+	marks := 100
+	read := func(node int, at int64) (out []string) {
+		s := c.stream(node, &changestream.StreamRequest{Position: since(at)})
+		// All until a change of each table made now.
+		marks++
+		for i := range 2 {
+			c.ok(0, quorum, fmt.Sprintf(`INSERT INTO ks.t%d (p, c, v) VALUES (?, 1, 1)`, i), marks)
+		}
+		for left := 2; left > 0; {
+			switch x := s.next(1)[0]; {
+			case x == change(0, marks) || x == change(1, marks):
+				left--
+			case !strings.Contains(x, "{p=1"+fmt.Sprint(marks)[1:2]): // (another read's)
+				out = append(out, x)
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	truncated := "t0: TRUNCATED"
+	require.Equal(t, []string{change(0, 1), change(0, 2), change(0, 3), change(0, 4), truncated,
+		change(1, 1), change(1, 2), change(1, 3), change(1, 4)}, read(0, at[0]))
+	// The time itself is included, one after it is not.
+	require.Equal(t, []string{change(0, 2), change(0, 3), change(0, 4), truncated,
+		change(1, 2), change(1, 3), change(1, 4)}, read(1, at[2]))
+	require.Equal(t, []string{change(0, 3), change(0, 4), truncated,
+		change(1, 2), change(1, 3), change(1, 4)}, read(2, at[2]+1))
+	// After the TRUNCATE.
+	require.Equal(t, []string{change(0, 4), change(1, 4)}, read(0, at[6]))
+
+	code := func(pos *changestream.Position, tables ...string) codes.Code {
+		return status.Code(c.stream(0, &changestream.StreamRequest{Tables: selects(tables...), Position: pos}).err())
+	}
+	// Older than what is kept, or than the first change captured.
+	require.Equal(t, codes.OutOfRange, code(since(1), "t0"))
+	c.ok(0, one, `CREATE TABLE ks.late (p int PRIMARY KEY) WITH transactional_mode = 'full'`)
+	require.Equal(t, codes.FailedPrecondition, code(since(at[0]), "late"))
+	c.ok(0, one, `ALTER TABLE ks.late WITH cdc = true`)
+	require.Equal(t, codes.OutOfRange, code(since(at[0]), "late"))
+	require.Equal(t, codes.NotFound, code(since(at[0]), "none"))
+	require.Equal(t, codes.InvalidArgument, code(since(time.Now().Add(time.Hour).UnixMicro()), "t0"))
 }
 
 // TestCDCManyTables: the tables of a stream share the watermarks, and its
@@ -457,10 +586,16 @@ func TestCDCManyTables(t *testing.T) {
 	// (A heartbeat is 500 ms here; each node has ranges to serve.)
 	took := int64(time.Since(start)/(500*time.Millisecond)) + 1
 	require.Less(t, rounds()-before, 2*3*took+10, "watermarks of idle tables")
+	f.mu.Lock()
+	require.Len(t, f.position.Parts, 1, "tables that do not change share a timestamp")
+	require.Len(t, f.position.Parts[0].Ranges, 1)
+	f.mu.Unlock()
 	stop := c.load(2)
 	time.Sleep(time.Second)
 	acked := stop()
 	c.wait(f)
 	c.received(acked, f)
-	require.Less(t, len(f.position), 10_000)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.Less(t, proto.Size(f.position), 40_000)
 }

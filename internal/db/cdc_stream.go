@@ -41,6 +41,9 @@ const (
 	// cdcWatermarkTimeout bounds how long a watermark waits for the
 	// transactions below it.
 	cdcWatermarkTimeout = 10 * time.Second
+	// cdcSkipBytes is how much a request reads of changes made before the
+	// time a stream begins at.
+	cdcSkipBytes = 64 << 20
 )
 
 // tokens are the tokens lo to hi, both included.
@@ -399,6 +402,8 @@ type cdcSegment struct {
 	Range tokens // (a named field: gob skips embedded unexported types)
 	// Cursor: the changes above it are to come (empty: from now on).
 	Cursor []byte
+	// Since: changes made before it are left out (0: none).
+	Since int64
 }
 
 type cdcRecord struct{ Key, Value []byte }
@@ -546,7 +551,8 @@ type cdcSafety struct {
 }
 
 // to returns the position up to which the changes of each table's segments
-// may be sent (nil: not known yet), or false if this node is not a read
+// may be sent (nil: not known yet; without the watermark's node, which is
+// just below it), or false if this node is not a read
 // replica of them all, and a channel closed when that changes.
 func (c *cdcSafety) to() ([][][]byte, <-chan struct{}, bool) {
 	p := c.p
@@ -586,7 +592,7 @@ func (c *cdcSafety) to() ([][][]byte, <-chan struct{}, bool) {
 				continue
 			}
 			if position == nil || low != last {
-				last, position = low, cdcPosition(low)
+				last, position = low, cdcPosition(accord.Timestamp{Epoch: low.Epoch, HLC: low.HLC})
 			}
 			out[i][j] = position
 		}
@@ -617,7 +623,7 @@ func (p *proxy) cdcPoll(ctx context.Context, r *cdcRequest) (*cdcReply, error) {
 		for n := range r.Tables {
 			i := (r.First + n) % len(r.Tables)
 			t, out := &r.Tables[i], &rep.Tables[i]
-			if old, err := p.cdcExpired(t.Log, out.Cursors); err != nil {
+			if old, err := p.cdcExpired(t, out.Cursors); err != nil {
 				return nil, err
 			} else if old {
 				return &cdcReply{Failure: cdcTooOld, Log: t.Log}, nil
@@ -642,7 +648,7 @@ func (p *proxy) cdcPoll(ctx context.Context, r *cdcRequest) (*cdcReply, error) {
 			if left -= size; left <= 0 {
 				rep.First = (i + 1) % len(r.Tables)
 			}
-			news = news || len(out.Records) > 0
+			news = news || size > 0
 			for j, c := range out.Cursors {
 				if end != nil && bytes.Compare(t.Segments[j].Cursor, end) < 0 && bytes.Compare(c, end) >= 0 {
 					news = true
@@ -665,14 +671,14 @@ func (p *proxy) cdcPoll(ctx context.Context, r *cdcRequest) (*cdcReply, error) {
 }
 
 // cdcExpired reports whether the log may have dropped changes above one of
-// the cursors.
-func (p *proxy) cdcExpired(log lsm.TableID, cursors [][]byte) (bool, error) {
-	t := p.d.schema.Load().byCDC[log]
+// the cursors of the request's segments.
+func (p *proxy) cdcExpired(r *cdcTableRequest, cursors [][]byte) (bool, error) {
+	t := p.d.schema.Load().byCDC[r.Log]
 	if t == nil {
 		return false, errBadKey
 	}
 	oldest := p.d.opts.Now().Add(-time.Duration(t.CDCRetention) * time.Second).UnixMicro()
-	for _, c := range cursors {
+	for i, c := range cursors {
 		if len(c) == 0 {
 			continue
 		}
@@ -680,7 +686,7 @@ func (p *proxy) cdcExpired(log lsm.TableID, cursors [][]byte) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if hlc < oldest {
+		if max(hlc, r.Segments[i].Since) < oldest {
 			return true, nil
 		}
 	}
@@ -689,7 +695,7 @@ func (p *proxy) cdcExpired(log lsm.TableID, cursors [][]byte) (bool, error) {
 
 // readLog adds to rep the changes of each segment above its cursor and
 // below its safe position, up to maxBytes in all, and moves the cursors. It
-// returns their size.
+// returns their size, or maxBytes if it stopped short of the safe positions.
 func (p *proxy) readLog(r *cdcTableRequest, safe [][]byte, rep *cdcTableReply, maxBytes int) (int, error) {
 	order := make([]int, len(r.Segments))
 	for i := range order {
@@ -711,7 +717,7 @@ func (p *proxy) readLog(r *cdcTableRequest, safe [][]byte, rep *cdcTableReply, m
 	if from == nil {
 		return 0, nil
 	}
-	size := 0
+	size, skipped := 0, 0
 	var last []byte
 	var bad error
 	err := p.d.engine.ReadLog(r.Log, from, to, func(key, value []byte) bool {
@@ -727,6 +733,22 @@ func (p *proxy) readLog(r *cdcTableRequest, safe [][]byte, rep *cdcTableReply, m
 		i := order[n]
 		if len(rep.Cursors[i]) == 0 || bytes.Compare(key, rep.Cursors[i]) <= 0 || bytes.Compare(key, safe[i]) >= 0 {
 			return true
+		}
+		if since := r.Segments[i].Since; since > 0 {
+			hlc, err := cdcPositionHLC(key)
+			if err != nil {
+				bad = err
+				return false
+			}
+			if hlc < since {
+				// (Of an epoch before, or after with a clock behind. What
+				// is read in one request is bounded all the same.)
+				if skipped += len(key) + len(value); skipped >= cdcSkipBytes {
+					last, size = key, max(size, maxBytes)
+					return false
+				}
+				return true
+			}
 		}
 		rep.Records = append(rep.Records, cdcRecord{key, value})
 		if size += len(key) + len(value); size >= maxBytes {
@@ -789,7 +811,7 @@ func (p *proxy) cdcCopy(ctx context.Context, r *cdcRequest) (*cdcReply, error) {
 		}
 	}
 	cursors := [][]byte{seg.Cursor}
-	if old, err := p.cdcExpired(t.Log, cursors); err != nil {
+	if old, err := p.cdcExpired(&t, cursors); err != nil {
 		return nil, err
 	} else if old {
 		return &cdcReply{Failure: cdcTooOld, Log: t.Log}, nil

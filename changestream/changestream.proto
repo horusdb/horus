@@ -18,11 +18,12 @@ service ChangeStream {
 message StreamRequest {
   // The tables to stream.
   repeated TableRequest tables = 1;
-  // Where to resume: StreamResponse.position of the last response handled.
+  // Where to resume: StreamResponse.position of the last response handled,
+  // or one the client wrote (see Position).
   // A table that is not in it begins as start says, while the others go on;
   // one that is not in tables any more is left out of the next positions.
-  // Empty: a new stream.
-  bytes position = 2;
+  // Not set: a new stream.
+  Position position = 2;
   // Where the tables that are not in position begin.
   Start start = 3;
   // Only these tokens (all of them if empty), so that several clients can
@@ -55,14 +56,68 @@ message TokenRange {
   sint64 last = 2;
 }
 
+// How far a stream is read: for each table, and token range, the timestamp
+// that was reached. To resume, send back that of a response as it is.
+//
+// To begin at a time of its choice, a client writes one with timestamps
+// only. This begins every table at a time:
+//
+//   { parts: [ { ranges: [ { timestamp: 1798353496545378 } ] } ] }
+//
+// It fails with OUT_OF_RANGE if changes made since may not be there.
+message Position {
+  repeated Part parts = 1;
+
+  // Tables that are read equally far.
+  message Part {
+    // None: every table requested that no other part has (when the client
+    // chooses a time).
+    repeated Table tables = 1;
+    repeated Range ranges = 2;
+  }
+
+  message Table {
+    string keyspace = 1;
+    string table = 2;
+    // The table's log of changes that is being read: it has a new one each
+    // time it is truncated, or created. Not set: the one it had at
+    // timestamp.
+    uint64 log = 3;
+    // The columns selected by name (none: all).
+    repeated string columns = 4;
+    // The log was read to its end, at the metadata version end_epoch, and
+    // the table has no other yet.
+    bool ended = 5;
+    int64 end_epoch = 6;
+  }
+
+  message Range {
+    // Not set: all tokens.
+    TokenRange tokens = 1;
+    // The changes made at this time or later (Change.timestamp) are to
+    // come; those before were sent.
+    int64 timestamp = 2;
+    // The version of the metadata timestamp belongs to: it comes before
+    // the time in the order of changes. Not set in a time a client chose.
+    int64 epoch = 3;
+    // The rows are being copied: those up to copied were sent.
+    bool copying = 4;
+    bytes copied = 5;
+    // Set when the changes of timestamp were sent in part: up to this one.
+    bytes within = 6;
+    // Set while the changes since a time a client chose are looked for.
+    int64 since = 7;
+  }
+}
+
 message StreamResponse {
   // What is new of the tables that have something new: handle all of it,
   // then save position.
   repeated TableChanges tables = 1;
-  // The position after these changes: opaque, to send back as
+  // The position after these changes, to send back as
   // StreamRequest.position. Always set. A response without tables (a
   // heartbeat) only moves it.
-  bytes position = 2;
+  Position position = 2;
   // Whether some table is still being copied at position.
   bool copying = 3;
 }
@@ -100,23 +155,21 @@ enum Event {
 
 message Change {
   Operation operation = 1;
-  // The row's primary key columns (of a static change, the partition key's
-  // only).
-  Row key = 2;
-  // The row before and after the change: its key columns, and the others
-  // that are selected.
+  // The row before and after the change: its primary key columns (of a
+  // static change, the partition key's only), and the others that are
+  // selected.
   // before is not set if the row did not exist (or is copied), after if it
   // does not any more.
-  Row before = 3;
-  Row after = 4;
+  Row before = 2;
+  Row after = 3;
   // When the change was made (microseconds since 1970): it grows with every
   // change of a row, and is its cells' WRITETIME. Of a copied row, the
   // newest of its cells'.
-  // With the table and the key, it identifies the change: it is the same
+  // With the table and the primary key, it identifies the change: it is the same
   // every time the change is sent, by any node.
-  int64 timestamp = 5;
+  int64 timestamp = 4;
   // The change is of the partition's static columns, not of a row.
-  bool static = 6;
+  bool static = 5;
 }
 
 enum Operation {

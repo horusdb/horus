@@ -477,8 +477,8 @@ type follower struct {
 	once    sync.Once
 
 	mu       sync.Mutex
-	position []byte // saved
-	begin    []byte // the first one
+	position *changestream.Position // saved
+	begin    *changestream.Position // the first one
 	rows     map[row]int64
 	at       map[row]int64     // the timestamp of the rows' last change or copy
 	last     map[row]int64     // the timestamp of the rows' last change
@@ -597,10 +597,12 @@ func (f *follower) handle(r *changestream.StreamResponse) error {
 
 func (f *follower) changes(table int, changes []*changestream.Change) error {
 	for _, c := range changes {
-		k, _ := decode(c.Key)
+		k, before := decode(c.Before)
+		of, after := decode(c.After)
+		if c.After != nil {
+			k = of
+		}
 		k.table = table
-		_, before := decode(c.Before)
-		_, after := decode(c.After)
 		if c.After != nil {
 			f.values[write{k, after}] = true
 		}
