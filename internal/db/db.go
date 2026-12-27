@@ -147,6 +147,7 @@ type schemaFile struct {
 	CMS       []string        `json:",omitempty"`
 	CMSTarget []string        `json:",omitempty"`
 	Log       []LogEntry      `json:",omitempty"`
+	EndedLogs []*endedLogJSON `json:",omitempty"`
 }
 
 const schemaFileName = "schema.json"
@@ -311,7 +312,8 @@ func parseSchemaFile(b []byte) (*Schema, *schemaFile, error) {
 		return nil, nil, fmt.Errorf("db: corrupt schema file: %w", err)
 	}
 	s := &Schema{Keyspaces: map[string]*Keyspace{}, Epoch: sf.Epoch, NextStorageID: sf.NextStorageID,
-		Roles: map[string]*Role{}, Nodes: map[string]*cluster.Node{}, CMS: sf.CMS, CMSTarget: sf.CMSTarget, Log: sf.Log}
+		Roles: map[string]*Role{}, Nodes: map[string]*cluster.Node{}, CMS: sf.CMS, CMSTarget: sf.CMSTarget, Log: sf.Log,
+		EndedLogs: map[lsm.TableID]*endedLog{}}
 	for _, r := range sf.Roles {
 		s.Roles[r.Name] = r
 	}
@@ -339,6 +341,13 @@ func parseSchemaFile(b []byte) (*Schema, *schemaFile, error) {
 			return nil, nil, fmt.Errorf("db: corrupt schema file: %w", err)
 		}
 		k.Tables[t.Name] = t
+	}
+	for _, j := range sf.EndedLogs {
+		l, err := j.decode()
+		if err != nil {
+			return nil, nil, fmt.Errorf("db: corrupt schema file: change log %s: %w", j.Name, err)
+		}
+		s.EndedLogs[l.t.CDCLog] = l
 	}
 	addSystemKeyspaces(s)
 	s.finish()
@@ -413,6 +422,10 @@ func (s *Schema) file() *schemaFile {
 		sf.Nodes = append(sf.Nodes, n)
 	}
 	sort.Slice(sf.Nodes, func(i, j int) bool { return sf.Nodes[i].HostID < sf.Nodes[j].HostID })
+	for _, l := range s.EndedLogs {
+		sf.EndedLogs = append(sf.EndedLogs, l.encode())
+	}
+	sort.Slice(sf.EndedLogs, func(i, j int) bool { return sf.EndedLogs[i].Name < sf.EndedLogs[j].Name })
 	var names []string
 	for n, k := range s.Keyspaces {
 		if !k.virtual {

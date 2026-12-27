@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sort"
+	"strings"
 )
 
 // Watermarks: how a replica learns that it has applied every transaction up
@@ -52,20 +53,23 @@ func (n *Node) Timestamp() Timestamp {
 // Watermark takes a watermark at a timestamp (from Timestamp) over ranges
 // this node replicates. since is, per range, its previous watermark here
 // (zero if none). It returns once a quorum recorded the barrier of every
-// range that has one; wait(ctx, i) then waits until every transaction below
-// the watermark on range i has applied here, and fails if the range had no
-// quorum.
+// range that has one. ready are the ranges on which every transaction below
+// the watermark has applied here already; wait(ctx, i) waits until that is so
+// of range i, and fails if the range had no quorum.
+//
+// The ranges may be of many tables: they share the messages, and the record
+// of the barriers.
 //
 // A transaction in flight with a lower id is refused and coordinated again
 // with a new one, so at should be a little in the past: as old as the time
 // messages take between the nodes.
-func (n *Node) Watermark(ctx context.Context, at Timestamp, ranges []Range, since []Timestamp) (wait func(ctx context.Context, i int) error, err error) {
+func (n *Node) Watermark(ctx context.Context, at Timestamp, ranges []Range, since []Timestamp) (ready []int, wait func(ctx context.Context, i int) error, err error) {
 	trackers := make([]*tracker, len(ranges))
 	var nodes []NodeID
 	for i, r := range ranges {
 		ts := n.rangeTopologies(r)
 		if len(ts.Shards) == 0 {
-			return nil, errors.New("accord: no topology for the range")
+			return nil, nil, errors.New("accord: no topology for the range")
 		}
 		trackers[i] = newTracker(ts, (*Shard).slowQuorum)
 		for _, x := range ts.nodes() {
@@ -95,23 +99,48 @@ func (n *Node) Watermark(ctx context.Context, at Timestamp, ranges []Range, sinc
 				deps = deps.with(rep.reply.Deps)
 			}
 		case <-ctx.Done():
-			return nil, ErrTimeout
+			return nil, nil, ErrTimeout
 		}
 	}
 	n.metrics.watermarks.Add(1)
-	return func(ctx context.Context, i int) error {
+	// The transactions reported, by range.
+	pending := make([]Deps, len(ranges))
+	byPrefix := map[string][]int{}
+	for i, r := range ranges {
+		byPrefix[r.Prefix] = append(byPrefix[r.Prefix], i)
+	}
+	for ks, ids := range deps {
+		k, ok := parseKeyString(ks)
+		if !ok {
+			continue
+		}
+		for prefix, of := range byPrefix {
+			if !strings.HasPrefix(k.ID, prefix) {
+				continue
+			}
+			for _, i := range of {
+				if ranges[i].contains(k) {
+					if pending[i] == nil {
+						pending[i] = Deps{}
+					}
+					pending[i][ks] = ids
+				}
+			}
+		}
+	}
+	for i := range ranges {
+		if trackers[i].done() && pending[i] == nil {
+			ready = append(ready, i)
+		}
+	}
+	return ready, func(ctx context.Context, i int) error {
 		if !trackers[i].done() {
 			return ErrUnavailable
 		}
-		r := &ephemeralReq{Ranges: ranges[i : i+1], Deps: Deps{}, bootstrapped: true}
-		for ks, ids := range deps {
-			if k, ok := parseKeyString(ks); ok && ranges[i].contains(k) {
-				r.Deps[ks] = ids
-			}
-		}
-		if len(r.Deps) == 0 {
+		if pending[i] == nil {
 			return nil
 		}
+		r := &ephemeralReq{Ranges: ranges[i : i+1], Deps: pending[i], bootstrapped: true}
 		reps, err := each(n.s.all, func(s *store) (*ephemeralReply, error) { return s.ephemeralWait(ctx, r), nil })
 		if err != nil {
 			return err

@@ -2,7 +2,8 @@
 
 A table with `cdc = true` has its changes recorded in the commit log, and any
 node streams them to clients as they happen: every row inserted, updated or deleted, as it
-was before and as it is after. A stream can begin with a copy of the table.
+was before and as it is after. One stream can have many tables, and begin with
+a copy of them.
 
 - **Pushed.** The stream is a gRPC call that stays open. Changes are sent
   when they become safe to send; nothing polls for them.
@@ -11,6 +12,8 @@ was before and as it is after. A stream can begin with a copy of the table.
   the last position it saved, and may receive again what followed it: the
   same changes, at the same positions.
 - **In order for each row.**
+- **Nothing is skipped.** What was changed before a table was truncated or
+  dropped is sent, then that it was, then what came after.
 
 The model is Vitess's VStream, which reads MySQL's binlog. Cassandra's CDC
 also keeps commit log segments (`cdc_raw`), but leaves reading them to the
@@ -28,11 +31,17 @@ CREATE TABLE shop.orders (id uuid PRIMARY KEY, state text)
   WITH transactional_mode = 'full' AND cdc = true;
 ```
 
-`cmd/cdc-client` prints a table's changes as JSON lines. It reconnects by
+`cmd/cdc-client` prints the changes of tables as JSON lines. It reconnects by
 itself, and goes on where it was when started again:
 
 ```bash
-go run ./cmd/cdc-client -addrs 10.0.0.1:9142,10.0.0.2:9142 -table shop.orders -position-file orders.pos
+go run ./cmd/cdc-client -addrs 10.0.0.1:9142,10.0.0.2:9142 -tables shop.orders,shop.items -position-file shop.pos
+```
+
+With `-select`, it prints some columns only:
+
+```bash
+go run ./cmd/cdc-client -addrs 10.0.0.1:9142 -select "SELECT id, state FROM shop.orders" -select "SELECT * FROM shop.items"
 ```
 
 | Flag | |
@@ -44,32 +53,73 @@ go run ./cmd/cdc-client -addrs 10.0.0.1:9142,10.0.0.2:9142 -table shop.orders -p
 `-client-cert`, `-client-key` and `-client-ca` apply to the streams as they
 do to CQL. With `-client-ca`, a client presents a certificate: `cdc-client`
 takes `-tls-ca`, `-tls-cert` and `-tls-key`. On a cluster with authentication, a client sends basic credentials
-in the `authorization` metadata, and needs `SELECT` on the table (and
-`UNMASK`, if it has masked columns).
+in the `authorization` metadata, and needs `SELECT` on each table (and
+`UNMASK`, if it selects masked columns).
 
 ## The protocol
 
 `changestream/changestream.proto` defines it, and `changestream` is the Go
-client (`Consumer` reconnects). A request names a table and one of:
+client (`Consumer` reconnects). A request lists the tables, each as a CQL
+`SELECT` of its columns, and one of:
 
-- a **position** to go on from;
-- no position: **copy** the table, then send what changed since
+- a **position** to go on from, one for all the tables;
+- no position: **copy** the tables, then send what changed since
   (`START_COPY`), or only the changes **from now on** (`START_LATEST`).
 
-It may name token ranges, so that several clients share a table. A position
-of the whole table can be split among them.
+```
+tables:   ["SELECT id, state FROM shop.orders", "SELECT * FROM shop.items"]
+position: (of the last response handled)
+start:    START_COPY
+```
 
-A response holds changes and the **position** after them. A client handles
-the changes, then saves the position. Responses without changes (heartbeats)
+It may name token ranges, so that several clients share the tables. A position
+of the whole tables can be split among them.
+
+A response says, for each table that has something new, its changes and what
+happened to it, and has the **position** after all of it. A client handles
+the changes, then saves the position. Responses without tables (heartbeats)
 move it on when nothing changes.
 
 Save the first position of a `START_LATEST` stream before anything else: a
 client that reconnects without one starts from now on again, and misses what
 changed in between.
 
-A change has its operation, key, the whole row `before` and `after`, a
-timestamp and its own position. The definition of the table comes before the
-first change it describes, and again when it is altered.
+A change has its operation, key, the row `before` and `after`, a timestamp and
+its own position. The definition of a table comes before the first change it
+describes, and again when it is altered.
+
+### Columns
+
+`SELECT *` sends every column, also those added later. With a list, only
+those are sent, and always the primary key. Conditions, functions, aliases and
+limits are refused: a stream has every change of its tables, also an update of
+other columns only, whose `before` and `after` then look the same. A selected
+column that is dropped is no longer sent.
+
+The nodes that serve the stream leave the others out: they are not sent to the
+client.
+
+### Adding and removing tables
+
+Reconnect with other tables and the same position. A table that is not in the
+position begins as `start` says, a copy or the changes from now on, while the
+others go on where they were. One that is not requested any more is forgotten:
+if it comes back, it begins anew.
+
+### Truncated and dropped tables
+
+| Event | Then |
+| --- | --- |
+| `TRUNCATED` | The table has no rows any more. Its next changes follow. |
+| `DROPPED` | Nothing, until a table of that name is created with `cdc`: its changes follow, from the first. |
+| `CAPTURE_STOPPED` | `cdc` was turned off: changes are missed. If it is turned on again, the table goes on with a copy (`START_COPY`), or the first change since (`START_LATEST`). |
+
+An event comes after every change made before it, and before every one made
+after, also for a client that was away: as long as the changes are kept
+(`-cdc-retention`), so is what happened. Delete the table's rows from a copy at
+`TRUNCATED` and `DROPPED`. Of different tables, one may be ahead of another.
+
+A table being copied when it is truncated stops being copied.
 
 **Applying a stream to a copy of the table**, safely for repeats and for rows
 that change while they are copied: for each key, keep the timestamp of the
@@ -80,9 +130,8 @@ the last one is all there is to keep. Static columns are changes of their own
 | Error | Meaning |
 | --- | --- |
 | `UNAVAILABLE` | The node stops, or no replica of a range answers: try again, on any node. |
-| `OUT_OF_RANGE` | The position is older than the changes kept. Changes may have been missed: start again with a copy. Never skipped silently. |
-| `FAILED_PRECONDITION` | The table does not capture changes, or the position is from before they started anew (the table was truncated, or `cdc` turned off and on). |
-| `UNIMPLEMENTED` | The server does not speak this protocol version. |
+| `OUT_OF_RANGE` | The position of a table, which the message names, is older than the changes kept. Changes may have been missed: begin again with that table (`restart`), with a copy; the others go on. Never skipped silently. |
+| `FAILED_PRECONDITION` | A table does not capture its changes. |
 | `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND`, `INVALID_ARGUMENT` | As they say. |
 
 A change can be larger than gRPC's default limit of 4 MiB for a message
@@ -119,9 +168,21 @@ the statement itself reads, computes the writes, and from both the changes
 - a write that leaves a row as it was is still an update; a deletion of a row
   that is not there is nothing.
 
-When `cdc` is turned on, transactions made just before could execute just
-after, without capturing. They write nothing then, and are made again with
-the new definition (`cdcSuperseded`).
+Each table has a CDC log, an id that labels its changes. When `cdc` is turned
+on or off, or the table truncated or dropped, transactions made just before
+could execute just after. They write nothing then, and are made again with the
+new definition (`cdcSuperseded`). So a log has every change from the epoch of
+the metadata that started it to the one that ended it, and no other.
+
+### When a log ends
+
+`TRUNCATE`, `DROP` and `cdc = false` end a table's log. Its rows are freed at
+once. The metadata keeps the ended log, with the table's last definition and
+where its replicas are, until its changes expire
+(`internal/db/cdc_ended.go`; at most 64 for a table). A stream reads it up to
+a watermark of the epoch that ended it, which proves it complete, sends the
+event, and goes on with the table's next log. Nodes that join or leave
+meanwhile pass on the ended logs as they do the others.
 
 ### In the commit log
 
@@ -169,24 +230,26 @@ these have applied here, everything below S has, or never will. The refusal is
 journaled, and holds across restarts.
 
 Watermarks run only for ranges someone streams, soon after a change applies
-(at most every 20 ms), and every 5 seconds when nothing does. Each range of
-the ring has its own: a slow one does not hold up the others.
+(at most every 20 ms), and every 5 seconds when nothing does. All the tables
+read at a node share one, so that many cost about what one does. Each range of
+each table moves on by itself: a slow one does not hold up the others.
 
 ### Serving
 
 The node a client connects to splits the tokens by the ring, and asks one
 replica of each range (itself, or the nearest) for what follows the client's
-position, up to the watermark. The replica answers as soon as there is
+position, up to the watermark, for all the tables with one request. The replica answers as soon as there is
 something. If it fails, another goes on from the same position, which means
 the same there. The position a client holds has one entry for each range
-(`cdcToken`), and is adapted when the ring changes. A client that reads slowly
+of each table (`cdcToken`; equal ones are written once), and is adapted when
+the ring changes. A client that reads slowly
 slows down its own stream only.
 
 ### The copy
 
-For each range, the server takes a watermark first, copies the rows in token
-order, then sends the changes since that watermark. Changes of ranges already
-copied are sent meanwhile. A row changed during the copy may be sent as it is
+For each range of each table, the server takes a watermark first, copies the
+rows in token order, then sends the changes since that watermark. Changes of
+ranges and tables already copied are sent meanwhile. A row changed during the copy may be sent as it is
 after a change, and the change again later: the rule above handles both. A
 copy interrupted goes on from the last row.
 
@@ -215,20 +278,33 @@ and a node applies them again before it starts (docs/accord.md).
   by size (Cassandra has `cdc_total_space`): choose the retention to fit the
   disk.
 - Resuming from an old position reads those segments again.
+- One stream of 50 tables, on 3 nodes in one process, against 50 streams of
+  one, as it had to be before:
+
+  | | 50 streams | One stream |
+  | --- | --- | --- |
+  | Idle, 10 s: watermarks | 100 | 2 |
+  | Idle, 10 s: CPU, all nodes | 1.7 s | 0.4 s |
+  | Writing, 10 s: watermarks | 1286 for 1254 writes | 482 for 1541 |
+  | Writing: CPU for each write | 15 ms | 9 ms |
+  | Writing: from the write to the client | 18 ms | 28 ms |
+
+  The last is higher because the tables share the 20 ms between watermarks.
 
 ## Limits
 
 - Changes are ordered for each row. Those of one transaction on several
-  partitions have the same timestamp, but are not sent together.
-- Not captured: rows that expire by their TTL, `TRUNCATE` (which ends the
-  stream with an error), and rows imported or restored from snapshots.
+  partitions or tables have the same timestamp, but are not sent together.
+- Not captured: rows that expire by their TTL, the rows a `TRUNCATE` or `DROP`
+  removes (there is one event for them all), and rows imported or restored
+  from snapshots.
+- When the replication of a keyspace changes, the changes from before `cdc`
+  was turned off in it are no longer read.
 - A statement or transaction may touch 10,000 rows or 16 MiB of a partition.
 - Repairs do not copy changes. A node whose data was lost or restored from a
   snapshot must be replaced, not restarted.
 - A range without a quorum stops, and goes on when it has one.
-- Only on clusters, and once every node runs a version with it.
-- A table that had `cdc = true` in an older version, which ignored it,
-  captures changes once `cdc = true` is set again.
+- Only on clusters, whose nodes all run the same version of it.
 - Kafka, Debezium and Flink connectors do not exist yet. They would be clients
   of this protocol.
 
@@ -236,12 +312,15 @@ and a node applies them again before it starts (docs/accord.md).
 
 - `internal/accord/watermark_test.go`: no write below a watermark applies
   after it, with messages lost and nodes crashing.
+- `internal/db/cdc_tables_test.go`: several tables in a stream, their columns,
+  tables truncated and dropped under writes with nodes killed and moving.
 - `internal/db/cdc_test.go`: what each statement records, copies under
   writes, nodes killed, losing power, joining, leaving and replaced; streams
   resumed at the same positions, and replicas' changes compared.
 - `internal/storage/lsm/logstore_test.go`: the records of the commit log are
   read in order and once, across segments, restarts, crashes and lost indexes.
-- `cmd/cdc-kill-test` does it with real processes: it writes, kills nodes
+- `cmd/cdc-kill-test` does it with real processes: it writes to several
+  tables, truncates and drops one, kills nodes
   with SIGKILL, crashes the consumers, and checks that every acknowledged
   write has its change, that repeats are the same at the same positions, and
   that every node sends the same changes again.

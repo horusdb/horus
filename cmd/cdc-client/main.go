@@ -1,7 +1,9 @@
-// Command cdc-client prints a table's change stream (docs/cdc.md) as JSON
-// lines: a line per change, and one per copied row before them.
+// Command cdc-client prints the changes of tables (docs/cdc.md) as JSON
+// lines: a line per change, one per copied row before them, and one when a
+// table is truncated or dropped.
 //
-//	cdc-client -addrs 10.0.0.1:9142,10.0.0.2:9142 -table shop.orders -position-file orders.pos
+//	cdc-client -addrs 10.0.0.1:9142,10.0.0.2:9142 -tables shop.orders,shop.items -position-file shop.pos
+//	cdc-client -select "SELECT id, state FROM shop.orders" -select "SELECT * FROM shop.items"
 //
 // It goes on on another node when its own fails, and, with -position-file,
 // after the last change it printed when it is started again.
@@ -20,6 +22,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -35,8 +38,14 @@ import (
 
 func main() {
 	addrs := flag.String("addrs", "127.0.0.1:9142", "Comma-separated change stream addresses of nodes (their -change-stream-addr)")
-	table := flag.String("table", "", "The table, keyspace.table")
-	latest := flag.Bool("latest", false, "Begin with the changes from now on, instead of a copy of the table")
+	tables := flag.String("tables", "", "Comma-separated tables, keyspace.table, with all their columns")
+	var selects []string
+	flag.Func("select", "A table and its columns, SELECT column, ... FROM keyspace.table; may be given several times", func(s string) error {
+		selects = append(selects, s)
+		return nil
+	})
+	restart := flag.String("restart", "", "Comma-separated tables, keyspace.table, to begin again whatever the saved position has of them")
+	latest := flag.Bool("latest", false, "Begin with the changes from now on, instead of a copy of the tables")
 	ranges := flag.String("ranges", "", "Only these tokens: comma-separated first:last, both included (all if empty)")
 	positionFile := flag.String("position-file", "", "Keep the position in this file, and go on from it if it exists")
 	user := flag.String("user", "", "User name; the password is read from the CDC_PASSWORD environment variable")
@@ -46,10 +55,26 @@ func main() {
 	flag.StringVar(&files.CertFile, "tls-cert", "", "PEM certificate to present, for nodes that ask for one (-client-ca)")
 	flag.StringVar(&files.KeyFile, "tls-key", "", "Its PEM key")
 	flag.Parse()
-	ks, tb, ok := strings.Cut(*table, ".")
-	if !ok || flag.NArg() > 0 {
+	req := &changestream.StreamRequest{}
+	for _, t := range splitList(*tables) {
+		req.Tables = append(req.Tables, &changestream.TableRequest{Select: "SELECT * FROM " + t})
+	}
+	for _, s := range selects {
+		req.Tables = append(req.Tables, &changestream.TableRequest{Select: s})
+	}
+	if len(req.Tables) == 0 || flag.NArg() > 0 {
 		flag.Usage()
 		os.Exit(2)
+	}
+	for _, t := range splitList(*restart) {
+		i := slices.IndexFunc(req.Tables, func(r *changestream.TableRequest) bool {
+			f := strings.Fields(strings.TrimRight(r.Select, "; "))
+			return len(f) > 0 && f[len(f)-1] == t
+		})
+		if i < 0 {
+			log.Fatalf("-restart %s: it is not one of the tables", t)
+		}
+		req.Tables[i].Restart = true
 	}
 	creds := insecure.NewCredentials()
 	if *useTLS || files.CAFile != "" || files.CertFile != "" || files.KeyFile != "" {
@@ -59,7 +84,6 @@ func main() {
 		}
 		creds = credentials.NewTLS(conf)
 	}
-	req := &changestream.StreamRequest{Keyspace: ks, Table: tb}
 	if *latest {
 		req.Start = changestream.Start_START_LATEST
 	}
@@ -78,14 +102,16 @@ func main() {
 		Addrs: strings.Split(*addrs, ","), Dial: []grpc.DialOption{grpc.WithTransportCredentials(creds)},
 		User: *user, Password: os.Getenv("CDC_PASSWORD"), Request: req,
 		Broken: func(addr string, err error) { log.Printf("%s: %v; reconnecting", addr, err) },
-		Handle: func(sc *changestream.Schema, r *changestream.StreamResponse) error {
-			for _, ch := range r.Changes {
-				line, err := p.line(sc, ch)
+		Handle: func(r *changestream.StreamResponse) error {
+			for _, t := range r.Tables {
+				lines, err := p.lines(t)
 				if err != nil {
 					return err
 				}
-				out.Write(line)
-				out.WriteByte('\n')
+				for _, line := range lines {
+					out.Write(line)
+					out.WriteByte('\n')
+				}
 			}
 			// Printed first, then the position: a crash between the two
 			// prints changes again, and never skips one.
@@ -121,6 +147,10 @@ func tlsConfig(files *tlsfiles.Files) (*tls.Config, error) {
 		}
 	}
 	return conf, nil
+}
+
+func splitList(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' })
 }
 
 func parseRanges(s string) ([]*changestream.TokenRange, error) {
@@ -176,20 +206,49 @@ func savePosition(name string, pos []byte) error {
 	return os.Rename(f.Name(), name)
 }
 
-// printer formats changes, with the columns' types of the last schema.
-type printer struct {
+// printer formats changes, with the columns' types of the tables' last
+// schemas.
+type printer map[string]*tablePrinter
+
+type tablePrinter struct {
 	version uint64
 	types   []*types.Type
 }
 
-func (p *printer) line(sc *changestream.Schema, c *changestream.Change) ([]byte, error) {
-	if p.types == nil || p.version != sc.Version {
-		if err := p.schema(sc); err != nil {
+// lines formats what is new of a table.
+func (p printer) lines(t *changestream.TableChanges) (out [][]byte, err error) {
+	name := t.Keyspace + "." + t.Table
+	tp := p[name]
+	if tp == nil || tp.version != t.Schema.Version {
+		tp = &tablePrinter{}
+		if err := tp.schema(t.Schema); err != nil {
 			return nil, err
 		}
+		p[name] = tp
 	}
-	op := strings.ToLower(c.Operation.String())
+	for _, c := range t.Changes {
+		line, err := tp.line(name, t.Schema, c)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, line)
+	}
+	if t.Event != changestream.Event_NONE {
+		line, err := json.Marshal(struct {
+			Table string `json:"table"`
+			Op    string `json:"op"`
+		}{name, strings.ToLower(t.Event.String())})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, line)
+	}
+	return out, nil
+}
+
+func (p *tablePrinter) line(table string, sc *changestream.Schema, c *changestream.Change) ([]byte, error) {
 	return json.Marshal(struct {
+		Table     string          `json:"table"`
 		Op        string          `json:"op"`
 		Static    bool            `json:"static,omitempty"`
 		Key       json.RawMessage `json:"key"`
@@ -197,10 +256,10 @@ func (p *printer) line(sc *changestream.Schema, c *changestream.Change) ([]byte,
 		After     json.RawMessage `json:"after"`
 		Timestamp int64           `json:"timestamp"`
 		Position  string          `json:"position"`
-	}{op, c.Static, p.row(sc, c.Key), p.row(sc, c.Before), p.row(sc, c.After), c.Timestamp, hex.EncodeToString(c.Position)})
+	}{table, strings.ToLower(c.Operation.String()), c.Static, p.row(sc, c.Key), p.row(sc, c.Before), p.row(sc, c.After), c.Timestamp, hex.EncodeToString(c.Position)})
 }
 
-func (p *printer) schema(sc *changestream.Schema) error {
+func (p *tablePrinter) schema(sc *changestream.Schema) error {
 	udts := map[string]*types.Type{}
 	resolve := func(name string) (*types.Type, error) {
 		if t := udts[name]; t != nil {
@@ -230,7 +289,7 @@ func (p *printer) schema(sc *changestream.Schema) error {
 	return nil
 }
 
-func (p *printer) row(sc *changestream.Schema, r *changestream.Row) json.RawMessage {
+func (p *tablePrinter) row(sc *changestream.Schema, r *changestream.Row) json.RawMessage {
 	if r == nil {
 		return json.RawMessage("null")
 	}

@@ -15,10 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// ProtocolVersion is the version of the protocol of this package.
-const ProtocolVersion = 1
-
-// Consumer reads a table's change stream for as long as it can: when the
+// Consumer reads a change stream for as long as it can: when the
 // stream breaks (its node stops, or the network does), it goes on from the
 // last response handled on another node.
 type Consumer struct {
@@ -29,14 +26,15 @@ type Consumer struct {
 	Dial []grpc.DialOption
 	// User and Password log in, on clusters with authentication.
 	User, Password string
-	// Request is the stream: its keyspace and table, where it begins, and
-	// its ranges. Run advances its Position.
+	// Request is the stream: its tables, where it begins, and its ranges.
+	// Run advances its Position, and clears its tables' Restart once they
+	// did.
 	Request *StreamRequest
-	// Handle handles a response, whose changes schema describes. When it
-	// returns nil the changes are done with: the stream goes on from the
+	// Handle handles a response, each of whose tables has its Schema. When
+	// it returns nil the changes are done with: the stream goes on from the
 	// response's position, which it saves if the consumer is to survive its
 	// own restarts. Its error ends Run.
-	Handle func(schema *Schema, r *StreamResponse) error
+	Handle func(r *StreamResponse) error
 	// Broken, if set, is told each time the stream broke, with what the
 	// next attempt goes on after.
 	Broken func(addr string, err error)
@@ -49,8 +47,7 @@ func (e handleError) Unwrap() error { return e.error }
 
 // Run consumes the stream until ctx is done, Handle fails, or the server
 // refuses it for a reason that trying again does not change: the position
-// is too old (codes.OutOfRange) or of a table truncated since
-// (codes.FailedPrecondition), among others.
+// of a table is too old (codes.OutOfRange), among others.
 func (c *Consumer) Run(ctx context.Context) error {
 	if len(c.Addrs) == 0 {
 		return errors.New("changestream: no address")
@@ -67,7 +64,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 			return h.error
 		}
 		switch status.Code(err) {
-		case codes.InvalidArgument, codes.NotFound, codes.FailedPrecondition, codes.OutOfRange, codes.Unimplemented,
+		case codes.InvalidArgument, codes.NotFound, codes.FailedPrecondition, codes.OutOfRange,
 			codes.Unauthenticated, codes.PermissionDenied:
 			return err
 		}
@@ -127,27 +124,35 @@ func (c *Consumer) stream(ctx context.Context, addr string) (progress bool, err 
 		ctx = metadata.AppendToOutgoingContext(ctx, "authorization",
 			"Basic "+base64.StdEncoding.EncodeToString([]byte(c.User+":"+c.Password)))
 	}
-	c.Request.ProtocolVersion = ProtocolVersion
 	s, err := NewChangeStreamClient(cc).Stream(ctx, c.Request)
 	if err != nil {
 		return false, err
 	}
-	var schema *Schema
+	schemas := map[[2]string]*Schema{}
 	for {
 		r, err := s.Recv()
 		if err != nil {
 			return progress, err
 		}
-		if r.Schema != nil {
-			schema = r.Schema
+		if len(r.Position) == 0 {
+			return progress, fmt.Errorf("changestream: %s sent a response without a position", addr)
 		}
-		if schema == nil || len(r.Position) == 0 {
-			return progress, fmt.Errorf("changestream: %s sent changes without a schema or position", addr)
+		for _, t := range r.Tables {
+			name := [2]string{t.Keyspace, t.Table}
+			if t.Schema != nil {
+				schemas[name] = t.Schema
+			}
+			if t.Schema = schemas[name]; t.Schema == nil {
+				return progress, fmt.Errorf("changestream: %s sent changes of %s.%s without a schema", addr, t.Keyspace, t.Table)
+			}
 		}
-		if err := c.Handle(schema, r); err != nil {
+		if err := c.Handle(r); err != nil {
 			return progress, handleError{err}
 		}
 		c.Request.Position = r.Position
+		for _, t := range c.Request.Tables {
+			t.Restart = false
+		}
 		progress = true
 	}
 }

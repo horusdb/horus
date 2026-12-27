@@ -1,8 +1,9 @@
 // Command cdc-kill-test checks change streams (docs/cdc.md) against a real
-// cluster that keeps failing: it starts nodes on this machine, writes to a
-// table, kills nodes (SIGKILL) and starts them again, and consumes the
-// table's changes meanwhile, with consumers that crash too and go on from
-// the position they saved last.
+// cluster that keeps failing: it starts nodes on this machine, writes to
+// tables, kills nodes (SIGKILL) and starts them again, truncates a table or
+// drops and creates it now and then, and consumes the tables' changes in one
+// stream meanwhile, with consumers that crash too and go on from the position
+// they saved last.
 //
 //	go build -o /tmp/horus ./cmd/horus
 //	go run ./cmd/cdc-kill-test -server /tmp/horus -duration 1m
@@ -49,6 +50,7 @@ type config struct {
 	dir      string
 	nodes    int
 	writers  int
+	tables   int
 	duration time.Duration
 }
 
@@ -58,9 +60,10 @@ func main() {
 	flag.StringVar(&cfg.dir, "dir", "", "Directory of the nodes' data and logs, kept afterwards (a temporary one, removed on success, if empty)")
 	flag.IntVar(&cfg.nodes, "nodes", 3, "Nodes")
 	flag.IntVar(&cfg.writers, "writers", 8, "Concurrent writers")
+	flag.IntVar(&cfg.tables, "tables", 4, "Tables")
 	flag.DurationVar(&cfg.duration, "duration", time.Minute, "How long to write and kill nodes")
 	flag.Parse()
-	if cfg.server == "" || cfg.nodes < 3 || flag.NArg() > 0 {
+	if cfg.server == "" || cfg.nodes < 3 || cfg.tables < 2 || flag.NArg() > 0 {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -206,18 +209,19 @@ func run(ctx context.Context, cfg config, logf func(string, ...any)) error {
 		}
 	}()
 	first := nodes[0].session
-	for _, q := range []string{
-		`CREATE KEYSPACE cdc WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}`,
-		`CREATE TABLE cdc.t (p int, c int, v bigint, PRIMARY KEY (p, c)) WITH transactional_mode = 'full' AND cdc = true`,
-	} {
+	schema := []string{`CREATE KEYSPACE cdc WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}`}
+	for i := range cfg.tables {
+		schema = append(schema, createTable(i))
+	}
+	for _, q := range schema {
 		if err := first.Query(q).Exec(); err != nil {
 			return fmt.Errorf("%s: %w", q, err)
 		}
 	}
-	w := &writers{nodes: nodes, stop: make(chan struct{})}
+	w := &writers{nodes: nodes, tables: cfg.tables, stop: make(chan struct{})}
 	// Rows from before the streams, for the copy.
 	for i := range 2000 {
-		if err := first.Query(`INSERT INTO cdc.t (p, c, v) VALUES (?, ?, ?)`, 1000+i%100, i, w.value()).Exec(); err != nil {
+		if err := first.Query(fmt.Sprintf(`INSERT INTO cdc.t%d (p, c, v) VALUES (?, ?, ?)`, i%cfg.tables), 1000+i%100, i, w.value()).Exec(); err != nil {
 			return fmt.Errorf("the first rows: %w", err)
 		}
 	}
@@ -225,8 +229,8 @@ func run(ctx context.Context, cfg config, logf func(string, ...any)) error {
 
 	// Two consumers: one of the changes from now on, which must get each of
 	// them, and one that copies the table while it changes.
-	changes := newFollower("changes", streams, changestream.Start_START_LATEST)
-	copies := newFollower("copy", streams, changestream.Start_START_COPY)
+	changes := newFollower("changes", cfg.tables, streams, changestream.Start_START_LATEST)
+	copies := newFollower("copy", cfg.tables, streams, changestream.Start_START_COPY)
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer cancel()
@@ -266,6 +270,19 @@ func run(ctx context.Context, cfg config, logf func(string, ...any)) error {
 		if err := n.connect(ctx); err != nil {
 			return err
 		}
+		// The last table starts over, in turn by TRUNCATE and by DROP.
+		if kills%3 == 1 {
+			again := []string{fmt.Sprintf(`TRUNCATE cdc.t%d`, cfg.tables-1)}
+			if kills%2 == 0 {
+				again = []string{fmt.Sprintf(`DROP TABLE IF EXISTS cdc.t%d`, cfg.tables-1), createTable(cfg.tables - 1)}
+			}
+			for _, q := range again {
+				if err := retry(ctx, n.session, q); err != nil {
+					return err
+				}
+			}
+			logf("%s", again[0])
+		}
 		for _, f := range []*follower{changes, copies} {
 			if err := f.problem(); err != nil {
 				return err
@@ -277,14 +294,16 @@ func run(ctx context.Context, cfg config, logf func(string, ...any)) error {
 	logf("%d kills, %d writes acknowledged, %d failed", kills, len(acked), w.failed)
 
 	want := map[row]int64{}
-	iter := nodes[0].session.Query(`SELECT p, c, v FROM cdc.t`).Iter()
-	var r row
-	var v int64
-	for iter.Scan(&r.p, &r.c, &v) {
-		want[r] = v
-	}
-	if err := iter.Close(); err != nil {
-		return err
+	for i := range cfg.tables {
+		iter := nodes[0].session.Query(fmt.Sprintf(`SELECT p, c, v FROM cdc.t%d`, i)).Iter()
+		r := row{table: i}
+		var v int64
+		for iter.Scan(&r.p, &r.c, &v) {
+			want[r] = v
+		}
+		if err := iter.Close(); err != nil {
+			return err
+		}
 	}
 	// The consumer of the changes does not know the rows from before.
 	wantChanges := maps.Clone(want)
@@ -298,13 +317,16 @@ func run(ctx context.Context, cfg config, logf func(string, ...any)) error {
 	if missing := changes.missing(acked); len(missing) > 0 {
 		return fmt.Errorf("%d of %d acknowledged writes have no change, such as %v", len(missing), len(acked), missing[:min(len(missing), 5)])
 	}
+	if changes.events == 0 && kills > 1 {
+		return errors.New("the stream had no TRUNCATED or DROPPED")
+	}
 	if changes.repeats == 0 || changes.restarts == 0 {
 		return errors.New("nothing was sent again: run it for longer")
 	}
 	// Every node has every change at its position: all of it again, from
 	// each of them.
 	for _, n := range nodes {
-		again := newFollower("again", []string{n.stream}, changestream.Start_START_LATEST)
+		again := newFollower("again", cfg.tables, []string{n.stream}, changestream.Start_START_LATEST)
 		again.position, again.steady = changes.begin, true
 		actx, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
@@ -339,7 +361,31 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-type row struct{ p, c int32 }
+func createTable(i int) string {
+	return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS cdc.t%d (p int, c int, v bigint, PRIMARY KEY (p, c)) WITH transactional_mode = 'full' AND cdc = true`, i)
+}
+
+// retry runs a definition statement until it is done: a node may be too new
+// among the others for the first try.
+func retry(ctx context.Context, s *gocql.Session, q string) error {
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		err := s.Query(q).Exec()
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s: %w", q, err)
+		}
+		if err := sleep(ctx, 200*time.Millisecond); err != nil {
+			return err
+		}
+	}
+}
+
+type row struct {
+	table int
+	p, c  int32
+}
 
 // write is an acknowledged write.
 type write struct {
@@ -349,9 +395,10 @@ type write struct {
 
 // writers write rows of random keys, each value once.
 type writers struct {
-	nodes []*node
-	stop  chan struct{}
-	wg    sync.WaitGroup
+	nodes  []*node
+	tables int
+	stop   chan struct{}
+	wg     sync.WaitGroup
 
 	mu     sync.Mutex
 	last   int64
@@ -382,17 +429,17 @@ func (w *writers) start(n int) {
 					return
 				default:
 				}
-				wr := write{row{rand.Int32N(100), rand.Int32N(5)}, w.value()}
+				wr := write{row{rand.IntN(w.tables), rand.Int32N(100), rand.Int32N(5)}, w.value()}
 				var err error
 				insert := false
 				switch rand.IntN(10) {
 				case 0:
-					err = nd.session.Query(`DELETE FROM cdc.t WHERE p = ? AND c = ?`, wr.p, wr.c).Exec()
+					err = nd.session.Query(fmt.Sprintf(`DELETE FROM cdc.t%d WHERE p = ? AND c = ?`, wr.table), wr.p, wr.c).Exec()
 				case 1:
-					err = nd.session.Query(`DELETE FROM cdc.t WHERE p = ?`, wr.p).Exec()
+					err = nd.session.Query(fmt.Sprintf(`DELETE FROM cdc.t%d WHERE p = ?`, wr.table), wr.p).Exec()
 				default:
 					insert = true
-					err = nd.session.Query(`INSERT INTO cdc.t (p, c, v) VALUES (?, ?, ?)`, wr.p, wr.c, wr.v).Exec()
+					err = nd.session.Query(fmt.Sprintf(`INSERT INTO cdc.t%d (p, c, v) VALUES (?, ?, ?)`, wr.table), wr.p, wr.c, wr.v).Exec()
 				}
 				w.mu.Lock()
 				switch {
@@ -422,6 +469,7 @@ func (w *writers) halt() []write {
 // a position it saved a while before.
 type follower struct {
 	name    string
+	tables  []*changestream.TableRequest
 	addrs   []string
 	start   changestream.Start
 	steady  bool // never crashes
@@ -441,18 +489,23 @@ type follower struct {
 	restarts int
 	breaks   int
 	copies   int
+	events   int // tables truncated or dropped
 	err      error
 }
 
-func newFollower(name string, addrs []string, start changestream.Start) *follower {
-	return &follower{name: name, addrs: addrs, start: start, started: make(chan struct{}), rows: map[row]int64{}, at: map[row]int64{},
+func newFollower(name string, tables int, addrs []string, start changestream.Start) *follower {
+	var selects []*changestream.TableRequest
+	for i := range tables {
+		selects = append(selects, &changestream.TableRequest{Select: fmt.Sprintf("SELECT * FROM cdc.t%d", i)})
+	}
+	return &follower{name: name, tables: selects, addrs: addrs, start: start, started: make(chan struct{}), rows: map[row]int64{}, at: map[row]int64{},
 		last: map[row]string{}, seen: map[string]string{}, values: map[write]bool{}}
 }
 
 func (f *follower) String() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return fmt.Sprintf("%s: %d changes, %d copied, %d again (%d consumer crashes, %d broken streams)", f.name, len(f.seen), f.copies, f.repeats, f.restarts, f.breaks)
+	return fmt.Sprintf("%s: %d changes, %d copied, %d again, %d tables truncated or dropped (%d consumer crashes, %d broken streams)", f.name, len(f.seen), f.copies, f.repeats, f.events, f.restarts, f.breaks)
 }
 
 func (f *follower) problem() error {
@@ -472,13 +525,13 @@ func (f *follower) run(ctx context.Context) {
 		save := time.Now()
 		c := &changestream.Consumer{
 			Addrs: f.addrs, Dial: []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
-			Request: &changestream.StreamRequest{Keyspace: "cdc", Table: "t", Start: f.start, Position: f.position},
+			Request: &changestream.StreamRequest{Tables: f.tables, Start: f.start, Position: f.position},
 			Broken: func(string, error) {
 				f.mu.Lock()
 				f.breaks++
 				f.mu.Unlock()
 			},
-			Handle: func(sc *changestream.Schema, r *changestream.StreamResponse) error {
+			Handle: func(r *changestream.StreamResponse) error {
 				f.mu.Lock()
 				defer f.mu.Unlock()
 				if err := f.handle(r); err != nil {
@@ -525,8 +578,27 @@ func decode(r *changestream.Row) (k row, v int64) {
 }
 
 func (f *follower) handle(r *changestream.StreamResponse) error {
-	for _, c := range r.Changes {
+	for _, t := range r.Tables {
+		var table int
+		if _, err := fmt.Sscanf(t.Table, "t%d", &table); err != nil {
+			return err
+		}
+		if err := f.changes(table, t.Changes); err != nil {
+			return err
+		}
+		if t.Event != changestream.Event_NONE {
+			f.events++
+			maps.DeleteFunc(f.rows, func(k row, _ int64) bool { return k.table == table })
+		}
+	}
+	f.copied = !r.Copying
+	return nil
+}
+
+func (f *follower) changes(table int, changes []*changestream.Change) error {
+	for _, c := range changes {
 		k, _ := decode(c.Key)
+		k.table = table
 		_, before := decode(c.Before)
 		_, after := decode(c.After)
 		if c.After != nil {
@@ -535,7 +607,7 @@ func (f *follower) handle(r *changestream.StreamResponse) error {
 		if c.Operation == changestream.Operation_COPY {
 			f.copies++
 		} else {
-			pos, text := string(c.Position), fmt.Sprintf("%s of %v: %d -> %d at %d", c.Operation, k, before, after, c.Timestamp)
+			pos, text := fmt.Sprint(table, " ")+string(c.Position), fmt.Sprintf("%s of %v: %d -> %d at %d", c.Operation, k, before, after, c.Timestamp)
 			if old, ok := f.seen[pos]; ok {
 				f.repeats++
 				if old != text {
@@ -560,7 +632,6 @@ func (f *follower) handle(r *changestream.StreamResponse) error {
 			f.rows[k] = after
 		}
 	}
-	f.copied = !r.Copying
 	return nil
 }
 

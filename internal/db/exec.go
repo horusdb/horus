@@ -2,6 +2,7 @@ package db
 
 import (
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -239,6 +240,9 @@ type RequestOptions struct {
 	SerialConsistency primitive.ConsistencyLevel
 	// local restricts the statement's reads to this node.
 	local bool
+	// replacedTries is how many times the statement ran already and found
+	// its table replaced (errTableReplaced).
+	replacedTries int
 }
 
 // OptionsOf converts protocol query options.
@@ -327,6 +331,15 @@ func (d *DB) execute(p *Prepared, st *prepState, o *RequestOptions) message.Mess
 	}
 	e.src = &stmtSource{Query: p.Query, Keyspace: p.Keyspace}
 	res, err := st.stmt.execute(e)
+	if errors.Is(err, errTableReplaced) && o.replacedTries < cdcTries {
+		// It wrote nothing: again, with the table there is now.
+		again := *o
+		again.replacedTries++
+		if st, err = d.current(p); err != nil {
+			return ErrorMessage(err)
+		}
+		return d.execute(p, st, &again)
+	}
 	if err != nil {
 		return ErrorMessage(err)
 	}
@@ -404,17 +417,22 @@ func (d *DB) executeBatch(typ primitive.BatchType, children []BatchChild, o *Req
 		child.src = &stmtSource{Query: c.Prepared.Query, Keyspace: c.Prepared.Keyspace}
 		mods = append(mods, boundModification{m: m, e: &child})
 	}
+	var res message.Message = &message.VoidResult{}
+	var err error
 	if conditional {
-		res, err := d.executeCAS(mods, ctx)
-		if err != nil {
-			return ErrorMessage(err)
-		}
-		return res
+		res, err = d.executeCAS(mods, ctx)
+	} else {
+		err = d.applyModifications(mods, ctx)
 	}
-	if err := d.applyModifications(mods, ctx); err != nil {
+	if errors.Is(err, errTableReplaced) && o.replacedTries < cdcTries {
+		again := *o
+		again.replacedTries++
+		return d.executeBatch(typ, children, &again)
+	}
+	if err != nil {
 		return ErrorMessage(err)
 	}
-	return &message.VoidResult{}
+	return res
 }
 
 type useStmt struct{ keyspace string }

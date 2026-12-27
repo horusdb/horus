@@ -149,6 +149,7 @@ func (s *ddlStmt) plan(e *execCtx, next *Schema) (res message.Message, changed b
 			if err := cdcReplicationConflict(k); err != nil {
 				return nil, false, err
 			}
+			next.forgetStoppedLogs(st.Keyspace)
 			if err := replicationChangeConflict(next, st.Keyspace); err != nil {
 				return nil, false, err
 			}
@@ -170,6 +171,9 @@ func (s *ddlStmt) plan(e *execCtx, next *Schema) (res message.Message, changed b
 		}
 		if k.virtual {
 			return nil, false, unauthorizedf("%s keyspace is not user-modifiable", st.Keyspace)
+		}
+		for _, t := range k.Tables {
+			next.endLog(t, logDropped, e.d.opts.Now())
 		}
 		delete(next.Keyspaces, st.Keyspace)
 		res = schemaChange(primitive.SchemaChangeTypeDropped, st.Keyspace, "")
@@ -235,6 +239,7 @@ func (s *ddlStmt) plan(e *execCtx, next *Schema) (res message.Message, changed b
 		if t.virtual != nil {
 			return nil, false, unauthorizedf("%s keyspace is not user-modifiable", ksName)
 		}
+		next.endLog(t, logDropped, e.d.opts.Now())
 		delete(next.Keyspaces[ksName].Tables, st.Table)
 		res = schemaChange(primitive.SchemaChangeTypeDropped, ksName, st.Table)
 	case *cql.Truncate:
@@ -250,7 +255,9 @@ func (s *ddlStmt) plan(e *execCtx, next *Schema) (res message.Message, changed b
 		nt := *t
 		nt.Storage = next.newStorageID()
 		if nt.CDCLog != 0 {
+			next.endLog(t, logTruncated, e.d.opts.Now())
 			nt.CDCLog = next.newStorageID()
+			nt.CDCStart = next.cdcStart(e.d.opts.Now(), true)
 		}
 		nt.index()
 		next.Keyspaces[ksName].Tables[st.Table] = &nt

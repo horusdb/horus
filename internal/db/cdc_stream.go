@@ -28,11 +28,12 @@ import (
 // (accord.Node.Watermark), per range of the ring: while someone reads a
 // table's changes, it takes one soon after a change applies here, and one
 // every so often when none does, which moves idle ranges' positions on. The
+// tables read share them (cdcHub). The
 // node's waiters are woken by them, so that a change goes out as it becomes
 // safe to: nothing scans the log for changes on a timer.
 
 const (
-	// cdcMinInterval is the least time between a table's watermarks: the
+	// cdcMinInterval is the least time between a node's watermarks: the
 	// changes applied meanwhile share the next.
 	cdcMinInterval = 20 * time.Millisecond
 	// cdcIdle is how long after its last reader a range has watermarks.
@@ -47,23 +48,19 @@ type tokens struct{ Lo, Hi int64 }
 
 func (r tokens) contains(t int64) bool { return r.Lo <= t && t <= r.Hi }
 
-// cdcHub holds the watermarks of the tables whose changes are read here.
+// cdcHub takes the watermarks of the ranges whose changes are read here, of
+// all tables together: those that are due share one (accord.Node.Watermark),
+// so that many tables cost about what one does. Its loop runs while there are
+// some.
 type cdcHub struct {
 	p *proxy
 
-	mu      sync.Mutex
-	stopped bool
-	tables  map[lsm.TableID]*cdcTable
-}
-
-// cdcTable is a table's watermarks, by range of the ring, and what wakes
-// those who wait for them. Its loop runs while they are used.
-type cdcTable struct {
-	hub     *cdcHub
-	storage lsm.TableID
-	ranges  map[tokens]*cdcRange
+	mu               sync.Mutex
+	stopped, running bool
+	// tables are the ranges of the ring, by the tables' storage.
+	tables map[lsm.TableID]map[tokens]*cdcRange
 	// wake tells the loop there is something to do; changed is closed, and
-	// replaced, whenever a watermark moves.
+	// replaced, whenever watermarks move.
 	wake    chan struct{}
 	changed chan struct{}
 }
@@ -80,15 +77,28 @@ type cdcRange struct {
 	dirty, busy bool
 }
 
-func newCDCHub(p *proxy) *cdcHub {
-	return &cdcHub{p: p, tables: map[lsm.TableID]*cdcTable{}}
+// hubRange is a range of a table.
+type hubRange struct {
+	storage lsm.TableID
+	tokens  tokens
 }
 
-// stop has no more loops start.
+func newCDCHub(p *proxy) *cdcHub {
+	return &cdcHub{p: p, tables: map[lsm.TableID]map[tokens]*cdcRange{}, wake: make(chan struct{}, 1), changed: make(chan struct{})}
+}
+
+// stop has the loop not start any more.
 func (h *cdcHub) stop() {
 	h.mu.Lock()
 	h.stopped = true
 	h.mu.Unlock()
+}
+
+func (h *cdcHub) kick() {
+	select {
+	case h.wake <- struct{}{}:
+	default:
+	}
 }
 
 // applied notes that a transaction's changes to a partition are in the log.
@@ -99,58 +109,68 @@ func (h *cdcHub) applied(k accord.Key) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	t := h.tables[id]
-	if t == nil {
-		return
-	}
-	for r, st := range t.ranges {
+	for r, st := range h.tables[id] {
 		if r.contains(k.Token) {
 			st.dirty = true
-			t.kick()
+			h.kick()
 		}
 	}
 }
 
-func (t *cdcTable) kick() {
-	select {
-	case t.wake <- struct{}{}:
-	default:
+// ended has the ended logs that are read find out soon that they are at
+// their end, which takes a watermark of the epoch that ended them.
+func (h *cdcHub) ended(s *Schema) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, ranges := range h.tables {
+		l := s.endedBy[id]
+		if l == nil {
+			continue
+		}
+		for _, st := range ranges {
+			if st.at.Epoch < l.end {
+				st.dirty = true
+				h.kick()
+			}
+		}
 	}
 }
 
 // watermarks returns the watermark of each range (zero: none yet), keeping
-// them moving, and a channel closed when one of the table's moves.
-func (h *cdcHub) watermarks(storage lsm.TableID, ranges []tokens) ([]accord.Timestamp, <-chan struct{}) {
+// them moving, and a channel closed when some move.
+func (h *cdcHub) watermarks(ranges []hubRange) ([]accord.Timestamp, <-chan struct{}) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	t := h.tables[storage]
-	if t == nil && h.stopped {
-		return make([]accord.Timestamp, len(ranges)), nil
-	}
-	if t == nil {
-		t = &cdcTable{hub: h, storage: storage, ranges: map[tokens]*cdcRange{}, wake: make(chan struct{}, 1), changed: make(chan struct{})}
-		h.tables[storage] = t
-		h.p.wg.Add(1)
-		go t.run()
-	}
 	out := make([]accord.Timestamp, len(ranges))
+	if h.stopped {
+		return out, nil
+	}
+	if !h.running && len(ranges) > 0 {
+		h.running = true
+		h.p.wg.Add(1)
+		go h.run()
+	}
 	now := time.Now()
 	for i, r := range ranges {
-		st := t.ranges[r]
+		t := h.tables[r.storage]
+		if t == nil {
+			t = map[tokens]*cdcRange{}
+			h.tables[r.storage] = t
+		}
+		st := t[r.tokens]
 		if st == nil {
 			st = &cdcRange{dirty: true}
-			t.ranges[r] = st
-			t.kick()
+			t[r.tokens] = st
+			h.kick()
 		}
 		st.used = now
 		out[i] = st.at
 	}
-	return out, t.changed
+	return out, h.changed
 }
 
-// run takes the table's watermarks until nobody reads its changes any more.
-func (t *cdcTable) run() {
-	h := t.hub
+// run takes the watermarks until nobody reads changes any more.
+func (h *cdcHub) run() {
 	defer h.p.wg.Done()
 	heartbeat := h.p.opts.CDCHeartbeat
 	tick := time.NewTicker(max(heartbeat/4, time.Millisecond))
@@ -159,26 +179,31 @@ func (t *cdcTable) run() {
 		select {
 		case <-h.p.stopCh:
 			return
-		case <-t.wake:
+		case <-h.wake:
 		case <-tick.C:
 		}
 		now := time.Now()
-		var due []tokens
+		var due []hubRange
 		var since []accord.Timestamp
 		h.mu.Lock()
-		for r, st := range t.ranges {
-			switch {
-			case st.busy:
-			case now.Sub(st.used) > cdcIdle:
-				delete(t.ranges, r)
-			case st.failed && now.Sub(st.tried) < heartbeat/2:
-			case st.dirty || now.Sub(st.taken) >= heartbeat:
-				st.dirty, st.busy, st.tried = false, true, now
-				due, since = append(due, r), append(since, st.at)
+		for id, t := range h.tables {
+			for r, st := range t {
+				switch {
+				case st.busy:
+				case now.Sub(st.used) > cdcIdle:
+					delete(t, r)
+				case st.failed && now.Sub(st.tried) < heartbeat/2:
+				case st.dirty || now.Sub(st.taken) >= heartbeat:
+					st.dirty, st.busy, st.tried = false, true, now
+					due, since = append(due, hubRange{id, r}), append(since, st.at)
+				}
+			}
+			if len(t) == 0 {
+				delete(h.tables, id)
 			}
 		}
-		if len(t.ranges) == 0 {
-			delete(h.tables, t.storage)
+		if len(h.tables) == 0 {
+			h.running = false
 			h.mu.Unlock()
 			return
 		}
@@ -189,7 +214,7 @@ func (t *cdcTable) run() {
 		h.p.wg.Add(1)
 		go func() {
 			defer h.p.wg.Done()
-			t.take(due, since)
+			h.take(due, since)
 		}()
 		select {
 		case <-h.p.stopCh:
@@ -202,8 +227,8 @@ func (t *cdcTable) run() {
 // take takes a watermark over ranges. Each range's moves once the
 // transactions below it on that range have applied here, whatever holds up
 // the others'.
-func (t *cdcTable) take(ranges []tokens, since []accord.Timestamp) {
-	p := t.hub.p
+func (h *cdcHub) take(ranges []hubRange, since []accord.Timestamp) {
+	p := h.p
 	ctx, cancel := context.WithTimeout(context.Background(), cdcWatermarkTimeout)
 	defer cancel()
 	go func() {
@@ -220,68 +245,87 @@ func (t *cdcTable) take(ranges []tokens, since []accord.Timestamp) {
 	case <-time.After(p.opts.CDCDelay):
 	case <-ctx.Done():
 	}
-	prefix := accordPrefix(t.storage)
 	rs := make([]accord.Range, len(ranges))
 	for i, r := range ranges {
-		rs[i] = accord.Range{Prefix: prefix, Lo: r.Lo, Hi: r.Hi}
+		rs[i] = accord.Range{Prefix: accordPrefix(r.storage), Lo: r.tokens.Lo, Hi: r.tokens.Hi}
 	}
-	wait, err := p.accord.Watermark(ctx, at, rs, since)
+	ready, wait, err := p.accord.Watermark(ctx, at, rs, since)
+	if err != nil {
+		h.done(ranges, at, err)
+		return
+	}
+	// Most have nothing to wait for: they move together, which wakes the
+	// readers once.
+	now := make([]hubRange, len(ready))
+	for n, i := range ready {
+		now[n] = ranges[i]
+	}
+	if len(now) > 0 {
+		h.done(now, at, nil)
+	}
 	var wg sync.WaitGroup
 	for i, r := range ranges {
+		if _, ok := slices.BinarySearch(ready, i); ok {
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := err
-			if err == nil {
-				err = wait(ctx, i)
-			}
-			t.done(r, at, err)
+			h.done([]hubRange{r}, at, wait(ctx, i))
 		}()
 	}
 	wg.Wait()
 }
 
-func (t *cdcTable) done(r tokens, at accord.Timestamp, err error) {
-	h := t.hub
-	// (Read outside the lock: a node that lost the range meanwhile may not
+func (h *cdcHub) done(ranges []hubRange, at accord.Timestamp, err error) {
+	// (Read outside the lock: a node that lost a range meanwhile may not
 	// have been sent all its transactions.)
-	owner := h.p.replicates(t.storage, r)
+	owner := make([]bool, len(ranges))
+	for i, r := range ranges {
+		owner[i] = h.p.replicates(r.storage, r.tokens)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	st := t.ranges[r]
-	if st == nil {
-		return
+	moved := false
+	for i, r := range ranges {
+		st := h.tables[r.storage][r.tokens]
+		if st == nil {
+			continue
+		}
+		if !owner[i] {
+			delete(h.tables[r.storage], r.tokens)
+			moved = true // its readers find out
+			continue
+		}
+		st.busy, st.failed = false, err != nil
+		if err != nil {
+			st.dirty = true
+			continue
+		}
+		if st.at.Less(at) {
+			st.at, st.taken = at, time.Now()
+		}
+		moved = true
+		if st.dirty {
+			h.kick()
+		}
 	}
-	if !owner {
-		delete(t.ranges, r)
-		return
-	}
-	st.busy, st.failed = false, err != nil
-	if err != nil {
-		st.dirty = true
-		return
-	}
-	if st.at.Less(at) {
-		st.at, st.taken = at, time.Now()
-	}
-	close(t.changed)
-	t.changed = make(chan struct{})
-	if st.dirty {
-		t.kick()
+	if moved {
+		close(h.changed)
+		h.changed = make(chan struct{})
 	}
 }
 
 // replicates reports whether this node is a read replica of all of a range
 // of a table.
 func (p *proxy) replicates(storage lsm.TableID, r tokens) bool {
-	s := p.d.schema.Load()
-	t := s.byStorage[storage]
-	if t == nil || s.Keyspaces[t.Keyspace] == nil {
+	repl := p.d.schema.Load().replicationOf(storage)
+	if repl == nil {
 		return false
 	}
 	ring := p.ring.Load()
 	for _, seg := range segmentsOf(ring, r) {
-		if !slices.ContainsFunc(ring.Replicas(s.Keyspaces[t.Keyspace].Replication, seg.Hi), func(n *cluster.Node) bool { return n.HostID == p.d.local.HostID }) {
+		if !slices.ContainsFunc(ring.Replicas(repl, seg.Hi), func(n *cluster.Node) bool { return n.HostID == p.d.local.HostID }) {
 			return false
 		}
 	}
@@ -323,21 +367,31 @@ func ringRanges(ring *cluster.Ring, r tokens) []tokens {
 
 // cdcRequest is a VerbCDC request.
 type cdcRequest struct {
-	// Op: "poll" waits for changes, "copy" reads a page of rows (both of a
-	// read replica); "page" reads a page of the log itself, and "fetch" has
-	// the receiver copy the log of ranges it takes over from node From.
+	// Op: "poll" waits for changes of tables, "copy" reads a page of a
+	// table's rows (both of a read replica); "page" reads a page of a log
+	// itself, and "fetch" has the receiver copy the log of ranges it takes
+	// over from node From.
 	Op string
-	// Storage and Log are the table's rows and its CDC log; Epoch is the
-	// metadata's at the requester.
-	Storage, Log lsm.TableID
-	Epoch        int64
-	Segments     []cdcSegment
-	MaxBytes     int
-	// Wait is how long a poll may wait for changes.
-	Wait time.Duration
+	// Tables are one, but for a poll. Epoch is the metadata's at the
+	// requester.
+	Tables   []cdcTableRequest
+	Epoch    int64
+	MaxBytes int
+	// Wait is how long a poll may wait for changes, and First the table it
+	// reads first: when the others have more than MaxBytes, it is another
+	// one's turn.
+	Wait  time.Duration
+	First int
 	// After is where a page starts.
 	After []byte
 	From  string
+}
+
+// cdcTableRequest is what is asked of a table.
+type cdcTableRequest struct {
+	// Storage and Log are the table's rows and its CDC log.
+	Storage, Log lsm.TableID
+	Segments     []cdcSegment
 }
 
 // cdcSegment is a token range and how far it was read.
@@ -350,24 +404,33 @@ type cdcSegment struct {
 type cdcRecord struct{ Key, Value []byte }
 
 type cdcReply struct {
-	// Failure, if set, is why the request cannot be served.
+	// Failure, if set, is why the request cannot be served, and Log the
+	// table's it is about, if of one.
 	Failure string
+	Log     lsm.TableID
 	// Epoch is the metadata's at the node.
-	Epoch   int64
+	Epoch  int64
+	Tables []cdcTableReply // as requested
+	// First is the table the next poll should begin with.
+	First int
+	// Next is where the next page starts, empty after the last.
+	Next []byte
+}
+
+type cdcTableReply struct {
 	Records []cdcRecord
 	// Cursors are the segments' after these records.
 	Cursors [][]byte
-	// Next is where the next page starts, empty after the last.
-	Next []byte
 }
 
 // cdcFailure values.
 const (
 	// cdcNotReplica: ask another node.
 	cdcNotReplica = "not a replica"
-	// cdcGone: the log was dropped (cdc turned off, table truncated or
-	// dropped).
+	// cdcGone: the log ended so long ago that it was forgotten.
 	cdcGone = "gone"
+	// cdcEnded: the log ended, and the rows to copy went with it.
+	cdcEnded = "ended"
 	// cdcTooOld: changes after a cursor may have expired.
 	cdcTooOld = "too old"
 )
@@ -409,9 +472,10 @@ func (p *proxy) handleCDC(ctx context.Context, from string, payload []byte) ([]b
 	}
 	var rep *cdcReply
 	var err error
-	if p.d.schema.Load().byCDC[r.Log] == nil {
-		rep = &cdcReply{Failure: cdcGone}
-	} else {
+	if len(r.Tables) == 0 || r.Op != "poll" && len(r.Tables) != 1 {
+		return nil, fmt.Errorf("db: change stream request %q of %d tables", r.Op, len(r.Tables))
+	}
+	if rep = p.cdcMissing(r); rep == nil {
 		switch r.Op {
 		case "poll":
 			rep, err = p.cdcPoll(ctx, r)
@@ -420,19 +484,30 @@ func (p *proxy) handleCDC(ctx context.Context, from string, payload []byte) ([]b
 		case "page":
 			rep, err = p.cdcPage(r)
 		case "fetch":
-			rep, err = &cdcReply{}, p.fetchCDCLog(ctx, r.From, r.Log, r.ranges())
+			rep, err = &cdcReply{}, p.fetchCDCLog(ctx, r.From, r.Tables[0].Log, r.Tables[0].ranges())
 		default:
 			err = fmt.Errorf("db: unknown change stream request %q", r.Op)
 		}
 	}
 	if err != nil {
-		if p.d.schema.Load().byCDC[r.Log] != nil {
+		if rep = p.cdcMissing(r); rep == nil { // forgotten meanwhile?
 			return nil, err
 		}
-		rep = &cdcReply{Failure: cdcGone} // dropped meanwhile
 	}
 	rep.Epoch = p.d.schema.Load().Epoch
 	return encodeGob(rep)
+}
+
+// cdcMissing is the answer to a request of a log there is not (any more);
+// nil if all are there.
+func (p *proxy) cdcMissing(r *cdcRequest) *cdcReply {
+	s := p.d.schema.Load()
+	for _, t := range r.Tables {
+		if s.byCDC[t.Log] == nil {
+			return &cdcReply{Failure: cdcGone, Log: t.Log}
+		}
+	}
+	return nil
 }
 
 // pause waits d, unless ctx ends or the node stops.
@@ -448,7 +523,7 @@ func (p *proxy) pause(ctx context.Context, d time.Duration) bool {
 	return false
 }
 
-func (r *cdcRequest) ranges() []tokens {
+func (r *cdcTableRequest) ranges() []tokens {
 	out := make([]tokens, len(r.Segments))
 	for i, s := range r.Segments {
 		out[i] = s.Range
@@ -456,70 +531,125 @@ func (r *cdcRequest) ranges() []tokens {
 	return out
 }
 
-// safeTo returns the position up to which each segment's changes may be
-// sent (nil: not known yet), or false if this node is not a read replica of
-// them all, and a channel closed when that changes.
-func (p *proxy) safeTo(r *cdcRequest) ([][]byte, <-chan struct{}, bool) {
-	ring := p.ring.Load()
-	var all []tokens
-	parts := make([]int, len(r.Segments))
-	for i, s := range r.Segments {
-		rs := ringRanges(ring, s.Range)
-		parts[i] = len(rs)
-		all = append(all, rs...)
-	}
-	for _, rg := range all {
-		if !p.replicates(r.Storage, rg) {
-			return nil, nil, false
-		}
-	}
-	at, changed := p.cdc.watermarks(r.Storage, all)
-	out := make([][]byte, len(r.Segments))
-	for i, n := range parts {
-		low := at[0]
-		for _, a := range at[:n] {
-			if a.Less(low) {
-				low = a
+// cdcSafety finds how far the changes of a request's segments may be sent.
+type cdcSafety struct {
+	p *proxy
+	r *cdcRequest
+	// ranges are the ranges of the ring the segments lie in, parts how many
+	// each has, and replica whether this node is a read replica of them all,
+	// with the ring and metadata these are of.
+	ring    *cluster.Ring
+	schema  *Schema
+	ranges  []hubRange
+	parts   []int
+	replica bool
+}
+
+// to returns the position up to which the changes of each table's segments
+// may be sent (nil: not known yet), or false if this node is not a read
+// replica of them all, and a channel closed when that changes.
+func (c *cdcSafety) to() ([][][]byte, <-chan struct{}, bool) {
+	p := c.p
+	if ring, schema := p.ring.Load(), p.d.schema.Load(); ring != c.ring || schema != c.schema {
+		c.ring, c.schema, c.ranges, c.parts, c.replica = ring, schema, nil, nil, true
+		for _, t := range c.r.Tables {
+			for _, s := range t.Segments {
+				rs := ringRanges(ring, s.Range)
+				c.parts = append(c.parts, len(rs))
+				for _, r := range rs {
+					c.ranges = append(c.ranges, hubRange{t.Storage, r})
+					c.replica = c.replica && p.replicates(t.Storage, r)
+				}
 			}
 		}
-		at = at[n:]
-		if !low.IsZero() {
-			out[i] = cdcPosition(low)
+	}
+	if !c.replica {
+		return nil, nil, false
+	}
+	at, changed := p.cdc.watermarks(c.ranges)
+	out := make([][][]byte, len(c.r.Tables))
+	n := 0
+	var last accord.Timestamp
+	var position []byte // of last: the segments mostly have the same
+	for i, t := range c.r.Tables {
+		out[i] = make([][]byte, len(t.Segments))
+		for j := range t.Segments {
+			low := at[0]
+			for _, a := range at[:c.parts[n]] {
+				if a.Less(low) {
+					low = a
+				}
+			}
+			at = at[c.parts[n]:]
+			n++
+			if low.IsZero() {
+				continue
+			}
+			if position == nil || low != last {
+				last, position = low, cdcPosition(low)
+			}
+			out[i][j] = position
 		}
 	}
 	return out, changed, true
 }
 
 // cdcPoll answers with the changes of the segments above their cursors, as
-// soon as there are some it may send, or their new cursors after r.Wait.
+// soon as there are some it may send, or a segment is at the end of its log,
+// or their new cursors after r.Wait.
 func (p *proxy) cdcPoll(ctx context.Context, r *cdcRequest) (*cdcReply, error) {
-	rep := &cdcReply{Cursors: make([][]byte, len(r.Segments))}
-	for i, s := range r.Segments {
-		rep.Cursors[i] = s.Cursor
+	rep := &cdcReply{Tables: make([]cdcTableReply, len(r.Tables))}
+	for i, t := range r.Tables {
+		rep.Tables[i].Cursors = make([][]byte, len(t.Segments))
+		for j, s := range t.Segments {
+			rep.Tables[i].Cursors[j] = s.Cursor
+		}
 	}
 	deadline := time.NewTimer(r.Wait)
 	defer deadline.Stop()
+	safety := &cdcSafety{p: p, r: r}
 	for {
-		safe, changed, ok := p.safeTo(r)
+		safe, changed, ok := safety.to()
 		if !ok {
 			return &cdcReply{Failure: cdcNotReplica}, nil
 		}
-		if old, err := p.cdcExpired(r.Log, rep.Cursors); err != nil {
-			return nil, err
-		} else if old {
-			return &cdcReply{Failure: cdcTooOld}, nil
-		}
-		started := false
-		for i := range rep.Cursors {
-			if len(rep.Cursors[i]) == 0 && safe[i] != nil {
-				// From now on: everything that comes is above it.
-				rep.Cursors[i], started = safe[i], true
+		news, left := false, r.MaxBytes
+		for n := range r.Tables {
+			i := (r.First + n) % len(r.Tables)
+			t, out := &r.Tables[i], &rep.Tables[i]
+			if old, err := p.cdcExpired(t.Log, out.Cursors); err != nil {
+				return nil, err
+			} else if old {
+				return &cdcReply{Failure: cdcTooOld, Log: t.Log}, nil
+			}
+			if left <= 0 {
+				continue
+			}
+			var end []byte
+			if l := safety.schema.EndedLogs[t.Log]; l != nil {
+				end = l.endPosition()
+			}
+			for j, c := range out.Cursors {
+				if len(c) == 0 && safe[i][j] != nil {
+					// From now on: everything that comes is above it.
+					out.Cursors[j], news = safe[i][j], true
+				}
+			}
+			size, err := p.readLog(t, safe[i], out, left)
+			if err != nil {
+				return nil, err
+			}
+			if left -= size; left <= 0 {
+				rep.First = (i + 1) % len(r.Tables)
+			}
+			news = news || len(out.Records) > 0
+			for j, c := range out.Cursors {
+				if end != nil && bytes.Compare(t.Segments[j].Cursor, end) < 0 && bytes.Compare(c, end) >= 0 {
+					news = true
+				}
 			}
 		}
-		if err := p.readLog(r, safe, rep); err != nil {
-			return nil, err
-		}
-		if len(rep.Records) > 0 || started || r.Wait <= 0 {
+		if news || r.Wait <= 0 {
 			return rep, nil
 		}
 		select {
@@ -558,8 +688,9 @@ func (p *proxy) cdcExpired(log lsm.TableID, cursors [][]byte) (bool, error) {
 }
 
 // readLog adds to rep the changes of each segment above its cursor and
-// below its safe position, up to r.MaxBytes in all, and moves the cursors.
-func (p *proxy) readLog(r *cdcRequest, safe [][]byte, rep *cdcReply) error {
+// below its safe position, up to maxBytes in all, and moves the cursors. It
+// returns their size.
+func (p *proxy) readLog(r *cdcTableRequest, safe [][]byte, rep *cdcTableReply, maxBytes int) (int, error) {
 	order := make([]int, len(r.Segments))
 	for i := range order {
 		order[i] = i
@@ -578,7 +709,7 @@ func (p *proxy) readLog(r *cdcRequest, safe [][]byte, rep *cdcReply) error {
 		}
 	}
 	if from == nil {
-		return nil
+		return 0, nil
 	}
 	size := 0
 	var last []byte
@@ -598,14 +729,14 @@ func (p *proxy) readLog(r *cdcRequest, safe [][]byte, rep *cdcReply) error {
 			return true
 		}
 		rep.Records = append(rep.Records, cdcRecord{key, value})
-		if size += len(key) + len(value); size >= r.MaxBytes {
+		if size += len(key) + len(value); size >= maxBytes {
 			last = key
 			return false
 		}
 		return true
 	})
 	if err := cmp.Or(err, bad); err != nil {
-		return err
+		return 0, err
 	}
 	for i, c := range rep.Cursors {
 		if len(c) == 0 {
@@ -619,27 +750,34 @@ func (p *proxy) readLog(r *cdcRequest, safe [][]byte, rep *cdcReply) error {
 			rep.Cursors[i] = end
 		}
 	}
-	return nil
+	return size, nil
 }
 
 // cdcCopy reads a page of the table's rows in a segment, after r.After, with
 // every change below its cursor in them (which it sets if it has none yet).
 // Each record is a row's key and its live cells.
 func (p *proxy) cdcCopy(ctx context.Context, r *cdcRequest) (*cdcReply, error) {
-	if len(r.Segments) != 1 {
+	t := r.Tables[0]
+	if len(t.Segments) != 1 {
 		return nil, errors.New("db: a copy reads one segment")
 	}
-	seg := r.Segments[0]
+	seg := t.Segments[0]
+	var records []cdcRecord
 	rep := &cdcReply{}
+	safety := &cdcSafety{p: p, r: r}
 	for {
-		safe, changed, ok := p.safeTo(r)
+		tables, changed, ok := safety.to()
 		if !ok {
 			return &cdcReply{Failure: cdcNotReplica}, nil
 		}
-		if len(seg.Cursor) == 0 {
-			seg.Cursor = safe[0]
+		if safety.schema.EndedLogs[t.Log] != nil {
+			return &cdcReply{Failure: cdcEnded, Log: t.Log}, nil
 		}
-		if safe[0] != nil && bytes.Compare(safe[0], seg.Cursor) >= 0 {
+		safe := tables[0][0]
+		if len(seg.Cursor) == 0 {
+			seg.Cursor = safe
+		}
+		if safe != nil && bytes.Compare(safe, seg.Cursor) >= 0 {
 			break
 		}
 		select {
@@ -650,11 +788,11 @@ func (p *proxy) cdcCopy(ctx context.Context, r *cdcRequest) (*cdcReply, error) {
 			return nil, errors.New("db: the node is stopping")
 		}
 	}
-	rep.Cursors = [][]byte{seg.Cursor}
-	if old, err := p.cdcExpired(r.Log, rep.Cursors); err != nil {
+	cursors := [][]byte{seg.Cursor}
+	if old, err := p.cdcExpired(t.Log, cursors); err != nil {
 		return nil, err
 	} else if old {
-		return &cdcReply{Failure: cdcTooOld}, nil
+		return &cdcReply{Failure: cdcTooOld, Log: t.Log}, nil
 	}
 	d := p.d
 	lo, hi := appendToken(nil, seg.Range.Lo), []byte(nil)
@@ -666,7 +804,10 @@ func (p *proxy) cdcCopy(ctx context.Context, r *cdcRequest) (*cdcReply, error) {
 	}
 	d.tableMu.RLock()
 	defer d.tableMu.RUnlock()
-	lt, err := d.engine.Table(r.Storage)
+	lt, err := d.engine.Table(t.Storage)
+	if errors.Is(err, lsm.ErrUnknownTable) && d.schema.Load().EndedLogs[t.Log] != nil {
+		return &cdcReply{Failure: cdcEnded, Log: t.Log}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -675,7 +816,7 @@ func (p *proxy) cdcCopy(ctx context.Context, r *cdcRequest) (*cdcReply, error) {
 		return nil, err
 	}
 	defer it.Close()
-	shadow := p.newShadower(r.Storage, lt, true, lo)
+	shadow := p.newShadower(t.Storage, lt, true, lo)
 	now := d.opts.Now().Unix()
 	size, seen := 0, 0
 	for ok := it.First(); ok; ok = it.Next() {
@@ -690,7 +831,7 @@ func (p *proxy) cdcCopy(ctx context.Context, r *cdcRequest) (*cdcReply, error) {
 				return nil, err
 			}
 			if live != nil {
-				rep.Records = append(rep.Records, cdcRecord{slices.Clone(key), live})
+				records = append(records, cdcRecord{slices.Clone(key), live})
 				size += len(live)
 			}
 		}
@@ -703,6 +844,7 @@ func (p *proxy) cdcCopy(ctx context.Context, r *cdcRequest) (*cdcReply, error) {
 			return nil, ctx.Err()
 		}
 	}
+	rep.Tables = []cdcTableReply{{Records: records, Cursors: cursors}}
 	return rep, it.Error()
 }
 
@@ -741,12 +883,13 @@ const cdcPageBytes = 4 << 20
 
 // cdcPage reads a page of the log's records of some ranges, after r.After.
 func (p *proxy) cdcPage(r *cdcRequest) (*cdcReply, error) {
-	segs := r.ranges()
+	segs := r.Tables[0].ranges()
 	slices.SortFunc(segs, func(a, b tokens) int { return cmpInt(a.Lo, b.Lo) })
 	rep := &cdcReply{}
+	var records []cdcRecord
 	read, size := 0, 0
 	var bad error
-	err := p.d.engine.ReadLog(r.Log, r.After, nil, func(key, value []byte) bool {
+	err := p.d.engine.ReadLog(r.Tables[0].Log, r.After, nil, func(key, value []byte) bool {
 		tok, err := cdcKeyToken(key)
 		if err != nil {
 			bad = err
@@ -754,7 +897,7 @@ func (p *proxy) cdcPage(r *cdcRequest) (*cdcReply, error) {
 		}
 		n := sort.Search(len(segs), func(n int) bool { return segs[n].Hi >= tok })
 		if n < len(segs) && segs[n].contains(tok) {
-			rep.Records = append(rep.Records, cdcRecord{key, value})
+			records = append(records, cdcRecord{key, value})
 			size += len(key) + len(value)
 		}
 		// (Records of other ranges count for less: a page takes a bounded
@@ -765,6 +908,7 @@ func (p *proxy) cdcPage(r *cdcRequest) (*cdcReply, error) {
 		}
 		return true
 	})
+	rep.Tables = []cdcTableReply{{Records: records}}
 	return rep, cmp.Or(err, bad)
 }
 
@@ -798,12 +942,9 @@ func (p *proxy) copyCDCLog(ctx context.Context, from string, log lsm.TableID, ra
 	for {
 		t := p.d.schema.Load().byCDC[log]
 		if t == nil {
-			return nil // dropped
+			return nil // forgotten
 		}
-		r := &cdcRequest{Op: "page", Storage: t.Storage, Log: log, After: after}
-		for _, rg := range ranges {
-			r.Segments = append(r.Segments, cdcSegment{Range: rg})
-		}
+		r := &cdcRequest{Op: "page", Tables: tableRanges(t, ranges), After: after}
 		rctx, cancel := context.WithTimeout(ctx, time.Minute)
 		rep, err := p.cdcAsk(rctx, from, r)
 		cancel()
@@ -816,7 +957,7 @@ func (p *proxy) copyCDCLog(ctx context.Context, from string, log lsm.TableID, ra
 			return errors.New("db: copying changes: " + rep.Failure)
 		}
 		var ws []write
-		for _, rec := range rep.Records {
+		for _, rec := range rep.Tables[0].Records {
 			ws = append(ws, write{table: log, key: rec.Key, value: rec.Value})
 		}
 		if err := p.d.applyLogged(nil, ws); err != nil && p.d.schema.Load().byCDC[log] != nil {
@@ -876,10 +1017,15 @@ func (p *proxy) moveCDCLog(k cdcMove, ranges []tokens) error {
 	if t == nil {
 		return nil
 	}
-	r := &cdcRequest{Op: "fetch", Storage: t.Storage, Log: k.log, From: k.from}
+	_, err := p.cdcAsk(ctx, k.to, &cdcRequest{Op: "fetch", Tables: tableRanges(t, ranges), From: k.from})
+	return err
+}
+
+// tableRanges asks for ranges of a table's log.
+func tableRanges(t *Table, ranges []tokens) []cdcTableRequest {
+	r := cdcTableRequest{Storage: t.Storage, Log: t.CDCLog}
 	for _, rg := range ranges {
 		r.Segments = append(r.Segments, cdcSegment{Range: rg})
 	}
-	_, err := p.cdcAsk(ctx, k.to, r)
-	return err
+	return []cdcTableRequest{r}
 }

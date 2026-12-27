@@ -56,6 +56,7 @@ func (d *DB) change(kind string, plan func(next *Schema) (message.Message, bool,
 		if err != nil || !changed {
 			return res, err
 		}
+		next.dropEndedLogs(d.opts.Now())
 		next.Epoch++
 		log(next, "", res)
 		next.finish()
@@ -80,6 +81,7 @@ func (d *DB) change(kind string, plan func(next *Schema) (message.Message, bool,
 		if !changed {
 			return nil, errNoChange
 		}
+		next.dropEndedLogs(d.opts.Now())
 		next.Epoch++
 		log(next, id, r)
 		return diffSchemas(cur, next)
