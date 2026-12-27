@@ -270,6 +270,39 @@ func TestCDCChanges(t *testing.T) {
 	c.checkLogs(1)
 }
 
+// TestCDCDroppedColumn: changes recorded before a column was dropped are
+// streamed as if it had never been, as a copy of the table is.
+func TestCDCDroppedColumn(t *testing.T) {
+	c := newCDCCluster(t, 1, nil)
+	c.createTable(1, `p int, c int, v int, w int, s int STATIC, PRIMARY KEY (p, c)`)
+	early := c.latest(0)
+	for _, q := range []string{
+		`UPDATE ks.t SET s = 1 WHERE p = 1`,              // nothing is left of it
+		`UPDATE ks.t SET w = 1 WHERE p = 1 AND c = 1`,    // nor of it
+		`UPDATE ks.t SET v = 2 WHERE p = 1 AND c = 1`,    // makes the row
+		`UPDATE ks.t SET w = 3 WHERE p = 1 AND c = 1`,    // changes nothing any more
+		`UPDATE ks.t SET v = null WHERE p = 1 AND c = 1`, // deletes it
+		`UPDATE ks.t SET s = null WHERE p = 1`,           // nothing
+		`INSERT INTO ks.t (p, c, w) VALUES (1, 2, 4)`,    // a row all the same
+		`UPDATE ks.t SET w = 5 WHERE p = 1 AND c = 3`,    // nothing
+		`UPDATE ks.t SET v = 6, w = 6 WHERE p = 1 AND c = 4`,
+	} {
+		c.ok(0, one, q)
+	}
+	c.ok(0, one, `ALTER TABLE ks.t DROP w`)
+	c.ok(0, one, `ALTER TABLE ks.t DROP s`)
+	c.ok(0, one, `INSERT INTO ks.t (p, c, v) VALUES (9, 9, 9)`)
+	s := c.stream(0, &changestream.StreamRequest{Position: early.pos})
+	require.Equal(t, []string{
+		`INSERT {p=1 c=1}: {-} -> {p=1 c=1 v=2}`,
+		`UPDATE {p=1 c=1}: {p=1 c=1 v=2} -> {p=1 c=1 v=2}`,
+		`DELETE {p=1 c=1}: {p=1 c=1 v=2} -> {-}`,
+		`INSERT {p=1 c=2}: {-} -> {p=1 c=2}`,
+		`INSERT {p=1 c=4}: {-} -> {p=1 c=4 v=6}`,
+		`INSERT {p=9 c=9}: {-} -> {p=9 c=9 v=9}`,
+	}, s.next(6))
+}
+
 // checkLogs checks that every replica holds the same CDC log, and, if
 // min is not 0, at least that many changes.
 func (c *cdcCluster) checkLogs(min int) {
@@ -868,6 +901,43 @@ func TestCDCPowerLoss(t *testing.T) {
 	c.checkLogs(len(acked))
 	c.replay(0, early.pos, f)
 	t.Logf("%d writes acknowledged, %d changes received, %d again", len(acked), len(f.seen), f.repeats)
+}
+
+// TestCDCFetchDurable: the changes a node copies with ranges it takes over
+// are durable once it has them, although the commit log is synced
+// periodically: it could not get them back from Accord's journal.
+func TestCDCFetchDurable(t *testing.T) {
+	c := newCDCClusterOn(t, 2, func() vfs.FS {
+		fs := vfs.NewCrashableMem()
+		require.NoError(t, fs.MkdirAll("db", 0o755))
+		root, err := fs.OpenDir("/")
+		require.NoError(t, err)
+		require.NoError(t, root.Sync())
+		return fs
+	}, nil)
+	c.createTable(1, cdcTestTable)
+	for i := range 50 {
+		c.ok(0, one, fmt.Sprintf(`INSERT INTO ks.t (p, c) VALUES (%d, 0)`, i))
+	}
+	count := func(d *DB) (n int) {
+		log := d.schema.Load().Keyspaces["ks"].Tables["t"].CDCLog
+		require.NoError(t, d.engine.ReadLog(log, nil, nil, func(_, _ []byte) bool { n++; return true }))
+		return n
+	}
+	require.Eventually(t, func() bool { return count(c.nodes[0])+count(c.nodes[1]) == 50 }, 10*time.Second, 10*time.Millisecond)
+	from, to := c.nodes[0], c.nodes[1]
+	require.Positive(t, count(from))
+	// (What it had is durable: only what it copies is in question.)
+	require.NoError(t, to.engine.SyncWAL())
+	log := to.schema.Load().Keyspaces["ks"].Tables["t"].CDCLog
+	require.NoError(t, to.proxy.fetchCDCLog(context.Background(), from.proxy.self, log, []tokens{{math.MinInt64, math.MaxInt64}}))
+	left := c.fs[1].(*vfs.MemFS).CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+	require.Equal(t, 50, count(to))
+
+	c.kill(1)
+	c.fs[1] = left
+	c.restart(1)
+	require.Equal(t, 50, count(c.nodes[1]), "changes copied were lost with the power")
 }
 
 // TestCDCReplace: a dead node is replaced, under writes: the node that

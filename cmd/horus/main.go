@@ -253,8 +253,6 @@ func main() {
 	}
 }
 
-//reviewed
-
 // serveAdmin serves the operations nodetool provides over JMX.
 
 // serverTLS is the TLS configuration of a port (native or management):

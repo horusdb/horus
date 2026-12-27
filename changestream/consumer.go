@@ -55,8 +55,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 	if len(c.Addrs) == 0 {
 		return errors.New("changestream: no address")
 	}
-	const minWait, maxWait = 50 * time.Millisecond, 5 * time.Second
-	wait := minWait
+	retry := backoff{nodes: len(c.Addrs)}
 	for i := rand.IntN(len(c.Addrs)); ; i++ {
 		addr := c.Addrs[i%len(c.Addrs)]
 		progress, err := c.stream(ctx, addr)
@@ -75,18 +74,37 @@ func (c *Consumer) Run(ctx context.Context) error {
 		if c.Broken != nil {
 			c.Broken(addr, err)
 		}
-		if progress {
-			wait = minWait
-		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(wait):
-		}
-		if i%len(c.Addrs) == len(c.Addrs)-1 {
-			wait = min(2*wait, maxWait) // every node was tried
+		case <-time.After(retry.next(progress)):
 		}
 	}
+}
+
+const minWait, maxWait = 50 * time.Millisecond, 5 * time.Second
+
+// backoff is how long a Consumer waits between attempts: twice as long each
+// time every node was tried and none sent anything.
+type backoff struct {
+	nodes, failures int
+	wait            time.Duration
+}
+
+// next is the wait after an attempt, which got something or not (progress).
+func (b *backoff) next(progress bool) time.Duration {
+	switch {
+	case progress:
+		b.failures, b.wait = 0, minWait
+	case b.failures == 0:
+		b.failures, b.wait = 1, minWait
+	default:
+		if b.failures%b.nodes == 0 {
+			b.wait = min(2*b.wait, maxWait)
+		}
+		b.failures++
+	}
+	return b.wait
 }
 
 // stream consumes the stream of one node until it breaks, and reports

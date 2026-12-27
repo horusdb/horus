@@ -590,6 +590,10 @@ journal when needed (`AccordCommandStore.loadCommand`).
     (`TestSyncPointRestart`).
   - **Abandoned ones:** a sync point is never recovered. One its coordinator
     abandons only leaves barriers, and is invalidated locally after a while.
+  - **Barriers kept:** those that newer ones cover (of ranges since split
+    or merged) are dropped. Beyond 8192, the older half become one barrier
+    over every key, at the newest of their timestamps: a barrier may rise,
+    never fall (`compactBarriers`).
 - **Epoch synchronisation**: for each new epoch, in order, the epoch-sync
   leader finds every range whose replicas or pending replicas changed from
   the previous epoch. (The leader is the live normal node with the lowest

@@ -780,8 +780,20 @@ func cmpInt(a, b int64) int {
 
 // fetchCDCLog copies to this node the records of a CDC log in ranges it
 // takes over, from a replica of them that has every transaction this node is
-// not sent. Applying one again changes nothing.
+// not sent. Applying one again changes nothing. They are durable when it
+// returns: unlike those of the transactions this node applies, they are not
+// in Accord's journal, and could not be applied again after a crash.
 func (p *proxy) fetchCDCLog(ctx context.Context, from string, log lsm.TableID, ranges []tokens) error {
+	if err := p.copyCDCLog(ctx, from, log, ranges); err != nil {
+		return err
+	}
+	if p.d.wo.Sync {
+		return nil // each write is
+	}
+	return p.d.engine.SyncWAL()
+}
+
+func (p *proxy) copyCDCLog(ctx context.Context, from string, log lsm.TableID, ranges []tokens) error {
 	var after []byte
 	for {
 		t := p.d.schema.Load().byCDC[log]

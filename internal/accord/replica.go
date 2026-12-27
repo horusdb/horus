@@ -184,10 +184,11 @@ type store struct {
 	// barriers are the sync points witnessed per range: a new transaction
 	// with a lower id is refused there. redundant are the bounds below
 	// which every transaction is durable or never commits.
-	barriers, redundant []bound
+	barriers  barrierSet
+	redundant []bound
 	// watermarks are the barriers of watermarks (also in barriers), and
 	// watermarkRec their journal record.
-	watermarks   []bound
+	watermarks   barrierSet
 	watermarkRec *Command
 	// majority are bounds below which every transaction applied at a
 	// majority of the replicas (or never commits): not kept across restarts.
@@ -1219,9 +1220,9 @@ func (s *store) replayOneLocked(saved *Command, now time.Time) {
 	}
 	if saved.ID == watermarkRecordID {
 		s.watermarkRec = saved
-		s.watermarks = slices.Clone(saved.Bounds)
+		s.watermarks = barrierSet{bounds: slices.Clone(saved.Bounds)}
 		for _, b := range saved.Bounds {
-			s.barriers = addBound(s.barriers, b.R, b.TS)
+			s.barriers.add(b.R, b.TS)
 			s.n.clock.Observe(b.TS.HLC)
 		}
 		return
@@ -1237,7 +1238,7 @@ func (s *store) replayOneLocked(saved *Command, now time.Time) {
 	s.n.clock.Observe(max(c.ID.HLC, c.ExecuteAt.HLC, c.UniqueHLC))
 	if c.Txn != nil && c.Txn.Kind == SyncPoint && c.Status != Invalidated {
 		for _, r := range c.Txn.Ranges {
-			s.barriers = addBound(s.barriers, r, c.ID.Timestamp)
+			s.barriers.add(r, c.ID.Timestamp)
 			if c.Redundant {
 				s.redundant = addBound(s.redundant, r, c.ID.Timestamp)
 				s.covers = nil
@@ -1594,11 +1595,11 @@ func parseKeyString(ks string) (Key, bool) {
 // belowBarrierLocked reports whether a transaction's id is below a sync
 // point witnessed on one of its keys here.
 func (s *store) belowBarrierLocked(id TxnID, keys []Key) bool {
-	if len(s.barriers) == 0 {
+	if len(s.barriers.bounds) == 0 {
 		return false
 	}
 	for _, k := range s.mine(s.n.owned(keys, id.Epoch)) {
-		if id.Timestamp.Less(boundFor(s.barriers, k)) {
+		if id.Timestamp.Less(boundFor(s.barriers.bounds, k)) {
 			return true
 		}
 	}

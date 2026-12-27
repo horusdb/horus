@@ -43,10 +43,6 @@ type watermarkReply struct {
 // watermarkRecordID is the journal record of a store's watermark barriers.
 var watermarkRecordID = TxnID{Timestamp: Timestamp{Node: "~watermark"}, Kind: SyncPoint}
 
-// maxWatermarkBounds bounds the ranges whose watermark barriers a store
-// keeps in its journal: ranges a ring no longer has give way to newer ones.
-const maxWatermarkBounds = 8192
-
 // Timestamp returns a timestamp above every one this node has seen, unique
 // to this node.
 func (n *Node) Timestamp() Timestamp {
@@ -150,8 +146,8 @@ func (s *store) watermark(r *watermarkReq) (Deps, error) {
 	s.mu.Lock()
 	deps := Deps{}
 	for ri, rg := range r.Ranges {
-		s.barriers = addBound(s.barriers, rg, r.At)
-		s.watermarks = addBound(s.watermarks, rg, r.At)
+		s.barriers.add(rg, r.At)
+		s.watermarks.add(rg, r.At)
 		i := sort.Search(len(s.sorted), func(i int) bool { return s.sorted[i].key.Token >= rg.Lo })
 		for ; i < len(s.sorted) && s.sorted[i].key.Token <= rg.Hi; i++ {
 			f := s.sorted[i]
@@ -171,14 +167,10 @@ func (s *store) watermark(r *watermarkReq) (Deps, error) {
 			}
 		}
 	}
-	if len(s.watermarks) > maxWatermarkBounds {
-		slices.SortFunc(s.watermarks, func(a, b bound) int { return b.TS.Compare(a.TS) })
-		s.watermarks = slices.Clip(s.watermarks[:maxWatermarkBounds/2])
-	}
 	s.n.clock.Observe(r.At.HLC)
 	// One record, replaced each time: were the barriers lost in a restart,
 	// a transaction below the watermark could still commit.
-	rec := &Command{ID: watermarkRecordID, Store: s.idx, Bounds: slices.Clone(s.watermarks)}
+	rec := &Command{ID: watermarkRecordID, Store: s.idx, Bounds: slices.Clone(s.watermarks.bounds)}
 	s.watermarkRec = rec
 	if s.gc != nil {
 		s.lastSeq = s.gc.enqueue(Record{ID: rec.ID, Store: s.idx, Data: encodeCommand(rec)})
