@@ -8,7 +8,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -21,30 +23,49 @@ import (
 	"vitess.io/vitess/go/vt/proto/vtgateservice"
 )
 
-// vitessServer is Vitess with one shard, of one MySQL, whose changes are read
-// with VStream.
+// vitessServer is Vitess with one shard, of one MySQL (Percona Server) whose
+// tables are in MyRocks. Its changes are read with VStream.
 type vitessServer struct {
 	container
-	image string
-	db    *sql.DB
+	version string
+	db      *sql.DB
 }
+
+// vitessImage has Vitess's servers in one process, from its image for tests,
+// with the MySQL of its image with Percona Server: the former has no MyRocks.
+const vitessImage = `FROM vitess/vttestserver:%[1]s-mysql84 AS vitess
+FROM vitess/lite:%[1]s-percona84
+USER root
+COPY --from=vitess --chown=vitess:vitess /vt /vt
+USER vitess
+`
 
 const vitessPort = 33574 // the next is gRPC's, and the one two after that MySQL's
 
 func (v *vitessServer) start(ctx context.Context) (err error) {
+	image := "horus-bench-vitess:" + v.version
+	build := exec.CommandContext(ctx, "docker", "build", "-q", "-t", image, "-")
+	build.Stdin = strings.NewReader(fmt.Sprintf(vitessImage, v.version))
+	if out, err := build.CombinedOutput(); err != nil {
+		return fmt.Errorf("docker build: %w: %s", err, out)
+	}
 	// The image is for tests: its MySQL does not sync what it writes, and has
-	// next to no memory. These are settings for production.
+	// next to no memory. These are settings for production. (MyRocks has no
+	// gap locks, so it is not used with REPEATABLE READ. "loose", as MySQL
+	// makes its first files without plugins.)
 	const setup = `cat >> /vt/config/mycnf/test-suite.cnf <<END
-innodb_flush_log_at_trx_commit = 1
+plugin-load-add = rocksdb=ha_rocksdb.so
 sync_binlog = 1
+loose_rocksdb_flush_log_at_trx_commit = 1
+loose_rocksdb_block_cache_size = 2G
+transaction-isolation = READ-COMMITTED
+innodb_flush_log_at_trx_commit = 1
 innodb_doublewrite = 1
-innodb_buffer_pool_size = 2G
-innodb_log_buffer_size = 16M
-innodb_redo_log_capacity = 1G
+innodb_redo_log_capacity = 100M
 END
 exec /vt/run.sh 8.4.6-Vitess`
 	if err := v.run(ctx, "-e", fmt.Sprintf("PORT=%d", vitessPort), "-e", "KEYSPACES=bench", "-e", "NUM_SHARDS=1",
-		"--entrypoint", "bash", v.image, "-c", setup); err != nil {
+		"--entrypoint", "bash", image, "-c", setup); err != nil {
 		return err
 	}
 	cfg := mysql.NewConfig()
@@ -61,7 +82,7 @@ exec /vt/run.sh 8.4.6-Vitess`
 	// (Nobody would notice if the settings above stopped having an effect.)
 	var flush, sync int
 	for end := time.Now().Add(2 * time.Minute); ; {
-		if err = v.db.QueryRowContext(ctx, `SELECT @@global.innodb_flush_log_at_trx_commit, @@global.sync_binlog`).Scan(&flush, &sync); err == nil {
+		if err = v.db.QueryRowContext(ctx, `SELECT @@global.rocksdb_flush_log_at_trx_commit, @@global.sync_binlog`).Scan(&flush, &sync); err == nil {
 			break
 		}
 		if time.Now().After(end) {
@@ -99,7 +120,7 @@ func (v *vitessServer) create(ctx context.Context, table string, _, expires bool
 	if expires {
 		q += `, KEY (exp)` // for purge
 	}
-	return v.exec(ctx, q+`)`)
+	return v.exec(ctx, q+`) ENGINE = ROCKSDB`)
 }
 
 func (v *vitessServer) insert(ctx context.Context, table string, id int64, note string, exp, _ int64) error {
@@ -112,6 +133,13 @@ func (v *vitessServer) update(ctx context.Context, table string, id int64, note 
 
 func (v *vitessServer) remove(ctx context.Context, table string, id int64) error {
 	return v.exec(ctx, `DELETE FROM `+table+` WHERE id = ?`, id)
+}
+
+func (v *vitessServer) read(ctx context.Context, table string, id int64) error {
+	var state, note string
+	var amount int
+	var exp int64
+	return v.db.QueryRowContext(ctx, `SELECT state, amount, note, exp FROM `+table+` WHERE id = ?`, id).Scan(&state, &amount, &note, &exp)
 }
 
 func (v *vitessServer) tells(kind) bool { return true }

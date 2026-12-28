@@ -81,7 +81,7 @@ func TestReport(t *testing.T) {
 	r.add(target{name: "Cassandra", nodes: 1}, result{"cdc INSERT": 2000}, errors.New("it `broke`\nand more"))
 	text := r.markdown()
 	for _, l := range []string{
-		"| Writes per second at full speed, while a consumer reads the changes | This PR | main | Difference | Cassandra |\n|---|--:|--:|--:|--:|\n",
+		"| With CDC: writes per second at full speed, while a consumer reads the changes | This PR | main | Difference | Cassandra |\n|---|--:|--:|--:|--:|\n",
 		"| `INSERT` | 1300 | 1000 | **+30%** better | 2000 |\n",
 		"| `UPDATE` | 1100 | 1000 | +10% | – |\n", // within what the rounds differ by
 		"| From the write to its change, median | 40 ms | 20 ms | **+100%** worse | – |\n",
@@ -128,6 +128,10 @@ func (f *fake) update(_ context.Context, table string, _ int64, note string) err
 func (f *fake) remove(_ context.Context, table string, _ int64) error {
 	return f.send(table, change{kind: removed})
 }
+func (f *fake) read(context.Context, string, int64) error {
+	time.Sleep(time.Millisecond)
+	return nil
+}
 func (f *fake) stream(ctx context.Context, _ string, started func(), pass func(change)) error {
 	f.pass = pass
 	started()
@@ -142,7 +146,7 @@ func TestMeasure(t *testing.T) {
 	cfg := config{writers: 1, warm: 20 * time.Millisecond, phase: 50 * time.Millisecond, rate: 100, steady: 100 * time.Millisecond}
 	r, err := measure(t.Context(), &fake{}, cfg)
 	require.NoError(t, err)
-	for _, k := range []string{"plain INSERT", "plain UPDATE", "plain DELETE", "cdc INSERT", "cdc UPDATE", "cdc DELETE", "write p99", "late p99"} {
+	for _, k := range []string{"plain SELECT", "plain INSERT", "plain UPDATE", "plain DELETE", "plain mixed", "plain read p99", "plain write p99", "cdc INSERT", "cdc UPDATE", "cdc DELETE", "write p99", "late p99"} {
 		require.Positive(t, r[k], k)
 	}
 	// A stream that breaks is what is reported, not what that interrupted.

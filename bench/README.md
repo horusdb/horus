@@ -3,12 +3,13 @@ Copyright 2026 horusdb
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Change data capture benchmark
+# Benchmark
 
-Measures Horus against Vitess and Cassandra, all with change data capture. It is
-a Go module of its own, so that the server does not depend on their clients.
+Measures Horus against Vitess (with MyRocks) and Cassandra, without and with
+change data capture (CDC). It is a Go module of its own, so that the server does
+not depend on their clients.
 
-It needs Docker, for Vitess and Cassandra, and about 15 minutes:
+It needs Docker, for Vitess and Cassandra, and about 20 minutes:
 
 ```bash
 go build -o /tmp/horus ./cmd/horus
@@ -30,23 +31,27 @@ that does not arrive, does.
 One system runs at a time, started anew without data, with one node and one copy
 of the data. Horus also runs with three nodes and three copies. All write to disk
 before they acknowledge: Horus and Cassandra with batch commit log syncs, and
-MySQL with `sync_binlog = 1` and `innodb_flush_log_at_trx_commit = 1` (the Vitess
-image, made for tests, has them off).
+MySQL with `sync_binlog = 1` and `rocksdb_flush_log_at_trx_commit = 1`.
 
 A row is about 250 bytes. After writes to warm up:
 
-1. **Full speed**: 32 writers insert, then update one column, then delete, first
-   in a table whose changes nobody reads, then in one whose changes a consumer
-   does. Every change has to arrive, once.
-2. **Steady rate**: 500 writes per second, inserts and updates. How long a write
-   takes, and how long after the client began it the consumer has its change.
-3. **Expiry**: 5,000 rows that expire in the same second. How late their changes
+1. **Without CDC, full speed**: 32 clients insert rows, update one column, read
+   rows by primary key, read and update in turn, and delete.
+2. **Without CDC, steady rate**: 500 statements per second, reads and updates. How
+   long each takes.
+3. **With CDC, full speed**: 32 clients insert, update and delete while a consumer
+   reads the changes. Every change has to arrive, once.
+4. **With CDC, steady rate**: 500 writes per second, inserts and updates. How long
+   a write takes, and how long after the client began it the consumer has its
+   change.
+5. **With CDC, expiry**: 5,000 rows that expire in the same second. How late their changes
    are, and how long other writes take meanwhile.
 
 ## What is not alike
 
-- **Vitess** is one MySQL behind `vttestserver`, which has Vitess's servers in one
-  process. MySQL has no rows that expire: a job deletes those whose time has come,
+- **Vitess** is one MySQL, Percona Server with MyRocks, behind `vttestserver`, which
+  has Vitess's servers in one process. The benchmark makes an image of two of
+  Vitess's for it. The binlog has every change, also without CDC. MySQL has no rows that expire: a job deletes those whose time has come,
   1,000 at a time, every second, by an index. How late these changes are depends
   on that interval.
 - **Cassandra** has no stream. It leaves commit log files, which the consumer reads
@@ -55,6 +60,8 @@ A row is about 250 bytes. After writes to warm up:
   that a row expired. With more replicas, each has its own copy of a change.
 - **Horus** sends the old row, which it reads before an update or a delete. A
   table that captures changes also has transactions (`transactional_mode =
-  'full'`); the one whose changes nobody reads is an ordinary one.
-- MySQL's cache has 2 GiB and Cassandra's heap too; Horus sizes its own by the
+  'full'`), which costs most of the difference; without CDC it is an ordinary
+  table, like Cassandra's.
+- The rows are few enough to be read from memory.
+- MyRocks's cache has 2 GiB and Cassandra's heap too; Horus sizes its own by the
   machine's memory.

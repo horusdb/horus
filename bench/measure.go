@@ -38,6 +38,8 @@ type system interface {
 	insert(ctx context.Context, table string, id int64, note string, exp, ttl int64) error
 	update(ctx context.Context, table string, id int64, note string) error
 	remove(ctx context.Context, table string, id int64) error
+	// read selects a row by its key, and fails if there is none.
+	read(ctx context.Context, table string, id int64) error
 	// stream passes on a table's changes from now on, until the context ends.
 	// It calls started once it gets them.
 	stream(ctx context.Context, table string, started func(), change func(change)) error
@@ -203,13 +205,14 @@ func flood(ctx context.Context, cfg config, d time.Duration, write func(i int64)
 	return made.Load(), float64(made.Load()) / took.Seconds(), nil
 }
 
-// timed is a write made at a steady rate.
+// timed is the i-th statement made at a steady rate.
 type timed struct {
+	i    int64
 	at   time.Time // when it was due
 	took time.Duration
 }
 
-// steadily makes writes at a rate until the context ends. A write that is slow
+// steadily runs statements at a rate until the context ends. One that is slow
 // does not delay the next ones, and its time counts from when it was due.
 func steadily(ctx context.Context, rate int, write func(ctx context.Context, i int64) error) ([]timed, error) {
 	var (
@@ -238,7 +241,7 @@ func steadily(ctx context.Context, rate int, write func(ctx context.Context, i i
 				}
 				return
 			}
-			out = append(out, timed{due, took})
+			out = append(out, timed{i, due, took})
 		})
 	}
 }
@@ -255,7 +258,7 @@ func percentile(d []time.Duration, p float64) float64 {
 // Tables, told apart in notes by their first letter.
 const (
 	warmTable   = "warm"
-	plainTable  = "plain" // its changes are not captured, or nobody reads them
+	plainTable  = "plain" // its changes are not captured
 	streamTable = "cdc"
 	expiryTable = "ttl"
 )
@@ -291,18 +294,26 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 	}
 	if _, _, err := flood(ctx, cfg, cfg.warm, func(i int64) (bool, error) {
 		// (Each kind, so that what compiles as it runs has.)
-		id := i / 3
-		switch i % 3 {
+		id := i / 4
+		switch i % 4 {
 		case 0:
 			return true, s.insert(ctx, warmTable, id, note(warmTable, time.Now()), 0, 0)
 		case 1:
 			return true, s.update(ctx, warmTable, id, note(warmTable, time.Now()))
+		case 2:
+			if id >= 2000 {
+				return true, s.remove(ctx, warmTable, id-2000)
+			}
+		case 3:
+			if id >= 1000 {
+				return true, s.read(ctx, warmTable, id-1000)
+			}
 		}
-		return true, s.remove(ctx, warmTable, max(0, id-1000))
+		return true, nil
 	}); err != nil {
 		return r, fmt.Errorf("warming up: %w", err)
 	}
-	if _, err := floods(ctx, s, r, cfg, plainTable, nil); err != nil {
+	if err := plain(ctx, s, r, cfg); err != nil {
 		return r, err
 	}
 	f, err := follow(ctx, fail, &wg, s, streamTable)
@@ -324,11 +335,74 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 	return r, nil
 }
 
-// floods measures inserts, updates and deletes at full speed, and with a
-// follower how long it needs for the rest of them afterwards. It returns the
-// next id to insert.
+// plain measures a table whose changes are not captured: each kind of
+// statement at full speed, half reads and half updates, and how long both take
+// at a steady rate.
+func plain(ctx context.Context, s system, r result, cfg config) error {
+	var rows int64
+	update := func(ctx context.Context) error {
+		return s.update(ctx, plainTable, rand.Int64N(rows), note(plainTable, time.Now()))
+	}
+	read := func(ctx context.Context) error { return s.read(ctx, plainTable, rand.Int64N(rows)) }
+	mix := func(ctx context.Context, i int64) error {
+		if i%2 == 0 {
+			return read(ctx)
+		}
+		return update(ctx)
+	}
+	for _, x := range []struct {
+		name string
+		do   func(i int64) (bool, error)
+	}{
+		{"INSERT", func(i int64) (bool, error) {
+			return true, s.insert(ctx, plainTable, i, note(plainTable, time.Now()), 0, 0)
+		}},
+		{"UPDATE", func(int64) (bool, error) { return true, update(ctx) }},
+		{"SELECT", func(int64) (bool, error) { return true, read(ctx) }},
+		{"mixed", func(i int64) (bool, error) { return true, mix(ctx, i) }},
+		{"steady", nil},
+		{"DELETE", func(i int64) (bool, error) {
+			if i >= rows {
+				return false, nil
+			}
+			return true, s.remove(ctx, plainTable, i)
+		}},
+	} {
+		if x.do == nil {
+			running, stop := context.WithTimeout(ctx, cfg.steady)
+			all, err := steadily(running, cfg.rate, mix)
+			stop()
+			if err != nil {
+				return fmt.Errorf("%s: at a steady rate: %w", plainTable, err)
+			}
+			var took [2][]time.Duration
+			for _, t := range all {
+				took[t.i%2] = append(took[t.i%2], t.took)
+			}
+			r["plain read p50"], r["plain read p99"] = percentile(took[0], .5), percentile(took[0], .99)
+			r["plain write p50"], r["plain write p99"] = percentile(took[1], .5), percentile(took[1], .99)
+			continue
+		}
+		n, rate, err := flood(ctx, cfg, cfg.phase, x.do)
+		if err != nil {
+			return fmt.Errorf("%s: %s: %w", plainTable, x.name, err)
+		}
+		if x.name == "INSERT" {
+			rows = n
+		}
+		r["plain "+x.name] = rate
+	}
+	log.Printf("  without CDC: %.0f inserts, %.0f updates, %.0f deletes, %.0f reads, %.0f mixed a second; a read takes %.1f ms (p99 %.1f), a write %.1f (p99 %.1f)",
+		r["plain INSERT"], r["plain UPDATE"], r["plain DELETE"], r["plain SELECT"], r["plain mixed"],
+		r["plain read p50"], r["plain read p99"], r["plain write p50"], r["plain write p99"])
+	return nil
+}
+
+// floods measures inserts, updates and deletes at full speed, and how long the
+// follower needs for the rest of them afterwards. It returns the next id to
+// insert.
 func floods(ctx context.Context, s system, r result, cfg config, table string, f *follower) (int64, error) {
-	var rows, sent int64
+	var rows int64
 	for k := inserted; k <= removed; k++ {
 		n, rate, err := flood(ctx, cfg, cfg.phase, func(i int64) (bool, error) {
 			switch k {
@@ -348,15 +422,10 @@ func floods(ctx context.Context, s system, r result, cfg config, table string, f
 		if k == inserted {
 			rows = n
 		}
-		if f == nil {
-			r["plain "+k.String()] = rate
-			continue
-		}
 		r["cdc "+k.String()] = rate
 		if !s.tells(k) {
 			continue
 		}
-		sent += n
 		done := time.Now()
 		all, err := waitFor(ctx, changeWait, func() bool { return f.got[k].Load() >= n })
 		if err != nil {
@@ -370,15 +439,8 @@ func floods(ctx context.Context, s system, r result, cfg config, table string, f
 		}
 		r["catch up"] = max(r["catch up"], max(0, f.lastAt().Sub(done).Seconds()))
 	}
-	log.Printf("  full speed (%s): %.0f inserts, %.0f updates, %.0f deletes a second", table, r[prefix(f)+"INSERT"], r[prefix(f)+"UPDATE"], r[prefix(f)+"DELETE"])
+	log.Printf("  full speed (%s): %.0f inserts, %.0f updates, %.0f deletes a second", table, r["cdc INSERT"], r["cdc UPDATE"], r["cdc DELETE"])
 	return rows, nil
-}
-
-func prefix(f *follower) string {
-	if f == nil {
-		return "plain "
-	}
-	return "cdc "
 }
 
 // steady measures how long writes take, and how late their changes are, at a
