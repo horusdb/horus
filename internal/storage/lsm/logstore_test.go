@@ -395,9 +395,9 @@ func TestLogDropOldest(t *testing.T) {
 	any := func(TableID, []byte) bool { return true }
 	always := func() bool { return true }
 	write(0, 2000)
-	freed, err := e.DropOldestLogs(always, any)
+	freed, err := e.DropOldestLogs(always, func(TableID, []byte) bool { return false })
 	require.NoError(t, err)
-	require.Zero(t, freed, "the commit log has them all")
+	require.Zero(t, freed)
 	require.Nil(t, e.LogFloor(testLog))
 
 	require.NoError(t, e.Flush())
@@ -435,5 +435,34 @@ func TestLogDropOldest(t *testing.T) {
 	require.NoError(t, e.Close())
 	e = openLogEngine(t, fs)
 	require.Equal(t, logKey(5000), e.LogFloor(testLog))
+	require.NoError(t, e.Close())
+}
+
+// TestLogDropOldestUnflushed: segments that the commit log keeps for a few
+// rows not flushed yet are deleted too, and no row is lost.
+func TestLogDropOldestUnflushed(t *testing.T) {
+	fs := vfs.NewMem()
+	e := openLogEngine(t, fs)
+	mustTable(t, e)
+	tbl, err := e.Table(1)
+	require.NoError(t, err)
+	for k := range 2000 {
+		b := NewBatch()
+		b.Put(1, []byte(fmt.Sprintf("k%04d", k)), cellRow(1, "v", false))
+		b.Log(testLog, logKey(k), logValue(k))
+		require.NoError(t, e.Apply(b, nil))
+	}
+	e.logs.wg.Wait()
+	before := e.LogBytes()
+	freed, err := e.DropOldestLogs(func() bool { return true }, func(TableID, []byte) bool { return true })
+	require.NoError(t, err)
+	require.Greater(t, freed, before/2)
+	require.NotNil(t, e.LogFloor(testLog))
+	require.Len(t, rawRows(t, tbl), 2000)
+	require.NoError(t, e.Close())
+	e = openLogEngine(t, fs)
+	tbl, err = e.Table(1)
+	require.NoError(t, err)
+	require.Len(t, rawRows(t, tbl), 2000)
 	require.NoError(t, e.Close())
 }
