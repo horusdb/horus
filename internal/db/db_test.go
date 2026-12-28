@@ -352,6 +352,32 @@ func staticConditions(t *testing.T, s *session, options string) {
 	check("SELECT * FROM u WHERE pk = 8", "8 null 1 null")
 }
 
+// TestAggregateLimit: an aggregate is of all rows whatever its LIMIT, which is
+// of the rows returned.
+func TestAggregateLimit(t *testing.T) {
+	c := newTestCluster(t, 3)
+	s := &session{t: t, d: c.nodes[0], cl: primitive.ConsistencyLevelQuorum}
+	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
+	s.ok("USE ks")
+	for name, options := range map[string]string{"t_off": "", "t_full": " WITH transactional_mode = 'full'"} {
+		s.ok("CREATE TABLE " + name + " (p int, c int, PRIMARY KEY (p, c))" + options)
+		for i := range 60 {
+			s.ok("INSERT INTO "+name+" (p, c) VALUES (?, ?)", i%3, i)
+		}
+		for q, want := range map[string]string{
+			"SELECT count(*) FROM %s LIMIT 1":                           "60",
+			"SELECT count(*), min(c), max(c) FROM %s LIMIT 2":           "60 0 59",
+			"SELECT count(*) FROM %s WHERE p = 1 LIMIT 1":               "20",
+			"SELECT max(c) FROM %s WHERE p IN (0, 1) LIMIT 1":           "58",
+			"SELECT p, count(*) FROM %s WHERE p = 1 GROUP BY p LIMIT 1": "1 20",
+		} {
+			q = fmt.Sprintf(q, name)
+			require.Equal(t, []string{want}, s.rows(q), q)
+		}
+		s.fails("SELECT count(*) FROM "+name+" LIMIT 0", "LIMIT must be strictly positive")
+	}
+}
+
 func TestPaging(t *testing.T) {
 	s := openTest(t, nil)
 	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")

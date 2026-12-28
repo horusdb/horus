@@ -1238,6 +1238,9 @@ func (p *proxy) accordRangeSelect(s *selectStmt, e *execCtx) (message.Message, e
 	if err != nil {
 		return nil, err
 	}
+	if hasLimit && limit <= 0 {
+		return nil, invalidf("LIMIT must be strictly positive")
+	}
 	if hasLimit && resume != nil {
 		limit = resume.Remaining
 	}

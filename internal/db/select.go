@@ -710,6 +710,11 @@ func (q *query) run() (message.Message, error) {
 	} else if q.perPartition <= 0 {
 		return nil, invalidf("PER PARTITION LIMIT must be strictly positive")
 	}
+	if s.aggregate && len(s.groupBy) == 0 {
+		// It returns one row: LIMIT is of these, not of those it is made of
+		// (SelectStatement.getDataLimits).
+		q.limit = math.MaxInt64
+	}
 	q.pageSize = e.page
 	if s.aggregate || s.sortIN || len(s.groupBy) > 0 {
 		q.pageSize = 0
