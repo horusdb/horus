@@ -1,3 +1,6 @@
+# Copyright 2026 horusdb
+# SPDX-License-Identifier: Apache-2.0
+
 # cassandra-migration-tool image: the cassandra-migration-tool binary on a minimal base.
 # Flags go after the image name; logins come from the SRC_/DST_CASSANDRA_USERNAME/PASSWORD environment variables,
 # and the CA files for -src-ca and -dst-ca have to be mounted.

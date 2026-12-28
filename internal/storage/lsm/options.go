@@ -1,3 +1,6 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
 // Package lsm is horus's LSM storage engine. See
 // docs/storage-engine.md for the design.
 package lsm

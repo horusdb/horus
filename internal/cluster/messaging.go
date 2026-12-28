@@ -1,3 +1,6 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
 // Package cluster connects nodes: internode messaging (MessagingService),
 // SWIM membership with failure detection (after hashicorp/memberlist), the
 // Cluster Metadata Service that commits metadata epochs (CEP-21,

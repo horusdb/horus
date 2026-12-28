@@ -1,3 +1,6 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
 package accord
 
 // Reapply applies again the writes of the transactions this node has

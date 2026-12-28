@@ -1,3 +1,6 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
 // Command cdc-client prints the changes of tables (docs/cdc.md) as JSON
 // lines: a line per change, one per copied row before them, and one when a
 // table is truncated or dropped.

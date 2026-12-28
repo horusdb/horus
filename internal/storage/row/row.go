@@ -1,3 +1,6 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
 // Package row encodes Cassandra rows as storage-engine values and reconciles
 // them with Cassandra's rules (db/rows/Cells.java, db/DeletionTime.java in
 // Cassandra 5.0).

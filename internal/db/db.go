@@ -1,3 +1,6 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
 // Package db is the execution layer: it keeps the schema, prepares CQL
 // statements against it and executes them on the storage engine, as
 // Cassandra's cql3 statements, schema and db packages do on one node.
