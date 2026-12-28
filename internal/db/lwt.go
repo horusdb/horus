@@ -212,6 +212,9 @@ func (m *modification) targetExists(vals [][]byte) bool {
 // of something: the static columns it is about, or that the statement sets
 // (CQL3CasRequest.columnsToRead); or the partition's rows, if it is of the
 // static columns alone.
+//
+// Setting one static column, it sees all of them, not only that one:
+// updatesStaticRow ? allColumns.statics : conditionColumns.statics.
 func (m *modification) seesStatics(vals [][]byte) bool {
 	if vals == nil || len(m.cond.conds) == 0 {
 		return false
@@ -259,7 +262,11 @@ func casResult(mods []boundModification, applied bool, failed int, current [][]b
 			md.Columns = append(md.Columns, &message.ColumnMetadata{Name: col.Name, Type: col.Type.DataType()})
 			v := current[slices.Index(all, col)]
 			if m.ofStaticRow() && col.Kind == Regular {
-				v = nil // (of a row that the statement is not about)
+				// Of a row that the statement is not about: the partition's
+				// first, which CQL3CasRequest.readCommand reads without its
+				// regular columns. Its clustering stays, as in Cassandra
+				// (SelectStatement.processPartition).
+				v = nil
 			}
 			out = append(out, v)
 		}

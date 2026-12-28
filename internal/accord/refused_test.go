@@ -121,25 +121,60 @@ func TestRefusedByItself(t *testing.T) {
 }
 
 // TestRefusedClockBehind: the clock of a coordinator is behind a sync point that
-// the replicas have: the refusal tells it, rather than each attempt being
-// refused until time has caught up.
+// the replicas have, itself one of them or not: the refusal tells it, rather
+// than each attempt being refused until time has caught up.
 func TestRefusedClockBehind(t *testing.T) {
-	c := newSimCluster(t, 4, 3, 1)
-	var coord *Node // no replica
-	for i, id := range c.ids {
-		n := c.node(i)
-		if !contains(c.replicas(c.keys[0]), id) {
-			coord = n
-			continue
-		}
-		for _, s := range n.s.all {
-			s.mu.Lock()
-			s.barriers.add(Range{Lo: math.MinInt64, Hi: math.MaxInt64}, Timestamp{Epoch: 1, HLC: time.Now().Add(time.Minute).UnixMicro(), Node: id})
-			s.mu.Unlock()
-		}
+	for _, replica := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replica=%t", replica), func(t *testing.T) {
+			c := newSimCluster(t, 4, 3, 1)
+			var coord *Node
+			for i, id := range c.ids {
+				n := c.node(i)
+				of := contains(c.replicas(c.keys[0]), id)
+				if of == replica {
+					coord = n
+				}
+				if !of {
+					continue
+				}
+				for _, s := range n.s.all {
+					s.mu.Lock()
+					s.barriers.add(Range{Lo: math.MinInt64, Hi: math.MaxInt64}, Timestamp{Epoch: 1, HLC: time.Now().Add(time.Minute).UnixMicro(), Node: id})
+					s.mu.Unlock()
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := coord.Coordinate(ctx, &Txn{Kind: Write, Keys: c.keys, Update: []byte(`{}`)})
+			require.NoError(t, err)
+		})
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err := coord.Coordinate(ctx, &Txn{Kind: Write, Keys: c.keys, Update: []byte(`{}`)})
+}
+
+// TestRefusedByStores: several stores of a node refuse a transaction, each by a
+// sync point of its own: the node's refusal has the last of these.
+func TestRefusedByStores(t *testing.T) {
+	c := newSimCluster(t, 1, 1, 1)
+	n := c.node(0)
+	require.Greater(t, len(n.s.all), 1)
+	id := n.newTxnID(Write)
+	var last int64
+	for i, s := range n.s.all {
+		// (The first and the last store's are not the highest.)
+		at := id.HLC + 60e6*int64(1+min(i, len(n.s.all)-1-i))
+		last = max(last, at)
+		s.mu.Lock()
+		s.barriers.add(Range{Lo: math.MinInt64, Hi: math.MaxInt64}, Timestamp{Epoch: 1, HLC: at, Node: "n0"})
+		s.mu.Unlock()
+	}
+	var keys []Key
+	for i := range int64(64) {
+		keys = append(keys, Key{Token: math.MinInt64 + i<<58, ID: fmt.Sprint(i)})
+	}
+	require.Len(t, n.s.forKeys(id, keys, id.Epoch), len(n.s.all))
+	r, err := n.s.preAccept(&preAcceptReq{ID: id, Txn: &Txn{Kind: Write, Keys: keys, Update: []byte(`{}`)}})
 	require.NoError(t, err)
+	require.Equal(t, stale, r.Outcome)
+	require.True(t, r.Refused)
+	require.Equal(t, last, r.ExecuteAt.HLC)
 }

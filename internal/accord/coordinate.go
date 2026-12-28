@@ -114,6 +114,11 @@ func (n *Node) coordinate(ctx context.Context, id TxnID, txn *Txn) ([]byte, erro
 			// Passed by a sync point or a watermark, or by the epochs, since
 			// it got its id. No other node has heard of it, so it never
 			// executes, and there is no outcome to wait for.
+			if r.Refused {
+				// (With a clock that is behind, the next id would be below
+				// the barrier again.)
+				n.clock.Observe(r.ExecuteAt.HLC)
+			}
 			n.metrics.stale.Add(1)
 			return nil, ErrInvalidated
 		}
@@ -157,8 +162,6 @@ func (n *Node) coordinate(ctx context.Context, id TxnID, txn *Txn) ([]byte, erro
 			// is in: recoveries count its vote against it in all of them,
 			// too, and so never commit it: TestRefusedNeverCommits.)
 			if r.reply.Refused {
-				// (With a clock that is behind, the next id would be below
-				// the barrier again.)
 				n.clock.Observe(r.reply.ExecuteAt.HLC)
 				refused.success(r.from)
 				if refused.anyDone() {

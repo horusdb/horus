@@ -601,6 +601,9 @@ func (s *selectStmt) execute(e *execCtx) (message.Message, error) {
 			// transaction on the partition applied); a read of several
 			// partitions first orders itself after them with a read-only
 			// transaction on each.
+			if _, _, err := s.limits(e); err != nil {
+				return nil, err // (refused by the replica, it would be a timeout)
+			}
 			keys, err := stmtPartitions(e, s.t, s.where)
 			if err != nil {
 				return nil, err
@@ -688,27 +691,34 @@ type query struct {
 	masked bool
 }
 
+// limits binds LIMIT and PER PARTITION LIMIT: math.MaxInt64 without one.
+func (s *selectStmt) limits(e *execCtx) (limit, perPartition int64, err error) {
+	limit, ok, err := bindInt(e, s.limit, "limit")
+	if err != nil {
+		return 0, 0, err
+	}
+	if !ok {
+		limit = math.MaxInt64
+	} else if limit <= 0 {
+		return 0, 0, invalidf("LIMIT must be strictly positive")
+	}
+	perPartition, ok, err = bindInt(e, s.perPartition, "per partition limit")
+	if err != nil {
+		return 0, 0, err
+	}
+	if !ok {
+		perPartition = math.MaxInt64
+	} else if perPartition <= 0 {
+		return 0, 0, invalidf("PER PARTITION LIMIT must be strictly positive")
+	}
+	return limit, perPartition, nil
+}
+
 func (q *query) run() (message.Message, error) {
 	s, e := q.s, q.e
 	var err error
-	var ok bool
-	q.limit, ok, err = bindInt(e, s.limit, "limit")
-	if err != nil {
+	if q.limit, q.perPartition, err = s.limits(e); err != nil {
 		return nil, err
-	}
-	if !ok {
-		q.limit = math.MaxInt64
-	} else if q.limit <= 0 {
-		return nil, invalidf("LIMIT must be strictly positive")
-	}
-	q.perPartition, ok, err = bindInt(e, s.perPartition, "per partition limit")
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		q.perPartition = math.MaxInt64
-	} else if q.perPartition <= 0 {
-		return nil, invalidf("PER PARTITION LIMIT must be strictly positive")
 	}
 	if s.aggregate && len(s.groupBy) == 0 {
 		// It returns one row: LIMIT is of these, not of those it is made of
@@ -795,7 +805,12 @@ func mustPK(p []byte) []byte {
 // chunk is how many rows are read before they are decoded: what the query
 // still needs (some may be deleted), so LIMIT 1 reads a few rows, not a
 // thousand.
-func (q *query) chunk() int { return int(min(max(q.limit-q.count, 16), 1024)) }
+func (q *query) chunk() int {
+	if q.s.distinct {
+		return 16 // one live row is enough
+	}
+	return int(min(max(q.limit-q.count, 16), 1024))
+}
 
 func (q *query) done() bool { return q.full || q.count >= q.limit }
 
@@ -1017,7 +1032,7 @@ func (q *query) readPartitionIter(it iterator, p []byte, pk [][]byte) error {
 					return err
 				}
 				rows = rows[:0]
-				if q.done() {
+				if q.done() || q.s.distinct && q.part.anyLive {
 					return nil
 				}
 			}
@@ -1195,11 +1210,14 @@ func (q *query) emitRows(p []byte, pk [][]byte, static []row.Cell, dels deletion
 			}
 			any = rd != nil
 		}
-		if !any || q.part.anyLive || q.resume != nil && bytes.Compare(p, q.resume.lastKey) <= 0 {
+		if !any || q.part.anyLive {
 			return nil
 		}
 		// (anyLive: the rows may come in several calls)
 		q.part.anyLive = true
+		if q.resume != nil && bytes.Compare(p, q.resume.lastKey) <= 0 {
+			return nil
+		}
 		return q.output(&rowData{pk: pk, statics: liveStatic}, p, true)
 	}
 	grouping := len(s.groupBy) > 0

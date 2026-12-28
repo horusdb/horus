@@ -238,7 +238,7 @@ An event comes after every change made before it, and before every one made
 after, also for a client that was away: as long as the changes are kept
 (`-cdc-retention`), so is what happened. Delete the table's rows from a copy at
 `TRUNCATED` and `DROPPED`, and the timestamps kept of them: a row written as the table is
-truncated may have a lower one than it had before. Of different tables, one may be ahead of another,
+truncated may have a lower one than it had before, or the same. Of different tables, one may be ahead of another,
 unless the stream has whole `transactions`.
 
 A table being copied when it is truncated stops being copied.

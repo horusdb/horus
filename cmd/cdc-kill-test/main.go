@@ -499,6 +499,7 @@ type follower struct {
 	at       map[row]int64     // the timestamp of the rows' last change or copy
 	last     map[row]int64     // the timestamp of the rows' last change
 	seen     map[string]string // the changes, by row and timestamp
+	before   map[string]bool   // those of seen from before their table was last truncated or dropped
 	values   map[write]bool    // every state of a row received
 	copied   bool
 	repeats  int
@@ -515,7 +516,7 @@ func newFollower(name string, tables int, addrs []string, start changestream.Sta
 		selects = append(selects, &changestream.TableRequest{Select: fmt.Sprintf("SELECT * FROM cdc.t%d", i)})
 	}
 	return &follower{name: name, tables: selects, addrs: addrs, start: start, started: make(chan struct{}), rows: map[row]int64{}, at: map[row]int64{},
-		last: map[row]int64{}, seen: map[string]string{}, values: map[write]bool{}}
+		last: map[row]int64{}, seen: map[string]string{}, before: map[string]bool{}, values: map[write]bool{}}
 }
 
 func (f *follower) String() string {
@@ -615,11 +616,17 @@ func (f *follower) handle(r *changestream.StreamResponse) error {
 		if err := f.changes(table, t.Changes); err != nil {
 			return err
 		}
-		if t.Event != changestream.Event_NONE {
+		switch t.Event {
+		case changestream.Event_TRUNCATED, changestream.Event_DROPPED:
 			f.events++
 			// (The timestamps begin anew too: docs/cdc.md.)
 			for _, m := range []map[row]int64{f.rows, f.at, f.last} {
 				maps.DeleteFunc(m, func(k row, _ int64) bool { return k.table == table })
+			}
+			for id := range f.seen {
+				if strings.HasPrefix(id, fmt.Sprintf("{%d ", table)) {
+					f.before[id] = true
+				}
 			}
 		}
 	}
@@ -647,7 +654,7 @@ func (f *follower) changes(table int, changes []*changestream.Change) error {
 			id, text := fmt.Sprintf("%v at %d", k, c.Timestamp), fmt.Sprintf("%s of %v: %d -> %d at %d", c.Operation, k, before, after, c.Timestamp)
 			if old, ok := f.seen[id]; ok {
 				f.repeats++
-				if old != text {
+				if old != text && !f.before[id] {
 					return fmt.Errorf("the change of %s was %q and is now %q", id, old, text)
 				}
 			} else {

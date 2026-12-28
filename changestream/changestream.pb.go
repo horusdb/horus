@@ -694,8 +694,8 @@ type Change struct {
 	// When the change was made (microseconds since 1970): it grows with every
 	// change of a row, until the table is truncated or dropped, and is its
 	// cells' WRITETIME. Of a copied row, the newest of its cells'.
-	// With the table and the primary key, it identifies the change: it is the same
-	// every time the change is sent, by any node.
+	// With the table and the primary key, it identifies the change, also only until
+	// then: it is the same every time the change is sent, by any node.
 	Timestamp     int64 `protobuf:"varint,4,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

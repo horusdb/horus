@@ -1234,13 +1234,11 @@ func (p *proxy) accordRangeSelect(s *selectStmt, e *execCtx) (message.Message, e
 		}
 		lo = max(lo, resume.Token)
 	}
-	limit, hasLimit, err := bindInt(e, s.limit, "limit")
+	limit, _, err := s.limits(e)
 	if err != nil {
 		return nil, err
 	}
-	if hasLimit && limit <= 0 {
-		return nil, invalidf("LIMIT must be strictly positive")
-	}
+	hasLimit := limit != math.MaxInt64
 	if hasLimit && resume != nil {
 		limit = resume.Remaining
 	}
