@@ -348,7 +348,9 @@ func (n *Node) executeAtReplicas(ctx context.Context, id TxnID, txn *Txn, deps D
 		return nil, err
 	}
 	n.metrics.replicaExecuted.Add(1)
-	return result, n.persistWith(ctx, ats, id, mCommit, func(to NodeID) any { return commit(to, true) })
+	return result, n.finish(ctx, txn, func(ctx context.Context) error {
+		return n.persistWith(ctx, ats, id, mCommit, func(to NodeID) any { return commit(to, true) })
+	})
 }
 
 // fastQuorumOf returns the fast quorum size of each shard for a
@@ -641,7 +643,39 @@ func (n *Node) executeWith(ctx context.Context, ballot Ballot, id TxnID, txn *Tx
 	if err != nil {
 		return nil, err
 	}
-	return result, n.persist(ctx, ats, id, txn, executeAt, uniqueHLC, deps, writes, result)
+	return result, n.finish(ctx, txn, func(ctx context.Context) error {
+		return n.persist(ctx, ats, id, txn, executeAt, uniqueHLC, deps, writes, result)
+	})
+}
+
+// finish has the outcome of a transaction applied, in the background if it may
+// be (Txn.Early). By now a quorum of every shard has the decision, its
+// dependencies and the HLC of its writes in their journals. So whoever completes
+// it, should this node stop, computes the same outcome: from the same reads,
+// as what follows it on a key waits for it. And whatever is ordered after it
+// finds it at a quorum, and waits for it.
+func (n *Node) finish(ctx context.Context, txn *Txn, persist func(ctx context.Context) error) error {
+	if !txn.Early {
+		return persist(ctx)
+	}
+	select {
+	case n.finishing <- struct{}{}:
+	default:
+		// The replicas are behind with applying: do not add to it faster than
+		// they do.
+		return persist(ctx)
+	}
+	n.metrics.early.Add(1)
+	if !n.background(func(ctx context.Context) {
+		defer func() { <-n.finishing }()
+		ctx, cancel := context.WithTimeout(ctx, n.cfg.RequestTimeout)
+		defer cancel()
+		// (If it fails, the replicas' progress logs complete it.)
+		_ = persist(ctx)
+	}) {
+		<-n.finishing
+	}
+	return nil
 }
 
 // decideHLC has a quorum of every shard accept the HLC a transaction's

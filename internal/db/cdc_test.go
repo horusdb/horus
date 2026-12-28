@@ -158,7 +158,7 @@ func (c *cdcCluster) node(rng *rand.Rand) (int, *DB) {
 
 func (c *cdcCluster) createTable(rf int, def string) {
 	c.ok(0, one, fmt.Sprintf(`CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': %d}`, rf))
-	c.ok(0, one, `CREATE TABLE ks.t (`+def+`) WITH transactional_mode = 'full' AND cdc = true`)
+	c.ok(0, one, `CREATE TABLE ks.t (`+def+`) WITH transactional_mode = 'full' AND cdc = 'order'`)
 }
 
 // rowField is a column of a row a stream sent.
@@ -453,12 +453,12 @@ func TestCDCRefused(t *testing.T) {
 		require.True(t, ok, q)
 		require.Contains(t, e.GetErrorMessage(), why, q)
 	}
-	refused(`CREATE TABLE ks.t (p int PRIMARY KEY) WITH cdc = true`, "transactional_mode 'full'")
-	refused(`CREATE TABLE ks.t (p int PRIMARY KEY) WITH cdc = true AND transactional_mode = 'mixed_reads'`, "transactional_mode 'full'")
+	refused(`CREATE TABLE ks.t (p int PRIMARY KEY) WITH cdc = 'order'`, "transactional_mode 'full'")
+	refused(`CREATE TABLE ks.t (p int PRIMARY KEY) WITH cdc = 'order' AND transactional_mode = 'mixed_reads'`, "transactional_mode 'full'")
 	c.ok(0, one, `CREATE TABLE ks.t (p int, c int, v int, PRIMARY KEY (p, c)) WITH transactional_mode = 'full'`)
 	notOn := c.stream(0, &changestream.StreamRequest{}).err()
 	require.Equal(t, codes.FailedPrecondition, status.Code(notOn), notOn)
-	c.ok(0, one, `CREATE TABLE ks.u (p int PRIMARY KEY, v int) WITH transactional_mode = 'full' AND cdc = true`)
+	c.ok(0, one, `CREATE TABLE ks.u (p int PRIMARY KEY, v int) WITH transactional_mode = 'full' AND cdc = 'order'`)
 	for q, code := range map[string]codes.Code{
 		`SELECT * FROM ks.nope`:             codes.NotFound,
 		`SELECT * FROM nope.u`:              codes.NotFound,
@@ -479,7 +479,7 @@ func TestCDCRefused(t *testing.T) {
 	}
 	require.Equal(t, codes.InvalidArgument, status.Code(c.stream(0, &changestream.StreamRequest{Tables: selects("u", "u")}).err()))
 	require.Equal(t, codes.InvalidArgument, status.Code(c.stream(0, &changestream.StreamRequest{Tables: []*changestream.TableRequest{}}).err()))
-	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = true`)
+	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = 'order'`)
 	refused(`ALTER TABLE ks.t WITH transactional_mode = 'off'`, "cdc = false first")
 	refused(`ALTER KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}`, "has cdc enabled")
 	require.Equal(t, codes.InvalidArgument, status.Code(c.stream(0, &changestream.StreamRequest{Position: &changestream.Position{Parts: []*changestream.Position_Part{{}}}}).err()))
@@ -502,7 +502,7 @@ func TestCDCRefused(t *testing.T) {
 	// again alone.
 	c.nodes[0].proxy.opts.CDCRetention = time.Second
 	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = false`)
-	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = true`)
+	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = 'order'`)
 	both := &changestream.StreamRequest{Tables: selects("t", "u"), Start: changestream.Start_START_LATEST}
 	s := c.stream(0, both)
 	s.recv()
@@ -545,7 +545,7 @@ func TestCDCAuth(t *testing.T) {
 		}
 	}
 	admin(`CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}`)
-	admin(`CREATE TABLE ks.t (p int PRIMARY KEY) WITH transactional_mode = 'full' AND cdc = true`)
+	admin(`CREATE TABLE ks.t (p int PRIMARY KEY) WITH transactional_mode = 'full' AND cdc = 'order'`)
 	admin(`CREATE ROLE reader WITH PASSWORD = 'pw' AND LOGIN = true`)
 	open := func(user, pw string) error {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -926,7 +926,7 @@ func TestCDCCopy(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	// Turned on under writes: those made with the older definition are in
 	// the copy, or recorded.
-	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = true`)
+	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = 'order'`)
 	whole := c.follow(changestream.Start_START_COPY, 0.5)
 	half := int64(math.MinInt64 / 5)
 	low := c.follow(changestream.Start_START_COPY, 0, &changestream.TokenRange{First: math.MinInt64, Last: half})

@@ -440,6 +440,15 @@ journal when needed (`AccordCommandStore.loadCommand`).
     for the key (its bootstrap point) holds a write at the TxnID's HLC or
     above, as the read path raises the write HLC above it. `system_views.accord_stats` counts
     `replica_executed` (coordinated) and `executed_here` (as a replica).
+- **Answered early** (`Txn.Early`): a write to tables with `cdc = 'order'`
+  only is answered once its outcome is decided (a quorum of every shard has
+  the decision, the dependencies and the HLC in its journal), and applied in
+  the background, as `cassandra-accord` does. These tables have
+  `transactional_mode = 'full'`: whoever reads them does so with a
+  transaction, or after one, which waits for the write. At most 256
+  (`maxFinishing`) of a node are being applied so; further ones wait for a
+  quorum to apply them. `accord_stats` counts them as `early`. Other tables'
+  writes always wait, as their reads may bypass Accord.
 - **Waiting for recovery coordinator** (`awaitOutcome`): a still-alive
   original coordinator that was preempted by a recovery (e.g. while
   slow/paused) or whose attempt went stale polls replicas (`CheckStatus`)

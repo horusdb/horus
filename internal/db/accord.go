@@ -951,6 +951,22 @@ func (p *proxy) accordBarrierKeys(keys []accord.Key) error {
 	return nil
 }
 
+// accordBarrierRange waits until a quorum has applied every transaction decided
+// before it on the partitions a SELECT may read.
+func (p *proxy) accordBarrierRange(s *selectStmt, e *execCtx) error {
+	lo, hi, empty, err := s.where.tokenRange(e)
+	if err != nil || empty {
+		return err
+	}
+	r := accord.Range{Prefix: string(binary.BigEndian.AppendUint64(nil, uint64(s.t.Storage))), Lo: lo, Hi: hi}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*p.opts.ReadTimeout)
+	defer cancel()
+	if _, err := p.accord.SyncPoint(ctx, r, false); err != nil {
+		return &timeoutError{cl: e.cl}
+	}
+	return nil
+}
+
 // groupWrites assigns writes to the transaction keys of their partitions.
 func groupWrites(keys []accord.Key, writes []write) accord.Writes {
 	// By partition, not just token: two keys of a table may share one.
@@ -1035,6 +1051,14 @@ func (p *proxy) accordCoordinate(u *accordUpdate, keys []accord.Key, kind accord
 	}
 }
 
+// answeredEarly reports whether a client is told that a transaction succeeded
+// once its outcome is decided, without waiting for replicas to apply it: if it
+// writes only to tables with cdc = 'order'. They have transactional_mode
+// 'full', so whoever reads them waits for it (Txn.Early).
+func answeredEarly(sc *Schema, txn *accord.Txn) bool {
+	return txn.Kind == accord.Write && !slices.ContainsFunc(txn.Keys, func(k accord.Key) bool { return cdcTableOf(sc, k) == nil })
+}
+
 func (p *proxy) accordCoordinateOnce(sc *Schema, u *accordUpdate, keys []accord.Key, kind accord.Kind) ([]byte, error) {
 	b, err := json.Marshal(u)
 	if err != nil {
@@ -1053,6 +1077,7 @@ func (p *proxy) accordCoordinateOnce(sc *Schema, u *accordUpdate, keys []accord.
 			}
 		}
 	}
+	txn.Early = answeredEarly(sc, txn)
 	out, err := p.accord.Coordinate(ctx, txn)
 	switch {
 	case errors.Is(err, accord.ErrTimeout), errors.Is(err, accord.ErrInvalidated):
@@ -1142,15 +1167,18 @@ func (p *proxy) accordCAS(mods []boundModification, t *Table, pk []byte) (messag
 	}
 	var out []byte
 	for try := 0; ; try++ {
-		if _, err := p.d.pin(&u, t.Storage); err != nil {
+		sc, err := p.d.pin(&u, t.Storage)
+		if err != nil {
 			return nil, err
 		}
 		b, err := json.Marshal(u)
 		if err != nil {
 			return nil, err
 		}
+		txn := &accord.Txn{Kind: accord.Write, Keys: []accord.Key{key}, Update: b}
+		txn.Early = answeredEarly(sc, txn)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*p.opts.WriteTimeout)
-		out, err = p.accord.Coordinate(ctx, &accord.Txn{Kind: accord.Write, Keys: []accord.Key{key}, Update: b})
+		out, err = p.accord.Coordinate(ctx, txn)
 		cancel()
 		switch {
 		case errors.Is(err, accord.ErrTimeout), errors.Is(err, accord.ErrInvalidated):
@@ -1400,7 +1428,7 @@ func accordStatRows(d *DB) []map[string][]byte {
 		{"range_reads", st.RangeReads}, {"sync_points", st.SyncPoints}, {"watermarks", st.Watermarks}, {"durability_rounds", st.DurabilityRounds},
 		{"preempted", st.Preempted}, {"stale_epoch_or_barrier", st.Stale}, {"timeouts", st.Timeouts},
 		{"majority_rounds", st.MajorityRounds}, {"journal_errors", st.JournalErrors},
-		{"replica_executed", st.ReplicaExecuted}, {"executed_here", st.ExecutedHere}, {"persist_shed", st.PersistShed},
+		{"replica_executed", st.ReplicaExecuted}, {"early", st.Early}, {"executed_here", st.ExecutedHere}, {"persist_shed", st.PersistShed},
 		{"epoch_syncs", st.EpochSyncs},
 		{"commands", int64(st.Commands)}, {"keys", int64(st.Keys)}, {"barriers", int64(st.Barriers)},
 		{"redundant_bounds", int64(st.Redundant)}, {"sync_point_records", int64(st.SyncPointRecords)}, {"cache_bytes", st.CacheBytes}, {"shrunk", st.Shrunk}, {"reloaded", st.Reloaded}, {"bootstrapped_ranges", int64(st.Bootstrapped)}, {"late_owned", st.LateOwned}, {"epoch", st.Epoch}, {"synced_epoch", st.SyncedEpoch},

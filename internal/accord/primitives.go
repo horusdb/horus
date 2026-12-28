@@ -189,6 +189,11 @@ type Txn struct {
 	// definition and execution timestamp alone (a blind write), so its
 	// replicas may compute them (ReplicaExecution.BLIND_WRITE).
 	Blind bool `json:"b,omitempty"`
+	// Early: Coordinate returns once the outcome is decided, before a quorum has
+	// applied it (as cassandra-accord's StandardKeyAdapter.persist does). Only
+	// for data that is read with transactions, which wait for it: any other
+	// read may not see it yet. (Known to the coordinator only.)
+	Early bool `json:"-"`
 }
 
 // Deps are, per key, the conflicting transactions a transaction must follow

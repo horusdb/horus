@@ -46,7 +46,7 @@ func testCDCEndedUnfinished(t *testing.T, stmt string, restart bool) {
 	c.createTables(3, 2, cdcTestTable)
 	c.ok(0, one, `CREATE KEYSPACE ks2 WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}`)
 	c.ok(0, one, `CREATE TYPE ks2.u (a int)`)
-	c.ok(0, one, `CREATE TABLE ks2.t (p int, c int, v int, u frozen<u>, PRIMARY KEY (p, c)) WITH transactional_mode = 'full' AND cdc = true`)
+	c.ok(0, one, `CREATE TABLE ks2.t (p int, c int, v int, u frozen<u>, PRIMARY KEY (p, c)) WITH transactional_mode = 'full' AND cdc = 'order'`)
 	first, let := "ks.t0", ""
 	switch stmt {
 	case `DROP KEYSPACE ks2`:
@@ -200,7 +200,7 @@ func TestCDCForgetSince(t *testing.T) {
 // capture stops and starts again meanwhile.
 func TestCDCSinceLater(t *testing.T) {
 	truncate := []string{`TRUNCATE ks.t0`}
-	restart := []string{`ALTER TABLE ks.t0 WITH cdc = false`, `ALTER TABLE ks.t0 WITH cdc = true`}
+	restart := []string{`ALTER TABLE ks.t0 WITH cdc = false`, `ALTER TABLE ks.t0 WITH cdc = 'order'`}
 	for _, m := range []struct {
 		transactions bool
 		stmts        []string
@@ -285,7 +285,7 @@ func TestCDCSinceMissed(t *testing.T) {
 	req.Position = s.pos
 	require.True(t, time.Now().Before(at), "too slow to test it")
 	time.Sleep(time.Until(at) + 100*time.Millisecond)
-	c.ok(0, one, `ALTER TABLE ks.t0 WITH cdc = true`)
+	c.ok(0, one, `ALTER TABLE ks.t0 WITH cdc = 'order'`)
 	c.restart(2)
 	s = c.stream(0, req)
 	require.Eventually(t, func() bool {

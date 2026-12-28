@@ -14,7 +14,7 @@ import (
 // before its transaction is made. The statement fails for Execute to run it again,
 // on the table there is now. (It succeeded and wrote nothing, or timed out.)
 func TestTruncatedMeanwhile(t *testing.T) {
-	for _, cdc := range []string{"false", "true"} {
+	for _, cdc := range []string{"false", "'order'"} {
 		t.Run("cdc "+cdc, func(t *testing.T) {
 			c := newCDCCluster(t, 3, nil)
 			c.ok(0, one, `CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}`)

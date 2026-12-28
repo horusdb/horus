@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Change data capture
 
-A table with `cdc = true` has its changes recorded in the commit log, and any
+A table with `cdc = 'order'` has its changes recorded in the commit log, and any
 node streams them to clients as they happen: every row inserted, updated or deleted, as it
 was before and as it is after. One stream can have many tables, and begin with
 a copy of them.
@@ -34,7 +34,7 @@ Start the nodes of a cluster with a change stream address
 
 ```sql
 CREATE TABLE shop.orders (id uuid PRIMARY KEY, state text)
-  WITH transactional_mode = 'full' AND cdc = true;
+  WITH transactional_mode = 'full' AND cdc = 'order';
 ```
 
 `cmd/cdc-client` prints the changes of tables as JSON lines. It reconnects by
@@ -309,7 +309,7 @@ same ones in the same order for each key, and hold the same rows when they do.
   "the row before" could then be wrong. It could be supported, with care for
   that, but is not.
 
-`cdc = true` is refused on both.
+`cdc = 'order'` is refused on both. (`cdc = true` is not supported yet.)
 
 ### Capture
 

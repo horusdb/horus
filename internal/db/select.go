@@ -632,6 +632,12 @@ func (s *selectStmt) execute(e *execCtx) (message.Message, error) {
 			if err := d.proxy.accordBarrierKeys(keys); err != nil {
 				return nil, err
 			}
+		} else if d.proxy != nil && !e.local && s.t.accordReads() && s.t.CDCLog != 0 {
+			// Any other read of a table whose writes are answered before they
+			// are applied (answeredEarly): a quorum has them after this.
+			if err := d.proxy.accordBarrierRange(s, e); err != nil {
+				return nil, err
+			}
 		} else if serial && d.proxy != nil && !e.local {
 			// A SERIAL read first runs an Accord read-only transaction on the
 			// partition: every transaction decided before it is applied at a
