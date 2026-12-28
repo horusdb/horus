@@ -256,7 +256,7 @@ func (d *DB) footprintOf(sc *Schema, t *Table, txn *accord.Txn, k accord.Key) (*
 		if err != nil {
 			return nil, err
 		}
-		if !slices.Contains(keys, k) || len(t.Clustering) == 0 || bm.m.staticOnly && len(bm.m.where.ck) == 0 {
+		if !slices.Contains(keys, k) || len(t.Clustering) == 0 || bm.m.ofStaticRow() {
 			continue
 		}
 		if len(bm.m.where.ck) == 0 && bm.m.where.slice == nil {

@@ -190,6 +190,36 @@ func TestClustering(t *testing.T) {
 	require.Equal(t, []string{"2 9"}, s.rows("SELECT DISTINCT p, s FROM ts"))
 }
 
+// TestStaticInsert: an INSERT of static columns needs no clustering columns,
+// and then makes no row; its IF NOT EXISTS is about the static columns only
+// (InsertUpdateIfConditionStaticsTest).
+func TestStaticInsert(t *testing.T) {
+	s := openTest(t, nil)
+	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+	s.ok("USE ks")
+	s.ok("CREATE TABLE t (p int, a int, b int, v int, s int STATIC, PRIMARY KEY (p, a, b))")
+	s.ok("INSERT INTO t (p, s) VALUES (1, 5)")
+	require.Equal(t, []string{"1 null null 5 null"}, s.rows("SELECT * FROM t"))
+	s.ok("INSERT INTO t (p, s) VALUES (?, ?)", 1, 6)
+	s.ok("INSERT INTO t (p, a, b) VALUES (1, 1, 1)")
+	require.Equal(t, []string{"1 1 1 6 null"}, s.rows("SELECT * FROM t"))
+	s.fails("INSERT INTO t (p) VALUES (1)", "Some clustering keys are missing: a")
+	s.fails("INSERT INTO t (p, s, v) VALUES (1, 1, 1)", "Some clustering keys are missing: a")
+	s.fails("INSERT INTO t (p, a, s) VALUES (1, 1, 1)", "Some clustering keys are missing: b")
+	s.fails("INSERT INTO t (p, b, s) VALUES (1, 1, 1)", "Some clustering keys are missing: a")
+	s.fails("INSERT INTO t (s) VALUES (1)", "Some partition key parts are missing: p")
+
+	s.ok("INSERT INTO t (p, a, b, v) VALUES (2, 1, 1, 1)")
+	require.Equal(t, []string{"false"}, s.rows("UPDATE t SET s = 1 WHERE p = 2 IF EXISTS"))
+	require.Equal(t, []string{"false 2 1 1 null 1"}, s.rows("INSERT INTO t (p, a, b, s) VALUES (2, 1, 1, 1) IF NOT EXISTS"))
+	require.Equal(t, []string{"true"}, s.rows("INSERT INTO t (p, s) VALUES (2, 1) IF NOT EXISTS"))
+	require.Equal(t, []string{"2 1 1 1 1"}, s.rows("SELECT * FROM t WHERE p = 2"))
+	require.Equal(t, []string{"false 2 1 1 1 1"}, s.rows("INSERT INTO t (p, s) VALUES (2, 2) IF NOT EXISTS"))
+	require.Equal(t, []string{"true"}, s.rows("UPDATE t SET s = 3 WHERE p = 2 IF EXISTS"))
+	require.Equal(t, []string{"true"}, s.rows("INSERT INTO t (p, s) VALUES (3, 1) IF NOT EXISTS"))
+	require.Equal(t, []string{"false 3 null null 1 null"}, s.rows("INSERT INTO t (p, s) VALUES (3, 1) IF NOT EXISTS"))
+}
+
 func TestPaging(t *testing.T) {
 	s := openTest(t, nil)
 	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")

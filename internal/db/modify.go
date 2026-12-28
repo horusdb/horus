@@ -179,8 +179,12 @@ func (d *DB) prepareModification(s *Schema, session string, raw cql.Statement, v
 		if t.IsCounter() {
 			return nil, invalidf("INSERT statements are not allowed on counter tables, use UPDATE instead")
 		}
+		// Without clustering columns, it can only be of static ones.
+		statics := len(m.ops) > 0 &&
+			!slices.ContainsFunc(m.ops, func(op setOp) bool { return op.col.Kind != Static }) &&
+			!slices.ContainsFunc(t.Clustering, func(c *Column) bool { return seen[c.Name] })
 		for _, c := range append(slices.Clone(t.PartitionKey), t.Clustering...) {
-			if !seen[c.Name] {
+			if !seen[c.Name] && !(statics && c.Kind == Clustering) {
 				what := "Some partition key parts are missing: "
 				if c.Kind == Clustering {
 					what = "Some clustering keys are missing: "
@@ -494,6 +498,12 @@ func (m *modification) writeParams(e *execCtx) (ts int64, ttl int64, err error) 
 	return ts, ttl, nil
 }
 
+// ofStaticRow reports whether it is of a partition's static columns, and of
+// no row.
+func (m *modification) ofStaticRow() bool {
+	return m.staticOnly && len(m.where.ck) == 0
+}
+
 func (m *modification) addMutations(e *execCtx, b *mutation) error {
 	t := m.t
 	ts, ttl, err := m.writeParams(e)
@@ -521,7 +531,7 @@ func (m *modification) addMutations(e *execCtx, b *mutation) error {
 	}
 
 	var ranges []keyRange
-	if len(t.Clustering) > 0 && !(m.staticOnly && len(m.where.ck) == 0) {
+	if len(t.Clustering) > 0 && !m.ofStaticRow() {
 		if ranges, err = m.where.clusteringRanges(e, t); err != nil {
 			return err
 		}

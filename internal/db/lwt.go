@@ -159,6 +159,11 @@ func evalConditions(mods []boundModification, current func(boundModification) ([
 		if err != nil {
 			return false, 0, nil, err
 		}
+		if m.ofStaticRow() && (m.cond.ifNotExists || m.cond.ifExists) && !hasStatics(m.t, vals) {
+			// It is the static columns that exist or not, not the
+			// partition's rows (AbstractBTreePartition.getRow).
+			vals = nil
+		}
 		var row map[*Column][]byte
 		if vals != nil {
 			row = map[*Column][]byte{}
@@ -189,6 +194,16 @@ func evalConditions(mods []boundModification, current func(boundModification) ([
 		}
 	}
 	return true, 0, nil, nil
+}
+
+// hasStatics reports whether a row, of all columns, has a static one.
+func hasStatics(t *Table, vals [][]byte) bool {
+	for i, col := range t.AllColumns() {
+		if i < len(vals) && vals[i] != nil && col.Kind == Static {
+			return true
+		}
+	}
+	return false
 }
 
 // casResult is the result of conditional statements: [applied], and when
