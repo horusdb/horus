@@ -7,7 +7,11 @@
 set -e
 export VTDATAROOT=/vt/vtdataroot EXTRA_MY_CNF=/tmp/extra.cnf
 topo="--topo-implementation etcd2 --topo-global-server-address $ETCD --topo-global-root /vitess/global"
-ctl="vtctldclient --server internal $topo"
+# TLS between Vitess's servers, which both show a certificate, and with clients.
+# (A tablet reaches its MySQL through a Unix socket.)
+serve="--grpc-cert /certs/cert.pem --grpc-key /certs/key.pem"
+reach() { echo "--$1-grpc-ca /certs/ca.pem --$1-grpc-cert /certs/cert.pem --$1-grpc-key /certs/key.pem"; }
+ctl="vtctldclient --server internal $topo $(reach tablet-manager)"
 shards="-55 55-aa aa-"
 
 # MyRocks has no gap locks, so it is not used with REPEATABLE READ. "loose", as
@@ -34,7 +38,7 @@ i=0
 for shard in $shards; do
   (
     mysqlctl --tablet-uid 10$i --mysql-port 3360$i init
-    exec vttablet $topo --tablet-path zone1-10$i --init-keyspace bench --init-shard=$shard --init-tablet-type replica \
+    exec vttablet $topo $serve --grpc-ca /certs/ca.pem $(reach tablet) $(reach tablet-manager) --tablet-path zone1-10$i --init-keyspace bench --init-shard=$shard --init-tablet-type replica \
       --tablet-hostname 127.0.0.1 --port 3361$i --grpc-port 3362$i --service-map grpc-queryservice,grpc-tabletmanager,grpc-updatestream
   ) > /tmp/tablet$i.log 2>&1 &
   i=$((i + 1))
@@ -53,5 +57,6 @@ for shard in $shards; do
   done
   i=$((i + 1))
 done
-exec vtgate $topo --cell zone1 --cells-to-watch zone1 --tablet-types-to-wait PRIMARY --port $PORT --grpc-port $GRPC_PORT \
+exec vtgate $topo $serve $(reach tablet) --mysql-server-ssl-cert /certs/cert.pem --mysql-server-ssl-key /certs/key.pem \
+  --mysql-server-require-secure-transport --cell zone1 --cells-to-watch zone1 --tablet-types-to-wait PRIMARY --port $PORT --grpc-port $GRPC_PORT \
   --mysql-server-port $MYSQL_PORT --mysql-auth-server-impl none --service-map grpc-vtgateservice

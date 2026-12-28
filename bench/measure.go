@@ -23,6 +23,7 @@ type config struct {
 	rate        int
 	steady      time.Duration
 	expire      int
+	load        int
 }
 
 // system is a database being measured. Its tables have a bigint primary key
@@ -50,6 +51,9 @@ type system interface {
 	// purge deletes a table's expired rows until the context ends, if the
 	// system does not by itself.
 	purge(ctx context.Context, table string) error
+	// memory is what all its processes have allocated now.
+	memory() (int64, error)
+	disk() (disk, error)
 }
 
 type kind int
@@ -293,6 +297,17 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 			return r, fmt.Errorf("create %s: %w", t.name, err)
 		}
 	}
+	m, err := s.memory()
+	if err != nil {
+		return r, err
+	}
+	r["memory idle"] = float64(m) / megabyte
+	most := watchMemory(ctx, &wg, s)
+	if cfg.load > 0 {
+		if err := load(ctx, s, r, cfg); err != nil {
+			return r, err
+		}
+	}
 	// Each kind of statement, on both kinds of tables, so that what compiles as
 	// it runs has.
 	for _, table := range []string{warmPlainTable, warmTable} {
@@ -342,6 +357,8 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 			return r, err
 		}
 	}
+	r["memory peak"] = float64(most()) / megabyte
+	log.Printf("  memory: %.0f MB when idle, at most %.0f MB", r["memory idle"], r["memory peak"])
 	return r, nil
 }
 

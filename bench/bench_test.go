@@ -5,7 +5,10 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -61,6 +64,44 @@ func TestSomeRows(t *testing.T) {
 	}
 }
 
+func TestUsage(t *testing.T) {
+	require.EqualValues(t, 12, sumOf("a: 5 kB\nb: 1\naa: 9\na: 7\na:\n", "a:"))
+	require.Greater(t, memoryOf([]int{os.Getpid(), 1 << 30}), int64(megabyte))
+	dir := t.TempDir()
+	before, err := spaceOf(dir)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "x"), make([]byte, megabyte), 0o600))
+	after, err := spaceOf(dir)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, after-before, int64(megabyte))
+}
+
+func TestCerts(t *testing.T) {
+	c, err := makeCerts()
+	require.NoError(t, err)
+	defer c.remove()
+	pair, err := tls.LoadX509KeyPair(c.file("cert.pem"), c.file("key.pem"))
+	require.NoError(t, err)
+	l, err := tls.Listen("tcp", "127.0.0.3:0", &tls.Config{Certificates: []tls.Certificate{pair}})
+	require.NoError(t, err)
+	defer l.Close()
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.(*tls.Conn).Handshake()
+			conn.Close()
+		}
+	}()
+	conn, err := tls.Dial("tcp", l.Addr().String(), c.client())
+	require.NoError(t, err)
+	conn.Close()
+	_, err = tls.Dial("tcp", l.Addr().String(), nil)
+	require.ErrorContains(t, err, "unknown authority")
+}
+
 func TestReport(t *testing.T) {
 	r := &report{cfg: config{rate: 500, expire: 5000}, rounds: 2, replicas: 2}
 	pr, main := target{name: "This PR", horus: true}, target{name: "main", horus: true}
@@ -91,13 +132,19 @@ type fake struct {
 	streams error
 	skip    int64
 	made    atomic.Int64
+	disks   int64
 }
 
 func (f *fake) start(context.Context) error                      { return nil }
 func (f *fake) stop()                                            {}
 func (f *fake) create(context.Context, string, bool, bool) error { return nil }
 func (f *fake) purge(context.Context, string) error              { return nil }
-func (f *fake) tells(kind) bool                                  { return true }
+func (f *fake) memory() (int64, error)                           { return 3 * megabyte, nil }
+func (f *fake) disk() (disk, error) {
+	f.disks++
+	return disk{f.disks * 100 * 1024, 7 * megabyte}, nil
+}
+func (f *fake) tells(kind) bool { return true }
 func (f *fake) send(table string, c change) error {
 	time.Sleep(time.Millisecond)
 	if table != streamTable || f.pass == nil {
@@ -140,7 +187,7 @@ func (f *fake) stream(ctx context.Context, _ string, started func(), pass func(c
 }
 
 func TestMeasure(t *testing.T) {
-	cfg := config{writers: 1, warm: 20 * time.Millisecond, phase: 50 * time.Millisecond, rate: 100, steady: 100 * time.Millisecond}
+	cfg := config{writers: 1, warm: 20 * time.Millisecond, load: 100, phase: 50 * time.Millisecond, rate: 100, steady: 100 * time.Millisecond}
 	r, err := measure(t.Context(), &fake{}, cfg)
 	require.NoError(t, err)
 	for _, k := range []string{"plain SELECT", "plain INSERT", "plain UPDATE", "plain DELETE", "plain mixed", "plain read p99", "plain write p99", "cdc INSERT", "cdc UPDATE", "cdc DELETE", "transactions", "transaction p99", "write p99", "late p99"} {
