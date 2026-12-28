@@ -5,12 +5,14 @@ package db
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/horusdb/horus/changestream"
+	"github.com/horusdb/horus/internal/storage/row"
 )
 
 // pauseExpiry stops the nodes from recording what expires, or lets them again.
@@ -139,6 +141,84 @@ func TestCDCExpiry(t *testing.T) {
 	c.checkLogs(20)
 }
 
+// TestCDCExpiryTombstones: a row of which nothing is left gets one tombstone,
+// others one for each cell that expired. They hide nothing else.
+func TestCDCExpiryTombstones(t *testing.T) {
+	t.Parallel()
+	c := newCDCCluster(t, 1, nil)
+	c.createTable(1, `p int, c int, v int, w int, s int STATIC, m map<int, int>, PRIMARY KEY (p, c)`)
+	tb := c.nodes[0].schema.Load().Keyspaces["ks"].Tables["t"]
+	const at = 5000 // of the transaction
+	now := tb.CDCStart.At/1e6 + 100
+	cell := func(col string, ts, expiry int64) row.Cell {
+		out := row.Cell{Timestamp: ts, LocalDeletionTime: row.NoDeletionTime, Value: []byte{0, 0, 0, 1}}
+		if col != "" {
+			out.Column = tb.byName[col].ID
+		}
+		if expiry != 0 {
+			out.TTL, out.LocalDeletionTime = 50, now+expiry
+		}
+		return out
+	}
+	const row1 = "\x40row"
+	for _, x := range []struct {
+		name, suffix string
+		cells        []row.Cell
+		row          int64 // the row tombstone's timestamp, 0 if none
+		tombs        int   // of cells
+	}{
+		{"all of it", row1, []row.Cell{cell("", 10, -1), cell("v", 10, -1), cell("w", 20, -5)}, 20, 0},
+		{"some", row1, []row.Cell{cell("", 10, 0), cell("v", 10, -1), cell("w", 20, -5)}, 0, 2},
+		{"some yet to", row1, []row.Cell{cell("v", 10, -1), cell("w", 20, 5)}, 0, 1},
+		{"none", row1, []row.Cell{cell("v", 10, 1)}, 0, 0},
+		{"dated later than now", row1, []row.Cell{cell("v", 10, -1), cell("w", at+100, -5)}, 0, 2},
+		{"expired before the log", row1, []row.Cell{cell("v", 10, -1), cell("w", 5, -1000)}, 10, 0},
+		{"static", string([]byte{headerSuffix}), []row.Cell{cell("s", 10, -1)}, 0, 1},
+	} {
+		slices.SortFunc(x.cells, func(a, b row.Cell) int { return row.Compare(&a, &b) })
+		im := &images{dels: deletions{partition: row.NoTimestamp}, rows: map[string][]byte{
+			x.suffix: row.Append(nil, &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}, Cells: x.cells})}}
+		changes, expired, err := im.changes(tb, nil, nil, at, now, true)
+		require.NoError(t, err, x.name)
+		if x.row == 0 && x.tombs == 0 {
+			require.Empty(t, changes, x.name)
+			require.Empty(t, expired, x.name)
+			continue
+		}
+		require.Len(t, changes, 1, x.name)
+		require.Len(t, expired, 1, x.name)
+		got := expired[0].row
+		require.Len(t, got.Cells, x.tombs, x.name)
+		if x.row == 0 {
+			require.True(t, got.Deletion.IsLive(), x.name)
+			continue
+		}
+		require.Equal(t, row.Deletion{MarkedForDeleteAt: x.row, LocalDeletionTime: now}, got.Deletion, x.name)
+	}
+
+	// The row can be written again.
+	s := c.latest(0)
+	c.ok(0, one, `INSERT INTO ks.t (p, c, v, w, m) VALUES (1, 1, 1, 1, {1: 1, 2: 2}) USING TTL 1`)
+	require.Equal(t, []string{`WRITE {p=1 c=1}: {-} -> {p=1 c=1 m={"1": 1, "2": 2} v=1 w=1}`, `DELETE {p=1 c=1}: {p=1 c=1 m={"1": 1, "2": 2} v=1 w=1} -> {-}`}, s.next(2))
+	c.noNotes()
+	lt, err := c.nodes[0].engine.Table(tb.Storage)
+	require.NoError(t, err)
+	it, err := lt.NewIter(nil, nil)
+	require.NoError(t, err)
+	n := 0
+	for ok := it.First(); ok; ok = it.Next() {
+		r, err := row.Decode(it.Value())
+		require.NoError(t, err)
+		require.False(t, r.Deletion.IsLive())
+		require.Empty(t, r.Cells)
+		n++
+	}
+	require.NoError(t, it.Close())
+	require.Equal(t, 1, n)
+	c.ok(0, one, `UPDATE ks.t SET v = 2 WHERE p = 1 AND c = 1`)
+	require.Equal(t, []string{`INSERT {p=1 c=1}: {-} -> {p=1 c=1 v=2}`}, s.next(1))
+}
+
 // TestCDCExpiredBefore: a write to a row that expired, and is not recorded
 // yet, records both, and "before" is what the change before it left.
 func TestCDCExpiredBefore(t *testing.T) {
@@ -163,7 +243,7 @@ func TestCDCExpiredBefore(t *testing.T) {
 		{`UPDATE ks.t SET v = 2 WHERE p = 1 AND c = 0`, `UPDATE {p=1 c=0}: {p=1 c=0 v=1 w=x} -> {p=1 c=0 v=2}`},
 		{`UPDATE ks.t SET v = 3 WHERE p = 1 AND c = 0`, `UPDATE {p=1 c=0}: {p=1 c=0 v=2} -> {p=1 c=0 v=3}`},
 		{`INSERT INTO ks.t (p, c, v, w) VALUES (1, 1, 2, null)`, `WRITE {p=1 c=1}: {-} -> {p=1 c=1 v=2}`},
-		{`DELETE FROM ks.t WHERE p = 1 AND c = 2 IF EXISTS`, `DELETE {p=1 c=2}: {p=1 c=2 v=1 w=x} -> {-}`},
+		{`DELETE FROM ks.t WHERE p = 1 AND c = 2`, `DELETE {p=1 c=2}: {p=1 c=2 v=1 w=x} -> {-}`},
 		{`INSERT INTO ks.t (p, c, v) VALUES (1, 7, 7) IF NOT EXISTS`, `UPDATE {p=1 c=7}: {p=1 c=7 w=x} -> {p=1 c=7 v=7}`},
 		{`DELETE FROM ks.t WHERE p = 1 AND c > 7`, `DELETE {p=1 c=8}: {p=1 c=8 w=x} -> {-}`},
 	} {
@@ -173,8 +253,8 @@ func TestCDCExpiredBefore(t *testing.T) {
 	c.pauseExpiry(false)
 	require.Equal(t, []string{`UPDATE {p=1 c=3}: {p=1 c=3 v=1 w=x} -> {p=1 c=3 v=1}`}, s.next(1))
 	c.noNotes()
-	c.ok(0, one, `DELETE FROM ks.t WHERE p = 1 AND c = 99`)
-	require.Equal(t, []string{`DELETE {p=1 c=99}: {p=1 c=99} -> {-}`}, s.next(1))
+	c.ok(0, one, `INSERT INTO ks.t (p, c, v, w) VALUES (9, 9, 9, null)`)
+	require.Equal(t, []string{`WRITE {p=9 c=9}: {-} -> {p=9 c=9 v=9}`}, s.next(1))
 	require.Empty(t, s.queue)
 	c.checkLogs(10)
 }

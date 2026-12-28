@@ -43,7 +43,7 @@ func TestCDCWhere(t *testing.T) {
 		`UPDATE ks.t SET state = 'paid' WHERE p = 1 AND c = 1`,       // now it is
 		`UPDATE ks.t SET n = 2 WHERE p = 1 AND c = 1`,                // still
 		`UPDATE ks.t SET state = 'done' WHERE p = 1 AND c = 1`,       // no more
-		`DELETE FROM ks.t WHERE p = 1 AND c = 1`,                     // (of a row it may have known)
+		`DELETE FROM ks.t WHERE p = 1 AND c = 1`,                     // (which was not)
 		`INSERT INTO ks.t (p, c, state, n) VALUES (2, 1, 'paid', 1)`, // another partition
 		`UPDATE ks.t SET s = 2 WHERE p = 2`,
 		`UPDATE ks.t SET s = 3 WHERE p = 1`,
@@ -57,10 +57,9 @@ func TestCDCWhere(t *testing.T) {
 		"INSERT {p=1 c=1}: {-} -> {p=1 c=1 n=1}",
 		"UPDATE {p=1 c=1}: {p=1 c=1 n=1} -> {p=1 c=1 n=2}",
 		"DELETE {p=1 c=1}: {p=1 c=1 n=2} -> {-}",
-		"DELETE {p=1 c=1}: {p=1 c=1} -> {-}",
 		"INSERT STATIC {p=1}: {-} -> {p=1}",
 		"INSERT {p=1 c=3}: {-} -> {p=1 c=3 n=3}",
-	}, s.next(6))
+	}, s.next(5))
 	require.Empty(t, s.queue)
 	// (Static rows of every partition: any may have rows it selects.)
 	require.Equal(t, []string{"UPDATE STATIC", "INSERT STATIC", "INSERT {p=7 c"}[1:], func() (out []string) {

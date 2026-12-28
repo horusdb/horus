@@ -24,7 +24,8 @@ import (
 //
 // The transaction that records it (expireMode) reads the rows, like any that
 // changes them, writes tombstones for the cells that expired, with these cells'
-// own timestamps, and records the change. So a cell without a tombstone is one
+// own timestamps (or one for the row, if it has no other), and records the
+// change. So a cell without a tombstone is one
 // whose end no change has recorded, whatever the clock says: that is what
 // "before" is made of (recordedCell). A write that comes to the row between the
 // two records both at once.

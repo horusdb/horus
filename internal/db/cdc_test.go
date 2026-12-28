@@ -319,7 +319,7 @@ func TestCDCChanges(t *testing.T) {
 		{`INSERT INTO ks.t (p, c, v) VALUES (1, 1, 99) IF NOT EXISTS`, nil},
 		{`UPDATE ks.t SET v = 11 WHERE p = 1 AND c = 1 IF v = 10`, []string{`UPDATE {p=1 c=1}: {p=1 c=1 v=10 w=x} -> {p=1 c=1 v=11 w=x}`}},
 		{`DELETE w FROM ks.t WHERE p = 1 AND c = 1`, []string{`UPDATE {p=1 c=1}: {p=1 c=1 v=11 w=x} -> {p=1 c=1 v=11}`}},
-		{`DELETE FROM ks.t WHERE p = 1 AND c = 77`, []string{`DELETE {p=1 c=77}: {p=1 c=77} -> {-}`}},
+		{`DELETE FROM ks.t WHERE p = 1 AND c = 77`, nil}, // there is none
 		{`DELETE FROM ks.t WHERE p = 1 AND c > 77`, nil},
 		{`BEGIN BATCH INSERT INTO ks.t (p, c, v) VALUES (1, 3, 30); INSERT INTO ks.t (p, c, v) VALUES (1, 4, 40); INSERT INTO ks.t (p, c, v) VALUES (1, 5, 50); APPLY BATCH`, []string{
 			`INSERT {p=1 c=3}: {-} -> {p=1 c=3 v=30}`, `INSERT {p=1 c=4}: {-} -> {p=1 c=4 v=40}`, `INSERT {p=1 c=5}: {-} -> {p=1 c=5 v=50}`}},

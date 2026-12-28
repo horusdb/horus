@@ -5,6 +5,7 @@ package db
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -297,9 +298,8 @@ func (d *DB) footprintOf(sc *Schema, t *Table, txn *accord.Txn, k accord.Key) (*
 }
 
 // replacesRows reports whether all that a transaction does to a partition of
-// t is to insert rows with all their columns and to delete rows by their
-// primary keys. What the rows are after it does not depend on what they were,
-// which is then not read.
+// t is to insert rows with all their columns. What the rows are after it does
+// not depend on what they were, which is then not read.
 func (d *DB) replacesRows(sc *Schema, t *Table, txn *accord.Txn, k accord.Key) (bool, error) {
 	var mode struct{ Mode string }
 	if err := unmarshalUpdate(txn, &mode); err != nil || mode.Mode != "write" {
@@ -328,21 +328,12 @@ func (d *DB) replacesRows(sc *Schema, t *Table, txn *accord.Txn, k accord.Key) (
 }
 
 // replacesRows reports whether the statement leaves nothing of what its rows
-// were: an INSERT of every column, or a DELETE of rows by their primary keys.
-// (Not an UPDATE of every column: without a row marker, whether the row is
-// there if all are null depends on what it was.)
+// were, and records a row in their place: an INSERT of every column. (Not an
+// UPDATE of every column: without a row marker, whether the row is there if all
+// are null depends on what it was. Nor a DELETE: the row it deletes is all
+// there is to tell.)
 func (m *modification) replacesRows(e *execCtx) (bool, error) {
-	switch {
-	case m.kind == deleteKind && len(m.ops) == 0:
-		if len(m.t.Clustering) == 0 {
-			return true, nil
-		}
-		if len(m.where.ck) == 0 {
-			return false, nil
-		}
-		ranges, err := m.where.clusteringRanges(e, m.t)
-		return err == nil && !slices.ContainsFunc(ranges, func(r keyRange) bool { return !r.point }), err
-	case m.kind != insertKind:
+	if m.kind != insertKind {
 		return false, nil
 	}
 	set := map[*Column]bool{}
@@ -608,7 +599,7 @@ func captureChanges(sc *Schema, txn *accord.Txn, at accord.Timestamp, all map[st
 			return err
 		}
 		p := partitionPrefix(pk)
-		changes, expired, err := im.changes(t, p, ws, u.NowSec, u.Mode == expireMode)
+		changes, expired, err := im.changes(t, p, ws, at.HLC, u.NowSec, u.Mode == expireMode)
 		if err != nil {
 			return err
 		}
@@ -624,12 +615,12 @@ func captureChanges(sc *Schema, txn *accord.Txn, at accord.Timestamp, all map[st
 	return nil
 }
 
-// changes returns the changes writes make to a partition's rows: the static
+// changes returns the changes writes, made at a time, make to a partition's rows: the static
 // row's first, then the rows', in clustering order. They include that cells of
 // these rows expired, unless an earlier one did: expired has the tombstones to
 // write for them, so that no later one does. With expire, the changes are that
 // cells of the rows read expired.
-func (im *images) changes(t *Table, p []byte, writes []write, nowSec int64, expire bool) (changes []*cdcChange, expired []expiredRow, err error) {
+func (im *images) changes(t *Table, p []byte, writes []write, at, nowSec int64, expire bool) (changes []*cdcChange, expired []expiredRow, err error) {
 	dels := deletions{partition: im.dels.partition, ranges: slices.Clone(im.dels.ranges)}
 	newDels := deletions{partition: row.NoTimestamp}
 	written := map[string][]byte{}
@@ -681,8 +672,8 @@ func (im *images) changes(t *Table, p []byte, writes []write, nowSec int64, expi
 	}
 	sort.Strings(touched) // (headerSuffix is below every row's)
 	// state is the row after the change, or the row before it, and what
-	// expired of the first.
-	state := func(suffix string, value []byte, dels *deletions, before bool) (*row.Row, []row.Cell, error) {
+	// expired of the first, as tombstones.
+	state := func(suffix string, value []byte, dels *deletions, before bool) (*row.Row, *row.Row, error) {
 		if value == nil {
 			return nil, nil, nil
 		}
@@ -698,14 +689,27 @@ func (im *images) changes(t *Table, p []byte, writes []write, nowSec int64, expi
 		default:
 			del = max(del, dels.deletedAt([]byte(suffix)))
 		}
-		var cells, gone []row.Cell
+		var cells []row.Cell
+		var gone *row.Row
 		for _, c := range r.Cells {
 			switch {
 			case c.Timestamp <= del:
 			case c.IsLive(nowSec) || before && recordedCell(t, &c):
 				cells = append(cells, c)
 			case recordedCell(t, &c):
-				gone = append(gone, row.Cell{Column: c.Column, Path: c.Path, Timestamp: c.Timestamp, LocalDeletionTime: nowSec})
+				if gone == nil {
+					gone = &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}}
+				}
+				gone.Cells = append(gone.Cells, row.Cell{Column: c.Column, Path: c.Path, Timestamp: c.Timestamp, LocalDeletionTime: nowSec})
+			}
+		}
+		if gone != nil && len(cells) == 0 && (suffix == "" || suffix[0] != headerSuffix) {
+			// Nothing of the row is left: one tombstone for it all. (Unless a
+			// cell is dated later than now, from before the table's writes went
+			// through Accord: it would hide writes to come.)
+			newest := slices.MaxFunc(gone.Cells, func(a, b row.Cell) int { return cmp.Compare(a.Timestamp, b.Timestamp) }).Timestamp
+			if newest < at {
+				gone = &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: newest, LocalDeletionTime: nowSec}}
 			}
 		}
 		cells = knownCells(t, cells)
@@ -738,10 +742,10 @@ func (im *images) changes(t *Table, p []byte, writes []write, nowSec int64, expi
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(gone) > 0 {
-			expired = append(expired, expiredRow{[]byte(suffix), &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}, Cells: gone}})
+		if gone != nil {
+			expired = append(expired, expiredRow{[]byte(suffix), gone})
 		}
-		if expire && (len(gone) == 0 || after != nil && !lostColumn(t, gone)) {
+		if expire && (gone == nil || after != nil && !lostColumn(t, gone.Cells)) {
 			continue // as it was, to those who read it
 		}
 		if im.unread || before != nil || after != nil {
