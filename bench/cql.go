@@ -104,6 +104,15 @@ func (c *cql) transaction(ctx context.Context, table string, ids []int64, note s
 	return c.exec(ctx, transactionCQL(table), args...)
 }
 
+func (c *cql) mixedTransaction(ctx context.Context, table string, m mix, note string) error {
+	const insert = "INSERT INTO bench.%s (id, state, amount, note, exp) VALUES (?, 'new', 1, ?, 0);\n"
+	q := "BEGIN TRANSACTION\nSELECT note FROM bench." + table + " WHERE id = ?;\nUPDATE bench." + table + " SET note = ? WHERE id = ?;\n" +
+		fmt.Sprintf(insert, table) + fmt.Sprintf(insert, mixTable) + "COMMIT TRANSACTION -- batch\n"
+	s := c.sessions[c.next.Add(1)%uint64(len(c.sessions))]
+	var old string
+	return s.Query(q, m.read, note, m.update, m.insert, note, m.expiring, note).ScanContext(ctx, &old)
+}
+
 func (c *cql) read(ctx context.Context, table string, id int64) error {
 	var state, note string
 	var amount int
@@ -111,6 +120,13 @@ func (c *cql) read(ctx context.Context, table string, id int64) error {
 	s := c.sessions[c.next.Add(1)%uint64(len(c.sessions))]
 	return s.Query(`SELECT state, amount, note, exp FROM bench.`+table+` WHERE id = ?`, id).ScanContext(ctx, &state, &amount, &note, &exp)
 }
+
+// defaultTTL has all rows of a table expire.
+func (c *cql) defaultTTL(ctx context.Context, table string) error {
+	return c.exec(ctx, fmt.Sprintf(`ALTER TABLE bench.%s WITH default_time_to_live = %d`, table, mixTTL))
+}
+
+func (c *cql) createUnordered(context.Context, string) (bool, error) { return false, nil }
 
 // purge: rows expire by themselves.
 func (c *cql) purge(context.Context, string) error { return nil }

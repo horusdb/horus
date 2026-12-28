@@ -85,11 +85,23 @@ func (r *report) tables() (out []struct {
 		line{"A second, at full speed", "transactions", "%.0f", true},
 		line{fmt.Sprintf("Median, at %d a second", max(1, r.cfg.rate/transactionRows)), "transaction p50", "%.1f ms", false},
 		line{fmt.Sprintf("99%%, at %d a second", max(1, r.cfg.rate/transactionRows)), "transaction p99", "%.1f ms", false})
+	add("With CDC: transactions with a `SELECT`, an `UPDATE`, an `INSERT`, and an `INSERT` of a row that expires",
+		line{"A second, at full speed", "mixed transactions", "%.0f", true},
+		line{fmt.Sprintf("Median, at %d a second", max(1, r.cfg.rate/transactionRows)), "mixed transaction p50", "%.1f ms", false},
+		line{fmt.Sprintf("99%%, at %d a second", max(1, r.cfg.rate/transactionRows)), "mixed transaction p99", "%.1f ms", false})
 	add(fmt.Sprintf("With CDC: at %d writes per second", r.cfg.rate),
 		line{"Write, median", "write p50", "%.1f ms", false},
 		line{"Write, 99%", "write p99", "%.1f ms", false},
 		line{"From the write to its change, median", "late p50", "%.0f ms", false},
 		line{"From the write to its change, 99%", "late p99", "%.0f ms", false})
+	add("With CDC that has no order (Horus's `cdc = true`): writes per second at full speed",
+		line{"`INSERT`", "unordered INSERT", "%.0f", true},
+		line{"`UPDATE`", "unordered UPDATE", "%.0f", true},
+		line{"`DELETE`", "unordered DELETE", "%.0f", true},
+		line{fmt.Sprintf("Write, median, at %d a second", r.cfg.rate), "unordered write p50", "%.1f ms", false},
+		line{fmt.Sprintf("Write, 99%%, at %d a second", r.cfg.rate), "unordered write p99", "%.1f ms", false},
+		line{"From the write to its change, median", "unordered late p50", "%.0f ms", false},
+		line{"From the write to its change, 99%", "unordered late p99", "%.0f ms", false})
 	if r.cfg.expire > 0 {
 		add(fmt.Sprintf("With CDC: %d rows expire in the same second", r.cfg.expire),
 			line{"From the expiry to its change, median", "expiry p50", "%.1f s", false},
@@ -131,7 +143,7 @@ func (r *report) markdown() string {
 - All write to disk before they acknowledge. With 2 replicas, both have to; Vitess writes each row once. The rows read are few enough to be in memory.
 - Clients, nodes and the consumer talk over TLS, and nodes check each other's certificates.
 - Memory is what the processes have allocated, without files the operating system keeps in memory. Cassandra takes the 1.5 GB of heap each node is given, whether it needs them or not. What is written to the disk wears an SSD: logs, and data that is written again as files are merged. A row has about 250 bytes, and both replicas count. The disk space has the logs, some of which are made at their full size at the start.
-- **Horus**: without CDC it is an ordinary table. One with CDC also has transactions (transactional_mode = 'full'), which is most of what CDC costs. An update and a delete read the old row, and send it.
+- **Horus**: without CDC it is an ordinary table. One with CDC (cdc = 'order') also has transactions (transactional_mode = 'full'), which is most of what CDC costs. An update and a delete read the old row, and send it. With cdc = true there are no transactions, and each replica records the changes on its own: they have no order that all agree on.
 - **Cassandra**: the same modes. Its CDC does not have what transactions write, so there are no changes to receive (–): only the writes compare.
 - **Vitess**: each shard has a MySQL of its own (Percona Server with MyRocks). The binlog always has the changes, so "without CDC" only means without a consumer. A transaction commits in one shard after the other (transaction_mode MULTI): others see parts of it, and a failure leaves a part. In Horus and Cassandra it is all or nothing. MySQL has no rows that expire: a job deletes them every second, %d at a time in each shard.
 </details>

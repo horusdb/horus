@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -79,10 +80,34 @@ func (h *horus) stop() {
 
 func (h *horus) create(ctx context.Context, table string, cdc, _ bool) error {
 	q := `CREATE TABLE bench.` + table + ` (` + columns + `)`
-	if cdc {
-		q += ` WITH transactional_mode = 'full' AND cdc = 'order'`
+	if !cdc {
+		return h.exec(ctx, q)
 	}
-	return h.exec(ctx, q)
+	if err := h.exec(ctx, q+` WITH transactional_mode = 'full' AND cdc = 'order'`); err != nil {
+		return err
+	}
+	// Before 'order' there was, it was called true, and other values were false.
+	var on bool
+	if err := h.sessions[0].Query(`SELECT cdc FROM system_schema.tables WHERE keyspace_name = 'bench' AND table_name = ?`, table).ScanContext(ctx, &on); err != nil || on {
+		return err
+	}
+	return h.exec(ctx, `ALTER TABLE bench.`+table+` WITH cdc = true`)
+}
+
+func (h *horus) createExpiring(ctx context.Context, table string) error {
+	if err := h.create(ctx, table, true, true); err != nil {
+		return err
+	}
+	return h.defaultTTL(ctx, table)
+}
+
+// createUnordered: a horus from before it has none, and refuses it.
+func (h *horus) createUnordered(ctx context.Context, table string) (bool, error) {
+	err := h.exec(ctx, `CREATE TABLE bench.`+table+` (`+columns+`) WITH cdc = true`)
+	if err != nil && strings.Contains(err.Error(), "needs transactional_mode 'full'") {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (h *horus) memory() (int64, error) {

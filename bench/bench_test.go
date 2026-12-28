@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -128,11 +129,14 @@ func TestReport(t *testing.T) {
 
 // fake is a system whose stream can fail, or miss changes.
 type fake struct {
-	pass    func(change)
+	mu      sync.Mutex
+	pass    map[string]func(change) // by table
 	streams error
 	skip    int64
 	made    atomic.Int64
 	disks   int64
+	// unordered: it has such a table.
+	unordered bool
 }
 
 func (f *fake) start(context.Context) error                      { return nil }
@@ -147,11 +151,14 @@ func (f *fake) disk() (disk, error) {
 func (f *fake) tells(kind) bool { return true }
 func (f *fake) send(table string, c change) error {
 	time.Sleep(time.Millisecond)
-	if table != streamTable || f.pass == nil {
+	f.mu.Lock()
+	pass := f.pass[table]
+	f.mu.Unlock()
+	if pass == nil {
 		return nil
 	}
 	if f.made.Add(1) != f.skip {
-		f.pass(c)
+		pass(c)
 	}
 	return nil
 }
@@ -172,14 +179,32 @@ func (f *fake) transaction(_ context.Context, table string, ids []int64, note st
 	}
 	return nil
 }
+func (f *fake) mixedTransaction(_ context.Context, table string, m mix, note string) error {
+	if m.read == m.update {
+		return errors.New("the row read is the one updated")
+	}
+	for _, k := range []kind{updated, inserted} {
+		if err := f.send(table, change{kind: k, note: note}); err != nil {
+			return err
+		}
+	}
+	return f.send(mixTable, change{kind: inserted, note: note})
+}
+func (f *fake) createExpiring(context.Context, string) error          { return nil }
+func (f *fake) createUnordered(context.Context, string) (bool, error) { return f.unordered, nil }
 func (f *fake) read(context.Context, string, int64) error {
 	time.Sleep(time.Millisecond)
 	return nil
 }
-func (f *fake) stream(ctx context.Context, _ string, started func(), pass func(change)) error {
-	f.pass = pass
+func (f *fake) stream(ctx context.Context, table string, started func(), pass func(change)) error {
+	f.mu.Lock()
+	if f.pass == nil {
+		f.pass = map[string]func(change){}
+	}
+	f.pass[table] = pass
+	f.mu.Unlock()
 	started()
-	if f.streams != nil {
+	if f.streams != nil && table == streamTable {
 		return f.streams
 	}
 	<-ctx.Done()
@@ -188,9 +213,9 @@ func (f *fake) stream(ctx context.Context, _ string, started func(), pass func(c
 
 func TestMeasure(t *testing.T) {
 	cfg := config{writers: 1, warm: 20 * time.Millisecond, load: 100, phase: 50 * time.Millisecond, rate: 100, steady: 100 * time.Millisecond}
-	r, err := measure(t.Context(), &fake{}, cfg)
+	r, err := measure(t.Context(), &fake{unordered: true}, cfg)
 	require.NoError(t, err)
-	for _, k := range []string{"plain SELECT", "plain INSERT", "plain UPDATE", "plain DELETE", "plain mixed", "plain read p99", "plain write p99", "cdc INSERT", "cdc UPDATE", "cdc DELETE", "transactions", "transaction p99", "write p99", "late p99"} {
+	for _, k := range []string{"plain SELECT", "plain INSERT", "plain UPDATE", "plain DELETE", "plain mixed", "plain read p99", "plain write p99", "cdc INSERT", "cdc UPDATE", "cdc DELETE", "transactions", "transaction p99", "mixed transactions", "mixed transaction p99", "unordered INSERT", "unordered UPDATE", "unordered DELETE", "unordered write p99", "unordered late p99", "write p99", "late p99"} {
 		require.Positive(t, r[k], k)
 	}
 	// A stream that breaks is what is reported, not what that interrupted.

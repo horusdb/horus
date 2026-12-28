@@ -173,6 +173,35 @@ func (v *vitessCluster) transaction(ctx context.Context, table string, ids []int
 	return tx.Commit()
 }
 
+func (v *vitessCluster) mixedTransaction(ctx context.Context, table string, m mix, note string) error {
+	tx, err := v.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var old string
+	if err := tx.QueryRowContext(ctx, `SELECT note FROM `+table+` WHERE id = ?`, m.read).Scan(&old); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET note = ? WHERE id = ?`, note, m.update); err != nil {
+		return err
+	}
+	const insert = `INSERT INTO %s (id, state, amount, note, exp) VALUES (?, 'new', 1, ?, ?)`
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(insert, table), m.insert, note, 0); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(insert, mixTable), m.expiring, note, time.Now().Unix()+mixTTL); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (v *vitessCluster) createExpiring(ctx context.Context, table string) error {
+	return v.create(ctx, table, true, true)
+}
+
+func (v *vitessCluster) createUnordered(context.Context, string) (bool, error) { return false, nil }
+
 func (v *vitessCluster) read(ctx context.Context, table string, id int64) error {
 	var state, note string
 	var amount int
