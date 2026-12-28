@@ -39,6 +39,9 @@ type selectStmt struct {
 	md               []*message.ColumnMetadata
 	json             bool
 	groupBy          []*Column // a prefix of the primary key
+	// orStatics: if none of the rows selected exists, the partition's static
+	// columns are returned, as they are without clustering restrictions.
+	orStatics bool
 }
 
 type selKind uint8
@@ -784,6 +787,11 @@ func mustPK(p []byte) []byte {
 	return pk
 }
 
+// chunk is how many rows are read before they are decoded: what the query
+// still needs (some may be deleted), so LIMIT 1 reads a few rows, not a
+// thousand.
+func (q *query) chunk() int { return int(min(max(q.limit-q.count, 16), 1024)) }
+
 func (q *query) done() bool { return q.full || q.count >= q.limit }
 
 // scan reads every partition in the token range.
@@ -998,7 +1006,7 @@ func (q *query) readPartitionIter(it iterator, p []byte, pk [][]byte) error {
 			}
 			rows = append(rows, kv{slices.Clone(k), slices.Clone(it.Value())})
 			valid = it.Next()
-			if len(rows) >= 1024 && !q.s.reversed {
+			if len(rows) >= q.chunk() && !q.s.reversed {
 				// Stream long partitions in chunks.
 				if err := q.emitRows(p, pk, static, dels, rows, false); err != nil {
 					return err
@@ -1106,9 +1114,6 @@ func (q *query) readPartitionReversed(rs reverseSource, p []byte, pk [][]byte) e
 	q.inOrder = true
 	defer func() { q.inOrder = false }()
 	var rows []kv
-	// Rows are read in chunks sized to what the query still needs (some
-	// may be deleted), so LIMIT 1 reads a few rows, not a thousand.
-	chunk := func() int { return int(min(max(q.limit-q.count, 16), 1024)) }
 	for i := len(spans) - 1; i >= 0; i-- {
 		lo := append(slices.Clip(p), spans[i].lo...)
 		hi := append(slices.Clip(p), spans[i].hi...)
@@ -1121,7 +1126,7 @@ func (q *query) readPartitionReversed(rs reverseSource, p []byte, pk [][]byte) e
 		for ok := it.SeekLT(hi); ok && bytes.Compare(it.Key(), lo) >= 0; ok = it.Prev() {
 			rows = append(rows, kv{slices.Clone(it.Key()), slices.Clone(it.Value())})
 			rowsReadBackward.Add(1)
-			if len(rows) >= chunk() {
+			if len(rows) >= q.chunk() {
 				if err := q.emitRows(p, pk, static, dels, rows, false); err != nil {
 					return err
 				}
@@ -1174,12 +1179,9 @@ func (q *query) emitRows(p []byte, pk [][]byte, static []row.Cell, dels deletion
 		slices.Reverse(rows)
 	}
 	if s.distinct {
-		if !last {
-			return nil
-		}
 		any := len(liveStatic) > 0
 		for _, r := range rows {
-			if any {
+			if any || q.part.anyLive {
 				break
 			}
 			rd, err := q.decodeRow(r, p, pk, liveStatic, &dels)
@@ -1188,10 +1190,12 @@ func (q *query) emitRows(p []byte, pk [][]byte, static []row.Cell, dels deletion
 			}
 			any = rd != nil
 		}
-		if any && !(q.resume != nil && bytes.Compare(p, q.resume.lastKey) <= 0) {
-			return q.output(&rowData{pk: pk, statics: liveStatic}, p, true)
+		if !any || q.part.anyLive || q.resume != nil && bytes.Compare(p, q.resume.lastKey) <= 0 {
+			return nil
 		}
-		return nil
+		// (anyLive: the rows may come in several calls)
+		q.part.anyLive = true
+		return q.output(&rowData{pk: pk, statics: liveStatic}, p, true)
 	}
 	grouping := len(s.groupBy) > 0
 	for _, r := range rows {
@@ -1231,7 +1235,7 @@ func (q *query) emitRows(p []byte, pk [][]byte, static []row.Cell, dels deletion
 	}
 	// A partition with static data but no rows returns one row of its
 	// static columns when the clustering is unrestricted.
-	if last && !q.part.anyLive && len(liveStatic) > 0 && len(t.Clustering) > 0 && q.ranges == nil && !q.done() && q.partLeft > 0 {
+	if last && !q.part.anyLive && len(liveStatic) > 0 && len(t.Clustering) > 0 && (q.ranges == nil || s.orStatics) && !q.done() && q.partLeft > 0 {
 		if q.resume != nil && bytes.HasPrefix(q.resume.lastKey, p) {
 			return nil
 		}

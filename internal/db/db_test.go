@@ -18,6 +18,7 @@ type session struct {
 	t  *testing.T
 	d  *DB
 	ks string
+	cl primitive.ConsistencyLevel
 }
 
 func openTest(t *testing.T, fs vfs.FS) *session {
@@ -66,7 +67,7 @@ func (s *session) run(q string, args ...any) message.Message {
 		}
 	}
 	_ = vm
-	res := s.d.Execute(p, &RequestOptions{Values: vals, Version: primitive.ProtocolVersion4})
+	res := s.d.Execute(p, &RequestOptions{Values: vals, Version: primitive.ProtocolVersion4, Consistency: s.cl})
 	if sk, ok := res.(*message.SetKeyspaceResult); ok {
 		s.ks = sk.Keyspace
 	}
@@ -214,10 +215,141 @@ func TestStaticInsert(t *testing.T) {
 	require.Equal(t, []string{"false 2 1 1 null 1"}, s.rows("INSERT INTO t (p, a, b, s) VALUES (2, 1, 1, 1) IF NOT EXISTS"))
 	require.Equal(t, []string{"true"}, s.rows("INSERT INTO t (p, s) VALUES (2, 1) IF NOT EXISTS"))
 	require.Equal(t, []string{"2 1 1 1 1"}, s.rows("SELECT * FROM t WHERE p = 2"))
-	require.Equal(t, []string{"false 2 1 1 1 1"}, s.rows("INSERT INTO t (p, s) VALUES (2, 2) IF NOT EXISTS"))
+	require.Equal(t, []string{"false 2 1 1 1 null"}, s.rows("INSERT INTO t (p, s) VALUES (2, 2) IF NOT EXISTS"))
 	require.Equal(t, []string{"true"}, s.rows("UPDATE t SET s = 3 WHERE p = 2 IF EXISTS"))
 	require.Equal(t, []string{"true"}, s.rows("INSERT INTO t (p, s) VALUES (3, 1) IF NOT EXISTS"))
 	require.Equal(t, []string{"false 3 null null 1 null"}, s.rows("INSERT INTO t (p, s) VALUES (3, 1) IF NOT EXISTS"))
+}
+
+// TestStaticConditions: conditions on static columns hold whether the row
+// written exists or not, and those on regular ones need a row
+// (InsertUpdateIfConditionStaticsTest).
+func TestStaticConditions(t *testing.T) {
+	s := openTest(t, nil)
+	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+	s.ok("USE ks")
+	staticConditions(t, s, "")
+
+	// A condition on static columns reads the partition's first row, not all.
+	s.ok("CREATE TABLE big (p int, c int, s int STATIC, PRIMARY KEY (p, c))")
+	for c := range 5000 {
+		s.ok("INSERT INTO big (p, c) VALUES (1, ?)", c)
+	}
+	s.ok("INSERT INTO big (p, s) VALUES (1, 1)")
+	require.Less(t, testing.AllocsPerRun(5, func() {
+		require.Equal(t, []string{"false 1"}, s.rows("UPDATE big SET s = 3 WHERE p = 1 IF s = 2"))
+	}), 2000.0)
+}
+
+// TestStaticConditionsCluster is TestStaticConditions on three nodes, of
+// tables of both modes.
+func TestStaticConditionsCluster(t *testing.T) {
+	for name, options := range map[string]string{"off": "", "full": " WITH transactional_mode = 'full'"} {
+		t.Run(name, func(t *testing.T) {
+			c := newTestCluster(t, 3)
+			s := &session{t: t, d: c.nodes[1], cl: primitive.ConsistencyLevelQuorum}
+			s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
+			s.ok("USE ks")
+			staticConditions(t, s, options)
+		})
+	}
+}
+
+// TestDistinctLongPartition: a partition's rows are read in chunks, and
+// SELECT DISTINCT returns it whatever the last one holds.
+func TestDistinctLongPartition(t *testing.T) {
+	s := openTest(t, nil)
+	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+	s.ok("USE ks")
+	s.ok("CREATE TABLE t (p int, c int, PRIMARY KEY (p, c))")
+	for c := range 2048 {
+		if c < 32 {
+			s.ok("INSERT INTO t (p, c) VALUES (1, ?)", c)
+		}
+		s.ok("INSERT INTO t (p, c) VALUES (2, ?)", c)
+	}
+	for _, q := range []string{"SELECT DISTINCT p FROM t", "SELECT DISTINCT p FROM t LIMIT 5"} {
+		require.Equal(t, []string{"1", "2"}, s.rows(q), q)
+	}
+	require.Equal(t, []string{"1"}, s.rows("SELECT DISTINCT p FROM t WHERE p = 1 LIMIT 1"))
+}
+
+func staticConditions(t *testing.T, s *session, options string) {
+	check := func(q string, want ...string) {
+		t.Helper()
+		require.Equal(t, want, s.rows(q), q)
+	}
+	// testStaticColumnsCas
+	s.ok("CREATE TABLE c (id int, k text, version int STATIC, v text, PRIMARY KEY (id, k))" + options)
+	s.ok("INSERT INTO c (id, k, v) VALUES (1, 'foo', 'foo')")
+	check("INSERT INTO c (id, k, version) VALUES (1, 'foo', 1) IF NOT EXISTS", "false 1 foo foo null")
+	check("INSERT INTO c (id, version) VALUES (1, 1) IF NOT EXISTS", "true")
+	check("SELECT * FROM c", "1 foo foo 1")
+	s.ok("DELETE FROM c WHERE id = 1")
+	s.ok("INSERT INTO c (id, version) VALUES (0, 0)")
+	check("UPDATE c SET v = 'foo', version = 1 WHERE id = 0 AND k = 'k1' IF version = NULL", "false 0")
+	check("UPDATE c SET v = 'foo', version = 1 WHERE id = 0 AND k = 'k1' IF version = 0", "true")
+	check("UPDATE c SET v = 'bar', version = 1 WHERE id = 0 AND k = 'k2' IF version = 0", "false 1")
+	check("SELECT * FROM c", "0 k1 foo 1")
+	check("UPDATE c SET v = 'bar', version = 2 WHERE id = 0 AND k = 'k2' IF version = 1", "true")
+	check("SELECT * FROM c", "0 k1 foo 2", "0 k2 bar 2")
+	check("UPDATE c SET version = 3 WHERE id = 0 IF version = 1", "false 2")
+	check("BEGIN BATCH UPDATE c SET v = 'row3' WHERE id = 0 AND k = 'k3' IF version = 2; "+
+		"UPDATE c SET version = 3 WHERE id = 0 IF version = 2; APPLY BATCH", "true")
+	check("SELECT * FROM c", "0 k1 foo 3", "0 k2 bar 3", "0 k3 row3 3")
+	// A row that does not exist, in a partition with static columns.
+	check("UPDATE c SET v = 'x' WHERE id = 0 AND k = 'new' IF EXISTS", "false")
+	check("DELETE FROM c WHERE id = 0 AND k = 'new' IF EXISTS", "false")
+	check("UPDATE c SET v = 'x' WHERE id = 0 AND k = 'new' IF v = 'y'", "false")
+	check("UPDATE c SET v = 'x' WHERE id = 0 AND k = 'new' IF v = 'y' AND version = 3", "false null 3")
+	check("UPDATE c SET v = 'x' WHERE id = 0 AND k = 'new' IF v = NULL AND version = 3", "true")
+	check("INSERT INTO c (id, k, v) VALUES (0, 'new2', 'x') IF NOT EXISTS", "true")
+	check("DELETE FROM c WHERE id = 0 AND k = 'new2' IF version = 4", "false 3")
+	check("DELETE FROM c WHERE id = 0 AND k = 'new2' IF version = 3", "true")
+	check("UPDATE c SET v = 'x' WHERE id = 9 AND k = 'new' IF version = 1", "false")
+	check("UPDATE c SET v = 'x' WHERE id = 9 AND k = 'new' IF version = NULL", "true")
+
+	// InsertUpdateIfConditionTest.testConditionalDelete
+	s.ok("CREATE TABLE d (k int, i int, s int STATIC, v1 int, v2 int, PRIMARY KEY (k, i))" + options)
+	s.ok("INSERT INTO d (k, i, v1, v2, s) VALUES (1, 1, 1, 1, 1)")
+	check("DELETE FROM d WHERE k = 1 AND i = 1 IF EXISTS", "true")
+	check("DELETE v1 FROM d WHERE k = 1 AND i = 1 IF EXISTS", "false")
+	check("DELETE v1 FROM d WHERE k = 1 AND i = 1 IF s = 5", "false 1")
+	check("DELETE v1 FROM d WHERE k = 1 AND i = 1 IF v1 = 1 AND v2 = 1", "false")
+	check("DELETE v1 FROM d WHERE k = 1 AND i = 1 IF v1 = 1 AND v2 = 1 AND s = 1", "false null null 1")
+	check("DELETE v1 FROM d WHERE k = 1 AND i = 5 IF s = 1", "true")
+
+	// testStaticColumnsCasDelete, testStaticColumnsCasUpdate
+	s.ok("CREATE TABLE u (pk int, ck int, s int STATIC, v int, PRIMARY KEY (pk, ck))" + options)
+	for ck := 1; ck <= 7; ck += 2 {
+		s.ok("INSERT INTO u (pk, ck, v) VALUES (1, ?, ?)", ck, ck+1)
+	}
+	s.ok("INSERT INTO u (pk, s) VALUES (1, 1)")
+	check("DELETE s FROM u WHERE pk = 1 IF s = 2", "false 1")
+	check("DELETE s FROM u WHERE pk = 1 IF s = 1", "true")
+	check("DELETE s FROM u WHERE pk = 1 IF s = 1", "false null")
+	check("UPDATE u SET s = 1 WHERE pk = 1 IF s = NULL", "true")
+	const all = "DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to "
+	s.fails("DELETE s FROM u WHERE pk = 1 AND ck = 1 IF s = 1", "Invalid restrictions on clustering columns since the DELETE statement modifies only static columns")
+	s.fails("DELETE s, v FROM u WHERE pk = 1 IF s = 1", all+"delete non static columns")
+	s.fails("DELETE FROM u WHERE pk = 1 IF s = 1", all+"delete non static columns")
+	s.fails("DELETE FROM u WHERE pk = 1 IF EXISTS", all+"delete non static columns")
+	s.fails("DELETE FROM u WHERE pk = 1 AND ck > 1 IF v = 1", all+"delete non static columns")
+	s.fails("DELETE s FROM u WHERE pk = 1 IF v = 2 AND s = 1", all+"use IF condition on non static columns")
+	check("DELETE v FROM u WHERE pk = 1 AND ck = 1 IF v = 2 AND s = 2", "false 2 1")
+	check("DELETE v FROM u WHERE pk = 1 AND ck = 1 IF v = 2 AND s = 1", "true")
+	check("DELETE s FROM u WHERE pk = 1 AND ck = 5 IF v = 10", "false 6")
+	check("DELETE s FROM u WHERE pk = 1 AND ck = 5 IF v = 6", "true")
+	check("SELECT * FROM u", "1 1 null null", "1 3 null 4", "1 5 null 6", "1 7 null 8")
+	s.fails("UPDATE u SET s = 3 WHERE pk = 1 AND ck = 1 IF s = 1", "Invalid restrictions on clustering columns since the UPDATE statement modifies only static columns")
+	s.fails("UPDATE u SET s = 3, v = 1 WHERE pk = 1 IF s = 1", "Some clustering keys are missing: ck")
+	s.fails("UPDATE u SET s = 3 WHERE pk = 1 IF v = 4 AND s = 2", "Some clustering keys are missing: ck")
+	check("UPDATE u SET s = 3 WHERE pk = 1 AND ck = 3 IF v = 5", "false 4")
+	check("UPDATE u SET s = 3 WHERE pk = 1 AND ck = 3 IF v = 4", "true")
+	check("UPDATE u SET s = 4 WHERE pk = 1 AND ck = 99 IF v = 4", "false null") // (it sets s, which exists)
+	check("SELECT * FROM u", "1 1 3 null", "1 3 3 4", "1 5 3 6", "1 7 3 8")
+	check("UPDATE u SET s = 1 WHERE pk = 8 IF s = NULL", "true")
+	check("SELECT * FROM u WHERE pk = 8", "8 null 1 null")
 }
 
 func TestPaging(t *testing.T) {
