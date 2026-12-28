@@ -272,6 +272,54 @@ func TestDistinctLongPartition(t *testing.T) {
 		require.Equal(t, []string{"1", "2"}, s.rows(q), q)
 	}
 	require.Equal(t, []string{"1"}, s.rows("SELECT DISTINCT p FROM t WHERE p = 1 LIMIT 1"))
+
+	// It goes on with the next partition after the first live row, also on
+	// the pages that come after it.
+	s.ok("DELETE FROM t WHERE p = 2 AND c < 100")
+	st, err := s.d.prepare("ks", "SELECT DISTINCT p FROM t")
+	require.NoError(t, err)
+	stmt := st.stmt.(*selectStmt)
+	lt, err := s.d.engine.Table(stmt.t.Storage)
+	require.NoError(t, err)
+	var got []int32
+	var paging []byte
+	read := 0
+	for page := range 3 {
+		q := &query{s: stmt, e: &execCtx{d: s.d, nowSec: time.Now().Unix(), page: 1, paging: paging}, src: countedSource{engineSource{lt}, &read}}
+		m, err := q.run()
+		require.NoError(t, err)
+		res := m.(*message.RowsResult)
+		for _, r := range res.Data {
+			got = append(got, int32(be32(r[0])))
+		}
+		if paging = res.Metadata.PagingState; paging == nil {
+			break
+		}
+		require.Less(t, page, 2, "the last page")
+	}
+	require.Equal(t, []int32{1, 2}, got)
+	require.Less(t, read, 300, "of 2080 rows")
+}
+
+// countedSource counts the entries read one after the other.
+type countedSource struct {
+	engineSource
+	read *int
+}
+
+type countedIter struct {
+	iterator
+	read *int
+}
+
+func (s countedSource) iter(lo, hi []byte) (iterator, error) {
+	it, err := s.engineSource.iter(lo, hi)
+	return countedIter{it, s.read}, err
+}
+
+func (it countedIter) Next() bool {
+	*it.read++
+	return it.iterator.Next()
 }
 
 func staticConditions(t *testing.T, s *session, options string) {
@@ -375,6 +423,11 @@ func TestAggregateLimit(t *testing.T) {
 			require.Equal(t, []string{want}, s.rows(q), q)
 		}
 		s.fails("SELECT count(*) FROM "+name+" LIMIT 0", "LIMIT must be strictly positive")
+		for _, where := range []string{"", " WHERE p = 1", " WHERE p IN (0, 1)"} {
+			for _, limit := range []string{"LIMIT", "PER PARTITION LIMIT"} {
+				s.fails("SELECT c FROM "+name+where+" "+limit+" 0", limit+" must be strictly positive")
+			}
+		}
 	}
 }
 

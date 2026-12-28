@@ -252,10 +252,10 @@ func TestCDCTruncateClockBehind(t *testing.T) {
 }
 
 // TestCDCFollowTruncated: a row written as its table is truncated may have a
-// lower timestamp than it had before (they are transactions on two tables, for
+// lower timestamp than it had before, or the same (they are transactions on two tables, for
 // Accord). By the rule of docs/cdc.md, a copy has it, also if all comes again.
 func TestCDCFollowTruncated(t *testing.T) {
-	f := &follower{rows: map[string]string{}, at: map[string]int64{}, seen: map[string]string{}, last: map[string]int64{}, values: map[string]bool{}}
+	f := &follower{rows: map[string]string{}, at: map[string]int64{}, seen: map[string]string{}, before: map[string]bool{}, last: map[string]int64{}, values: map[string]bool{}}
 	insert := func(v, at int64) *changestream.StreamResponse {
 		return &changestream.StreamResponse{Tables: []*changestream.TableChanges{{Table: "t0",
 			Schema:  &changestream.Schema{Columns: []*changestream.Column{{Name: "p", Kind: changestream.Column_PARTITION_KEY}, {Name: "v"}}},
@@ -272,6 +272,11 @@ func TestCDCFollowTruncated(t *testing.T) {
 			require.Contains(t, row, "v=2")
 		}
 	}
+	f.handle(map[string]*changestream.Schema{}, insert(3, 20)) // as the first
+	require.Empty(t, f.problem)
+	f.handle(map[string]*changestream.Schema{}, insert(3, 30))
+	f.handle(map[string]*changestream.Schema{}, insert(4, 30))
+	require.Contains(t, f.problem, "is now")
 }
 
 // TestCDCCopyTruncated: a table is truncated while it is copied.
