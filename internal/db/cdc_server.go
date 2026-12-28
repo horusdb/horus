@@ -1145,6 +1145,20 @@ func (s *cdcStream) changeOf(t *streamTable, key []byte, c *cdcChange) (*changes
 		return nil, corrupt(err)
 	}
 	out := &changestream.Change{Timestamp: hlc}
+	if c.unread {
+		if out.After, err = s.rowOf(t, pk, c.suffix, knownRow(def, c.after)); err != nil {
+			return nil, err
+		}
+		if out.Operation = changestream.Operation_WRITE; out.After != "" {
+			return out, nil
+		}
+		// Deleted, or not selected any more, if it was.
+		out.Operation = changestream.Operation_DELETE
+		if out.Before, err = s.keyOf(t, pk, c.suffix); err != nil || out.Before == "" {
+			return nil, err
+		}
+		return out, nil
+	}
 	if out.Before, err = s.rowOf(t, pk, c.suffix, knownRow(def, c.before)); err != nil {
 		return nil, err
 	}
@@ -1209,6 +1223,16 @@ func (s *cdcStream) rowOf(t *streamTable, pk, suffix []byte, r *row.Row) (string
 	if r == nil {
 		return "", nil
 	}
+	return s.rowText(t, pk, suffix, r, false)
+}
+
+// keyOf is the primary key of a row, as a row; "" if WHERE's conditions on it
+// do not select it.
+func (s *cdcStream) keyOf(t *streamTable, pk, suffix []byte) (string, error) {
+	return s.rowText(t, pk, suffix, &row.Row{}, true)
+}
+
+func (s *cdcStream) rowText(t *streamTable, pk, suffix []byte, r *row.Row, keyOnly bool) (string, error) {
 	def := s.checked.byCDC[t.log]
 	static := len(suffix) == 1 && suffix[0] == headerSuffix
 	rd := &rowData{ck: [][]byte{}}
@@ -1230,7 +1254,7 @@ func (s *cdcStream) rowOf(t *streamTable, pk, suffix []byte, r *row.Row) (string
 	if err != nil {
 		return "", err
 	}
-	if ok, err := where.has(rd, static); err != nil || !ok {
+	if ok, err := where.has(rd, static, keyOnly); err != nil || !ok {
 		return "", err
 	}
 	var columns []*Column

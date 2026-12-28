@@ -189,7 +189,8 @@ message Change {
   // The changes of a partition's static columns are changes of their own,
   // without the clustering columns.
   // before is empty if the row did not exist (or is copied), after if it
-  // does not any more.
+  // does not any more. A DELETE of a row by its primary key does not read it:
+  // before is its primary key only, and it may not have existed.
   string before = 2;
   string after = 3;
   // When the change was made (microseconds since 1970): it grows with every
@@ -207,6 +208,9 @@ enum Operation {
   DELETE = 3;
   // A row that was there when the copy read it.
   COPY = 4;
+  // An insert or an update: by an INSERT of all the columns, which does not
+  // read whether the row was there. before is empty.
+  WRITE = 5;
 }
 
 message Schema {

@@ -141,6 +141,9 @@ const (
 	Operation_DELETE                Operation = 3
 	// A row that was there when the copy read it.
 	Operation_COPY Operation = 4
+	// An insert or an update: by an INSERT of all the columns, which does not
+	// read whether the row was there. before is empty.
+	Operation_WRITE Operation = 5
 )
 
 // Enum value maps for Operation.
@@ -151,6 +154,7 @@ var (
 		2: "UPDATE",
 		3: "DELETE",
 		4: "COPY",
+		5: "WRITE",
 	}
 	Operation_value = map[string]int32{
 		"OPERATION_UNSPECIFIED": 0,
@@ -158,6 +162,7 @@ var (
 		"UPDATE":                2,
 		"DELETE":                3,
 		"COPY":                  4,
+		"WRITE":                 5,
 	}
 )
 
@@ -688,7 +693,8 @@ type Change struct {
 	// The changes of a partition's static columns are changes of their own,
 	// without the clustering columns.
 	// before is empty if the row did not exist (or is copied), after if it
-	// does not any more.
+	// does not any more. A DELETE of a row by its primary key does not read it:
+	// before is its primary key only, and it may not have existed.
 	Before string `protobuf:"bytes,2,opt,name=before,proto3" json:"before,omitempty"`
 	After  string `protobuf:"bytes,3,opt,name=after,proto3" json:"after,omitempty"`
 	// When the change was made (microseconds since 1970): it grows with every
@@ -1294,7 +1300,7 @@ const file_changestream_proto_rawDesc = "" +
 	"\x04NONE\x10\x00\x12\r\n" +
 	"\tTRUNCATED\x10\x01\x12\v\n" +
 	"\aDROPPED\x10\x02\x12\x13\n" +
-	"\x0fCAPTURE_STOPPED\x10\x03*T\n" +
+	"\x0fCAPTURE_STOPPED\x10\x03*_\n" +
 	"\tOperation\x12\x19\n" +
 	"\x15OPERATION_UNSPECIFIED\x10\x00\x12\n" +
 	"\n" +
@@ -1303,7 +1309,8 @@ const file_changestream_proto_rawDesc = "" +
 	"\x06UPDATE\x10\x02\x12\n" +
 	"\n" +
 	"\x06DELETE\x10\x03\x12\b\n" +
-	"\x04COPY\x10\x042g\n" +
+	"\x04COPY\x10\x04\x12\t\n" +
+	"\x05WRITE\x10\x052g\n" +
 	"\fChangeStream\x12W\n" +
 	"\x06Stream\x12$.horus.changestream.v1.StreamRequest\x1a%.horus.changestream.v1.StreamResponse0\x01BR\n" +
 	"'io.github.horusdb.horus.changestream.v1P\x01Z%github.com/horusdb/horus/changestreamb\x06proto3"

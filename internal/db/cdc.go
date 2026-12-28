@@ -213,6 +213,9 @@ func (d *DB) replaced(keys []accord.Key) bool {
 // went through Accord).
 type images struct {
 	dels deletions
+	// unread: they were not read, as the transaction only replaces whole rows
+	// (replacesRows).
+	unread bool
 	// rows are the encoded rows, by key suffix (what follows the partition
 	// prefix); the static row is under headerSuffix.
 	rows map[string][]byte
@@ -221,6 +224,7 @@ type images struct {
 const (
 	imagesOK      = 0
 	imagesTooMany = 1
+	imagesUnread  = 2
 )
 
 // footprint is the part of a partition a transaction may change.
@@ -277,6 +281,75 @@ func (d *DB) footprintOf(sc *Schema, t *Table, txn *accord.Txn, k accord.Key) (*
 	return f, nil
 }
 
+// replacesRows reports whether all that a transaction does to a partition of
+// t is to insert rows with all their columns and to delete rows by their
+// primary keys. What the rows are after it does not depend on what they were,
+// which is then not read.
+func (d *DB) replacesRows(sc *Schema, t *Table, txn *accord.Txn, k accord.Key) (bool, error) {
+	var mode struct{ Mode string }
+	if err := unmarshalUpdate(txn, &mode); err != nil || mode.Mode != "write" {
+		return false, err
+	}
+	mods, _, err := d.accordMods(sc, txn)
+	if err != nil {
+		return false, err
+	}
+	for _, bm := range mods {
+		if bm.m.t.Storage != t.Storage {
+			continue
+		}
+		keys, err := stmtPartitions(bm.e, t, bm.m.where)
+		if err != nil {
+			return false, err
+		}
+		if !slices.Contains(keys, k) {
+			continue
+		}
+		if ok, err := bm.m.replacesRows(bm.e); err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// replacesRows reports whether the statement leaves nothing of what its rows
+// were: an INSERT of every column, or a DELETE of rows by their primary keys.
+// (Not an UPDATE of every column: without a row marker, whether the row is
+// there if all are null depends on what it was.)
+func (m *modification) replacesRows(e *execCtx) (bool, error) {
+	switch {
+	case m.kind == deleteKind && len(m.ops) == 0:
+		if len(m.t.Clustering) == 0 {
+			return true, nil
+		}
+		if len(m.where.ck) == 0 {
+			return false, nil
+		}
+		ranges, err := m.where.clusteringRanges(e, m.t)
+		return err == nil && !slices.ContainsFunc(ranges, func(r keyRange) bool { return !r.point }), err
+	case m.kind != insertKind:
+		return false, nil
+	}
+	set := map[*Column]bool{}
+	for i := range m.ops {
+		op := &m.ops[i]
+		// (The static columns are a row of their own, seldom all set.)
+		if op.kind != opSet || op.col.Kind == Static {
+			return false, nil
+		}
+		if _, st, err := op.t.bind(e); err != nil || st == vUnset {
+			return false, err
+		}
+		set[op.col] = true
+	}
+	for _, c := range m.t.Columns {
+		if c.Kind == Regular && !set[c] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // readImages adds to what a transaction read of a partition (out) the rows
 // it may change there.
 func (d *DB) readImages(sc *Schema, t *Table, txn *accord.Txn, k accord.Key, at accord.Timestamp, out []byte) ([]byte, error) {
@@ -286,6 +359,12 @@ func (d *DB) readImages(sc *Schema, t *Table, txn *accord.Txn, k accord.Key, at 
 	}
 	b := binary.AppendUvarint(nil, uint64(len(out)))
 	b = append(b, out...)
+	switch whole, err := d.replacesRows(sc, t, txn, k); {
+	case err != nil:
+		return nil, err
+	case whole:
+		return append(b, imagesUnread), nil
+	}
 	f, err := d.footprintOf(sc, t, txn, k)
 	if err != nil {
 		return nil, err
@@ -441,6 +520,11 @@ func splitImages(sc *Schema, txn *accord.Txn, reads map[string][]byte) (map[stri
 		}
 		ks := accordKeyString(k)
 		b, ok := reads[ks]
+		if !ok && txn.Blind {
+			// (Executed by each replica, which it is only if replacesRows.)
+			all[ks] = &images{dels: deletions{partition: row.NoTimestamp}, unread: true}
+			continue
+		}
 		if !ok {
 			return nil, nil, fmt.Errorf("db: change capture: partition %s was not read", ks)
 		}
@@ -449,8 +533,15 @@ func splitImages(sc *Schema, txn *accord.Txn, reads map[string][]byte) (map[stri
 		if len(out[ks]) == 0 {
 			out[ks] = nil
 		}
-		if r.byte() == imagesTooMany && r.err == nil {
+		state := r.byte()
+		switch {
+		case r.err != nil:
+			return nil, nil, r.err
+		case state == imagesTooMany:
 			return nil, nil, errTooManyChanges
+		case state == imagesUnread:
+			all[ks] = &images{dels: deletions{partition: row.NoTimestamp}, unread: true}
+			continue
 		}
 		im := &images{rows: map[string][]byte{}}
 		im.dels.partition = r.varint()
@@ -601,8 +692,8 @@ func (im *images) changes(t *Table, p []byte, writes []write, nowSec int64) ([]*
 		if err != nil {
 			return nil, err
 		}
-		if before != nil || after != nil {
-			out = append(out, &cdcChange{suffix: []byte(suffix), before: before, after: after})
+		if im.unread || before != nil || after != nil {
+			out = append(out, &cdcChange{suffix: []byte(suffix), unread: im.unread, before: before, after: after})
 		}
 	}
 	return out, nil

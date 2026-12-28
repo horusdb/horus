@@ -134,8 +134,9 @@ func newRowFilter(d *DB, def *Table, where []cql.Relation) (*rowFilter, error) {
 }
 
 // has reports whether WHERE selects a row; of a static row, whether it may
-// select one of its partition.
-func (w *rowFilter) has(r *rowData, static bool) (bool, error) {
+// select one of its partition; if only its key is known, whether it may
+// select it.
+func (w *rowFilter) has(r *rowData, static, keyOnly bool) (bool, error) {
 	if w == nil {
 		return true, nil
 	}
@@ -143,7 +144,7 @@ func (w *rowFilter) has(r *rowData, static bool) (bool, error) {
 		return false, nil
 	}
 	for _, f := range w.filters {
-		if static && f.col.Kind != PartitionKey {
+		if static && f.col.Kind != PartitionKey || keyOnly && f.col.Kind != PartitionKey && f.col.Kind != Clustering {
 			continue
 		}
 		if ok, err := f.matches(w.e, r); err != nil || !ok {
