@@ -131,23 +131,24 @@ func tableFingerprint(t *Table) uint64 {
 }
 
 // pin records the schema a transaction over these tables is made with, and
-// returns it.
-func (d *DB) pin(u *accordUpdate, storages ...lsm.TableID) *Schema {
+// returns it. It fails with errTableReplaced if one of them was truncated or
+// dropped since the statement was planned: executed with the table there is now,
+// on the keys of the one there was, it would write nothing and succeed.
+func (d *DB) pin(u *accordUpdate, storages ...lsm.TableID) (*Schema, error) {
 	s := d.schema.Load()
-	u.SchemaEpoch = s.Epoch
+	u.SchemaEpoch, u.Tables = s.Epoch, map[string]uint64{}
 	for _, id := range storages {
-		if t := s.byStorage[id]; t != nil {
-			if u.Tables == nil {
-				u.Tables = map[string]uint64{}
-			}
-			u.Tables[strconv.FormatUint(uint64(id), 10)] = tableFingerprint(t)
+		t := s.byStorage[id]
+		if t == nil {
+			return nil, errTableReplaced
 		}
+		u.Tables[strconv.FormatUint(uint64(id), 10)] = tableFingerprint(t)
 	}
-	return s
+	return s, nil
 }
 
 // pinKeys pins the schema of the tables of keys.
-func (d *DB) pinKeys(u *accordUpdate, keys []accord.Key) *Schema {
+func (d *DB) pinKeys(u *accordUpdate, keys []accord.Key) (*Schema, error) {
 	var ids []lsm.TableID
 	for _, k := range keys {
 		if id, _, err := splitAccordKey(k); err == nil && !slices.Contains(ids, id) {
@@ -1011,7 +1012,10 @@ func (p *proxy) accordCoordinate(u *accordUpdate, keys []accord.Key, kind accord
 		return nil, err
 	}
 	for try := 0; ; try++ {
-		sc := p.d.pinKeys(u, keys)
+		sc, err := p.d.pinKeys(u, keys)
+		if err != nil {
+			return nil, err
+		}
 		if slices.ContainsFunc(keys, func(k accord.Key) bool { return cdcTableOf(sc, k) != nil }) {
 			u.blind = false // capturing its changes reads
 		}
@@ -1125,7 +1129,9 @@ func (p *proxy) accordCAS(mods []boundModification, t *Table, pk []byte) (messag
 	}
 	var out []byte
 	for try := 0; ; try++ {
-		p.d.pin(&u, t.Storage)
+		if _, err := p.d.pin(&u, t.Storage); err != nil {
+			return nil, err
+		}
 		b, err := json.Marshal(u)
 		if err != nil {
 			return nil, err
@@ -1269,7 +1275,9 @@ func (p *proxy) accordRangeSelect(s *selectStmt, e *execCtx) (message.Message, e
 		if resume != nil && sh.Lo <= resume.Token {
 			u.Paging = resume.Inner
 		}
-		p.d.pin(&u, s.t.Storage)
+		if _, err := p.d.pin(&u, s.t.Storage); err != nil {
+			return nil, err
+		}
 		b, err := json.Marshal(u)
 		if err != nil {
 			return nil, err

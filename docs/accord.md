@@ -373,7 +373,9 @@ journal when needed (`AccordCommandStore.loadCommand`).
      `T` could never be recovered, and what follows on its keys would wait
      for it. Only a key `T` touches counts: a sync point on another key
      rightly does not have it (so `rep.Wait` says on which key each is).
-     Replicas that left are not waited for, as they may never answer.
+     Replicas that left are not waited for, as they may never answer. Where
+     replicas are asked one after the other (`askable`), those still in the
+     cluster come first, then those that left it but are up.
   2. **Wait and retry (`simpleWait`, `rep.Wait`):** if an earlier
      transaction (`O.TxnID = 50 < T.TxnID (100)`) is only `Accepted` at
      `ExecuteAt = 200` without `T`, seeing `O (50)` before `T (100)` did
