@@ -30,6 +30,9 @@ type target struct {
 	make  func() system
 }
 
+// tag of an image: its version.
+func tag(image string) string { return image[strings.LastIndexByte(image, ':')+1:] }
+
 func main() {
 	var cfg config
 	var servers []string
@@ -42,6 +45,7 @@ func main() {
 	})
 	vitess := flag.String("vitess", "v24.0.6", "Vitess's version (empty: not measured)")
 	cassandra := flag.String("cassandra", "cassandra:5.0.9", "Cassandra's image (empty: not measured)")
+	cassandraTx := flag.String("cassandra-tx", "cassandra:6.0-alpha2", "The image of a Cassandra to measure with transactions (empty: not measured)")
 	cluster := flag.Bool("cluster", true, "Also measure Horus with three nodes")
 	rounds := flag.Int("rounds", 2, "How many times each horus binary is measured")
 	out := flag.String("out", "", "Where to write the results (Markdown); empty: to standard output")
@@ -52,7 +56,7 @@ func main() {
 	flag.DurationVar(&cfg.steady, "steady", 10*time.Second, "How long to write at a steady rate")
 	flag.IntVar(&cfg.expire, "expire", 5000, "Rows that expire at the same second (0: do not measure it)")
 	flag.Parse()
-	if flag.NArg() > 0 || *rounds < 1 || len(servers) == 0 && *vitess == "" && *cassandra == "" {
+	if flag.NArg() > 0 || *rounds < 1 || len(servers) == 0 && *vitess == "" && *cassandra == "" && *cassandraTx == "" {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -74,7 +78,11 @@ func main() {
 			targets = append(targets, target{"Vitess", 1, false, func() system { return &vitessServer{version: *vitess} }})
 		}
 		if nodes == 1 && *cassandra != "" {
-			targets = append(targets, target{"Cassandra", 1, false, func() system { return &cassandraServer{image: *cassandra} }})
+			targets = append(targets, target{"Cassandra " + tag(*cassandra), 1, false, func() system { return &cassandraServer{image: *cassandra} }})
+		}
+		if nodes == 1 && *cassandraTx != "" {
+			targets = append(targets, target{"Cassandra " + tag(*cassandraTx) + ", transactions", 1, false,
+				func() system { return &cassandraServer{image: *cassandraTx, transactions: true} }})
 		}
 	}
 	rep := &report{cfg: cfg, rounds: *rounds}

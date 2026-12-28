@@ -22,7 +22,10 @@ type cassandraServer struct {
 	cql
 	container
 	image string
-	dir   string
+	// transactions: the tables whose changes are captured have
+	// transactional_mode = 'full', as Horus's do (from Cassandra 6 on).
+	transactions bool
+	dir          string
 }
 
 func (c *cassandraServer) start(ctx context.Context) (err error) {
@@ -30,8 +33,12 @@ func (c *cassandraServer) start(ctx context.Context) (err error) {
 		return err
 	}
 	// Writes are on disk before they are acknowledged, as those of the others.
-	const setup = `sed -e 's/^cdc_enabled:.*/cdc_enabled: true/' -e 's/^commitlog_sync:.*/commitlog_sync: batch/' -e '/^commitlog_sync_period:/d' \
-/etc/cassandra/cassandra.yaml > /tmp/yaml && cat /tmp/yaml > /etc/cassandra/cassandra.yaml && exec docker-entrypoint.sh cassandra -f`
+	setup := `sed -e 's/^cdc_enabled:.*/cdc_enabled: true/' -e 's/^commitlog_sync:.*/commitlog_sync: batch/' -e '/^commitlog_sync_period:/d' \
+/etc/cassandra/cassandra.yaml > /tmp/yaml && cat /tmp/yaml > /etc/cassandra/cassandra.yaml && `
+	if c.transactions {
+		setup += `printf 'accord:\n  enabled: true\n  journal_directory: /var/lib/cassandra/accord_journal\n  journal:\n    flush_mode: BATCH\n' >> /etc/cassandra/cassandra.yaml && `
+	}
+	setup += `exec docker-entrypoint.sh cassandra -f`
 	if err := c.run(ctx, "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), "-v", c.dir+":/var/lib/cassandra",
 		"-e", "CASSANDRA_LISTEN_ADDRESS=127.0.0.1", "-e", "MAX_HEAP_SIZE=2G", "-e", "HEAP_NEWSIZE=512M",
 		"--entrypoint", "bash", c.image, "-c", setup); err != nil {
@@ -52,12 +59,17 @@ func (c *cassandraServer) stop() {
 }
 
 func (c *cassandraServer) create(ctx context.Context, table string, cdc, _ bool) error {
-	return c.exec(ctx, fmt.Sprintf(`CREATE TABLE bench.%s (%s) WITH cdc = %t`, table, columns, cdc))
+	q := fmt.Sprintf(`CREATE TABLE bench.%s (%s) WITH cdc = %t`, table, columns, cdc)
+	if c.transactions && cdc {
+		q += ` AND transactional_mode = 'full'`
+	}
+	return c.exec(ctx, q)
 }
 
 // tells: a deletion only has the row's key, which is not looked for, and
-// nothing says that a row expired.
-func (c *cassandraServer) tells(k kind) bool { return k <= updated }
+// nothing says that a row expired. What transactions write is not in the commit
+// log (TxnWrite applies it without), so there are no changes of it at all.
+func (c *cassandraServer) tells(k kind) bool { return k <= updated && !c.transactions }
 
 // stream finds the notes in the commit log's segments as they grow. It does
 // not decode the mutations, as a real consumer would have to.
