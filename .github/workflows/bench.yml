@@ -1,0 +1,93 @@
+# Copyright 2026 horusdb
+# SPDX-License-Identifier: Apache-2.0
+
+# Benchmark of change data capture (bench/README.md), on every pull request:
+# Horus with the pull request, Horus without it, Vitess and Cassandra, one at a
+# time on the same machine. The result is a comment on the pull request.
+#
+# bench runs the pull request's code and may only read; comment, which may write
+# comments, runs none of it.
+name: bench
+
+on:
+  pull_request:
+    paths-ignore: ["**.md", "docs/**"]
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    # The pull request merged into its base, whose first parent is the base.
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 2
+
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        cache-dependency-path: |
+          go.sum
+          bench/go.sum
+
+    - name: Test the benchmark
+      working-directory: bench
+      run: go vet ./... && go test ./...
+
+    - name: Build
+      run: |
+        git worktree add ../base HEAD^1
+        go build -o "$RUNNER_TEMP/horus-pr" ./cmd/horus
+        (cd ../base && go build -o "$RUNNER_TEMP/horus-base" ./cmd/horus)
+        (cd bench && go build -o "$RUNNER_TEMP/bench" .)
+
+    - name: Run
+      env:
+        BASE: ${{ github.event.pull_request.base.ref }}
+      run: |
+        "$RUNNER_TEMP/bench" -horus "This PR=$RUNNER_TEMP/horus-pr" -horus "$BASE=$RUNNER_TEMP/horus-base" -out "$RUNNER_TEMP/bench.md"
+
+    - name: Summary
+      if: always()
+      run: |
+        if [ -f "$RUNNER_TEMP/bench.md" ]; then cat "$RUNNER_TEMP/bench.md" >> "$GITHUB_STEP_SUMMARY"; fi
+
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: bench
+        path: ${{ runner.temp }}/bench.md
+        if-no-files-found: ignore
+
+  comment:
+    needs: bench
+    if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: bench
+
+    - name: Write or replace the comment
+      env:
+        GH_TOKEN: ${{ github.token }}
+        COMMENTS: repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments
+        COMMIT: ${{ github.event.pull_request.head.sha }}
+      run: |
+        printf '\nMeasured at %s.\n' "$COMMIT" >> bench.md
+        id=$(gh api --paginate "$COMMENTS" --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- cdc-bench -->"))) | .id' | head -n 1)
+        if [ -n "$id" ]; then
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@bench.md --silent
+        else
+          gh api "$COMMENTS" -F body=@bench.md --silent
+        fi
