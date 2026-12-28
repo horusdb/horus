@@ -795,7 +795,7 @@ func (n *Node) awaitOutcome(ctx context.Context, id TxnID, keys []Key) ([]byte, 
 		truncated, answered := 0, 0
 		var found *checkStatusReply
 		var parts []depsPart
-		for _, to := range ts.nodes() {
+		for _, to := range n.askable(ts) {
 			var rep checkStatusReply
 			if err := n.send(ctx, to, mCheckStatus, &checkStatusReq{ID: id, Keys: keys}, &rep); err != nil {
 				continue
@@ -1081,11 +1081,16 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 	if len(wait) > 0 {
 		// Earlier transactions that may execute after this one have not
 		// decided their dependencies: wait for them, then start again.
+		done := map[TxnID]bool{}
 		for _, ids := range wait {
 			for _, w := range ids {
+				if done[w] {
+					continue // it is on several of the keys
+				}
 				if err := n.awaitDecided(ctx, w, depKeys(wait, w)); err != nil {
 					return err
 				}
+				done[w] = true
 			}
 		}
 		return n.recover(ctx, id, txn, keys)
@@ -1099,16 +1104,36 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 }
 
 // neverCommits reports whether a replica can tell that a transaction never
-// commits (recoverReply.NeverCommits), and none has it decided.
+// commits (recoverReply.NeverCommits), or has it invalidated, and none has it
+// decided.
 func neverCommits(oks map[NodeID]*recoverReply) bool {
 	never := false
 	for _, r := range oks {
 		if r.Status.decided() {
 			return false
 		}
-		never = never || r.NeverCommits
+		never = never || r.NeverCommits || r.Status == Invalidated
 	}
 	return never
+}
+
+// askable returns the replicas to ask, one after the other, what they know of a
+// transaction: those in the cluster, then those that left it but still seem to
+// be up (one that is leaving may be the only one that knows). One that is gone
+// may not answer at all: each request to it would take until it times out.
+func (n *Node) askable(ts *Topologies) []NodeID {
+	n.topoMu.RLock()
+	now := n.topos[n.latest]
+	n.topoMu.RUnlock()
+	var here, left []NodeID
+	for _, id := range ts.nodes() {
+		if now == nil || len(now.Nodes) == 0 || slices.Contains(now.Nodes, id) {
+			here = append(here, id)
+		} else if n.alive(id) {
+			left = append(left, id)
+		}
+	}
+	return append(here, left...)
 }
 
 // onlyGone reports whether every replica but those in heard has left the
@@ -1290,7 +1315,7 @@ func (n *Node) awaitDecided(ctx context.Context, id TxnID, keys []Key) error {
 		ts := n.topologies(keys, id.Epoch, n.epoch())
 		var txn *Txn
 		var known []Key
-		for _, to := range ts.nodes() {
+		for _, to := range n.askable(ts) {
 			var rep checkStatusReply
 			if err := n.send(ctx, to, mCheckStatus, &checkStatusReq{ID: id, Keys: keys}, &rep); err != nil {
 				continue
@@ -1423,7 +1448,7 @@ func (n *Node) fetch(ctx context.Context, id TxnID, keys []Key) bool {
 		}
 		return deps.slice(mine), mine, len(missing) == 0
 	}
-	for _, to := range ts.nodes() {
+	for _, to := range n.askable(ts) {
 		if to == n.cfg.ID {
 			continue
 		}

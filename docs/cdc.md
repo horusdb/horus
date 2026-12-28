@@ -292,7 +292,8 @@ the statement itself reads, computes the writes, and from both the changes
 Each table has a CDC log, an id that labels its changes. When `cdc` is turned
 on or off, or the table truncated or dropped, transactions made just before
 could execute just after. They write nothing then, and are made again with the
-new definition (`cdcSuperseded`). So a log has every change from the epoch of
+new definition (`cdcSuperseded`). So is a statement whose table was truncated
+before its transaction was made (`pin`). So a log has every change from the epoch of
 the metadata that started it to the one that ended it, and no other.
 
 ### When a log ends

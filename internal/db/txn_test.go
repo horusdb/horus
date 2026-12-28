@@ -111,7 +111,8 @@ func TestTransactionSchemaPinned(t *testing.T) {
 	require.NoError(t, err)
 	u := &accordUpdate{Mode: "write", Stmts: []accordStmt{{Query: "INSERT INTO ks.acct (id, balance) VALUES (1, 5)", Keyspace: "ks"}}}
 	key := accordKey(tbl.Storage, []byte{0, 0, 0, 1})
-	s.d.pinKeys(u, []accord.Key{key})
+	_, err = s.d.pinKeys(u, []accord.Key{key})
+	require.NoError(t, err)
 	require.NotZero(t, u.SchemaEpoch)
 	require.Len(t, u.Tables, 1)
 	b, err := json.Marshal(u)

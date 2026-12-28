@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -964,10 +965,12 @@ func TestWaitOnItsKeys(t *testing.T) {
 func TestRefusedBeforeData(t *testing.T) {
 	for _, known := range []bool{true, false} {
 		t.Run(fmt.Sprintf("definition known %v", known), func(t *testing.T) {
+			var gone atomic.Bool
 			c := newSimCluster(t, 3, 1, 1)
 			c.reconfigure(func(cfg *Config) {
 				cfg.DurabilityRanges = func() []Range { return nil }
 				cfg.RequestTimeout = 20 * time.Second
+				cfg.Alive = func(id NodeID) bool { return id != "n0" || !gone.Load() }
 			})
 			k := c.keys[0]
 			all := []Range{{Lo: math.MinInt64, Hi: math.MaxInt64}}
@@ -997,11 +1000,26 @@ func TestRefusedBeforeData(t *testing.T) {
 			c.net.silent = map[NodeID]bool{"n0": true}
 			c.net.mu.Unlock()
 			txn := appendTxn(t, k, 1)
+			// Out of the cluster, but up still: it is asked, after the others.
+			asked := func() []NodeID {
+				return c.node(2).askable(c.node(2).topologies(txn.Keys, refused.Epoch, 4))
+			}
+			require.Equal(t, []NodeID{"n1", "n0"}, asked())
+			gone.Store(true)
+			require.Equal(t, []NodeID{"n1"}, asked())
 			def := txn
 			if !known {
 				def = nil
 			}
 			require.NoError(t, c.node(2).recover(ctx, refused, def, txn.Keys))
+			// Nor do those that ask one replica after the other wait for it.
+			c.node(2).fetchOnce(ctx, refused, txn.Keys)
+			require.NoError(t, c.node(2).awaitDecided(ctx, refused, txn.Keys))
+			_, err = c.node(2).awaitOutcome(ctx, refused, txn.Keys)
+			require.ErrorIs(t, err, ErrInvalidated)
+			// Again, now that n1 has it invalidated.
+			require.NoError(t, c.node(2).recover(ctx, refused, def, txn.Keys))
+			require.NoError(t, ctx.Err())
 			_, err = c.node(2).Coordinate(ctx, appendTxn(t, k, 2))
 			require.NoError(t, err)
 		})
