@@ -61,11 +61,15 @@ table, which is measured first, is warmed up last. Then:
    reads the changes. Every change has to arrive, once.
 4. **With CDC, transactions** that update 4 rows, which are mostly on different
    nodes or shards: at full speed, with the change of every row arriving, and how
-   long one takes at 50 per second.
+   long one takes at 50 per second. Then the same of transactions that read a row,
+   update another, insert one, and insert one in a table whose rows expire (Cassandra
+   has no `USING TTL` in transactions).
 5. **With CDC, steady rate**: 200 writes per second, inserts and updates. How long
    a write takes, and how long after the client began it the consumer has its
    change.
-6. **With CDC, expiry**: 3,000 rows that expire in the same second. How late their changes
+6. **With CDC that has no order**, which only Horus has (`cdc = true`): full speed
+   and steady rate again.
+7. **With CDC, expiry**: 3,000 rows that expire in the same second. How late their changes
    are, and how long other writes take meanwhile.
 
 **Memory** is what all processes of a system have allocated, when idle and at most,

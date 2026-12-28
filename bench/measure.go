@@ -35,12 +35,20 @@ type system interface {
 	// create makes a table, whose changes are captured if cdc. Rows of one
 	// that expires are inserted with a time to live.
 	create(ctx context.Context, table string, cdc, expires bool) error
+	// createUnordered makes a table whose changes are captured without an order
+	// that replicas agree on, or returns false if the system has none.
+	createUnordered(ctx context.Context, table string) (bool, error)
 	// insert writes a row, which expires after ttl seconds unless 0.
 	insert(ctx context.Context, table string, id int64, note string, exp, ttl int64) error
 	update(ctx context.Context, table string, id int64, note string) error
 	remove(ctx context.Context, table string, id int64) error
 	// transaction updates rows, whose ids ascend, in one transaction.
 	transaction(ctx context.Context, table string, ids []int64, note string) error
+	// createExpiring makes a table with changes captured, whose rows all expire
+	// mixTTL seconds after they are written.
+	createExpiring(ctx context.Context, table string) error
+	// mixedTransaction does what m says in one transaction.
+	mixedTransaction(ctx context.Context, table string, m mix, note string) error
 	// read selects a row by its key, and fails if there is none.
 	read(ctx context.Context, table string, id int64) error
 	// stream passes on a table's changes from now on, until the context ends.
@@ -54,6 +62,28 @@ type system interface {
 	// memory is what all its processes have allocated now.
 	memory() (int64, error)
 	disk() (disk, error)
+}
+
+// mix is a transaction of different statements, by the ids of their rows: it
+// reads one, and fails if there is none, updates one, inserts one, and inserts
+// one in mixTable, where it expires, long after the benchmark. (Cassandra allows
+// no USING TTL in a transaction, only a table's default.)
+type mix struct{ read, update, insert, expiring int64 }
+
+const (
+	// mixTTL is after how many seconds a mix's row expires.
+	mixTTL = 3600
+	// mixIDs is above all other ids.
+	mixIDs = 1 << 40
+)
+
+// someMix is the i-th mix on a table with rows.
+func someMix(rows, i int64) mix {
+	m := mix{read: rand.Int64N(rows), update: rand.Int64N(rows - 1), insert: mixIDs + 2*i, expiring: mixIDs + 2*i + 1}
+	if m.update >= m.read {
+		m.update++ // another row
+	}
+	return m
 }
 
 type kind int
@@ -265,6 +295,8 @@ const (
 	warmPlainTable = "warm_plain"
 	plainTable     = "plain" // its changes are not captured
 	streamTable    = "cdc"
+	unorderedTable = "cdc_unordered"
+	mixTable       = "cdc_expiring" // of mixed transactions
 	expiryTable    = "ttl"
 )
 
@@ -297,6 +329,9 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 			return r, fmt.Errorf("create %s: %w", t.name, err)
 		}
 	}
+	if err := s.createExpiring(ctx, mixTable); err != nil {
+		return r, fmt.Errorf("create %s: %w", mixTable, err)
+	}
 	m, err := s.memory()
 	if err != nil {
 		return r, err
@@ -311,9 +346,13 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 	// Each kind of statement, on both kinds of tables, so that what compiles as
 	// it runs has. The ordinary one is last, as it is measured first: Horus is
 	// slower for some seconds after many transactions.
+	var lastWarm atomic.Int64
 	for _, table := range []string{warmTable, warmPlainTable} {
 		if _, _, err := flood(ctx, cfg, cfg.warm/2, func(i int64) (bool, error) {
 			id := i / 4
+			if table == warmTable {
+				lastWarm.Store(max(lastWarm.Load(), id-100)) // (inserted by now)
+			}
 			switch i % 4 {
 			case 0:
 				return true, s.insert(ctx, table, id, note(time.Now()), 0, 0)
@@ -341,6 +380,15 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 		}); err != nil {
 			return r, fmt.Errorf("warming up: transactions: %w", err)
 		}
+		if _, _, err := flood(ctx, cfg, cfg.warm/4, func(i int64) (bool, error) {
+			// (Of the rows inserted, the last 2000 at least were not removed;
+			// what those before are does not matter to an update.)
+			m := someMix(2, mixIDs/2+i)
+			m.read, m.update = max(0, lastWarm.Load()-1-rand.Int64N(500)), mixIDs-1-rand.Int64N(10000)
+			return true, s.mixedTransaction(ctx, warmTable, m, note(time.Now()))
+		}); err != nil {
+			return r, fmt.Errorf("warming up: mixed transactions: %w", err)
+		}
 	}
 	if err := plain(ctx, s, r, cfg); err != nil {
 		return r, err
@@ -349,11 +397,18 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 	if err != nil {
 		return r, err
 	}
-	rows, err := floods(ctx, s, r, cfg, streamTable, f)
+	fm, err := follow(ctx, fail, &wg, s, mixTable)
 	if err != nil {
 		return r, err
 	}
-	if err := steady(ctx, s, r, cfg, f, rows); err != nil {
+	rows, err := floods(ctx, s, r, cfg, streamTable, f, fm)
+	if err != nil {
+		return r, err
+	}
+	if err := steady(ctx, s, r, cfg, streamTable, "", f, rows); err != nil {
+		return r, err
+	}
+	if err := unordered(ctx, fail, &wg, s, r, cfg); err != nil {
 		return r, err
 	}
 	if cfg.expire > 0 {
@@ -430,13 +485,16 @@ func plain(ctx context.Context, s system, r result, cfg config) error {
 }
 
 // floods measures inserts, updates and deletes at full speed, and how long the
-// follower needs for the rest of them afterwards. It returns the next id to
-// insert.
-func floods(ctx context.Context, s system, r result, cfg config, table string, f *follower) (int64, error) {
+// follower needs for the rest of them afterwards. fm follows mixTable. It returns
+// the next id to insert.
+func floods(ctx context.Context, s system, r result, cfg config, table string, f, fm *follower) (int64, error) {
 	var rows int64
 	for k := inserted; k <= removed; k++ {
 		if k == removed {
 			if err := transactions(ctx, s, r, cfg, f, rows); err != nil {
+				return 0, err
+			}
+			if err := mixedTransactions(ctx, s, r, cfg, f, fm, rows); err != nil {
 				return 0, err
 			}
 		}
@@ -532,19 +590,100 @@ func transactions(ctx context.Context, s system, r result, cfg config, f *follow
 	return nil
 }
 
+// mixedTransactions is transactions, with a read, an update, an insert and an
+// insert of a row that expires in each, that one in the table fm follows.
+func mixedTransactions(ctx context.Context, s system, r result, cfg config, f, fm *follower, rows int64) error {
+	beforeU, beforeI, beforeE := f.got[updated].Load(), f.got[inserted].Load(), fm.got[inserted].Load()
+	run := func(ctx context.Context, i int64) error {
+		return s.mixedTransaction(ctx, streamTable, someMix(rows, i), note(time.Now()))
+	}
+	var next atomic.Int64
+	n, rate, err := flood(ctx, cfg, cfg.phase, func(int64) (bool, error) { return true, run(ctx, next.Add(1)) })
+	if err != nil {
+		return fmt.Errorf("mixed transactions: %w", err)
+	}
+	running, stop := context.WithTimeout(ctx, cfg.steady)
+	defer stop()
+	timed, err := steadily(running, max(1, cfg.rate/transactionRows), func(ctx context.Context, _ int64) error { return run(ctx, next.Add(1)) })
+	if err != nil {
+		return fmt.Errorf("mixed transactions at a steady rate: %w", err)
+	}
+	r["mixed transactions"] = rate
+	r["mixed transaction p50"], r["mixed transaction p99"] = percentile(took(timed), .5), percentile(took(timed), .99)
+	log.Printf("  mixed transactions: %.0f a second; one takes %.1f ms (p99 %.1f)", rate, r["mixed transaction p50"], r["mixed transaction p99"])
+	if !s.tells(updated) {
+		return nil
+	}
+	want := n + int64(len(timed))
+	got := func() [3]int64 {
+		return [3]int64{f.got[updated].Load() - beforeU, f.got[inserted].Load() - beforeI, fm.got[inserted].Load() - beforeE}
+	}
+	if _, err := waitFor(ctx, changeWait, func() bool { n := got(); return min(n[0], n[1], n[2]) >= want }); err != nil {
+		return err
+	}
+	if n := got(); n != [3]int64{want, want, want} {
+		return fmt.Errorf("mixed transactions: the changes of %d updates, %d inserts and %d inserts of rows that expire, for %d transactions", n[0], n[1], n[2], want)
+	}
+	return nil
+}
+
+// unordered measures a table with the changes that each replica captures on its
+// own, if the system has such: writes at full speed, and at a steady rate.
+func unordered(ctx context.Context, fail context.CancelCauseFunc, wg *sync.WaitGroup, s system, r result, cfg config) error {
+	if ok, err := s.createUnordered(ctx, unorderedTable); err != nil || !ok {
+		return err
+	}
+	f, err := follow(ctx, fail, wg, s, unorderedTable)
+	if err != nil {
+		return err
+	}
+	var rows int64
+	for k := inserted; k <= removed; k++ {
+		n, rate, err := flood(ctx, cfg, cfg.phase, func(i int64) (bool, error) {
+			switch k {
+			case inserted:
+				return true, s.insert(ctx, unorderedTable, i, note(time.Now()), 0, 0)
+			case updated:
+				// (Not at random: of two updates of a row at once, a replica
+				// that gets the later one first has no change to tell of.)
+				return true, s.update(ctx, unorderedTable, i%rows, note(time.Now()))
+			}
+			if i >= rows {
+				return false, nil
+			}
+			return true, s.remove(ctx, unorderedTable, i)
+		})
+		if err != nil {
+			return fmt.Errorf("%s: %s: %w", unorderedTable, k, err)
+		}
+		if k == inserted {
+			rows = n
+		}
+		r["unordered "+k.String()] = rate
+		if _, err := waitFor(ctx, changeWait, func() bool { return f.got[k].Load() >= n }); err != nil {
+			return err
+		}
+		if got := f.got[k].Load(); got != n {
+			return fmt.Errorf("%s: %s: %d changes for %d writes", unorderedTable, k, got, n)
+		}
+	}
+	log.Printf("  full speed (%s): %.0f inserts, %.0f updates, %.0f deletes a second", unorderedTable, r["unordered INSERT"], r["unordered UPDATE"], r["unordered DELETE"])
+	return steady(ctx, s, r, cfg, unorderedTable, "unordered ", f, rows)
+}
+
 // steady measures how long writes take, and how late their changes are, at a
-// rate that every system can keep up with.
-func steady(ctx context.Context, s system, r result, cfg config, f *follower, rows int64) error {
+// rate that every system can keep up with. Its results are named with a prefix.
+func steady(ctx context.Context, s system, r result, cfg config, table, prefix string, f *follower, rows int64) error {
 	before := f.got[inserted].Load() + f.got[updated].Load()
 	f.time(true)
 	writing, stop := context.WithTimeout(ctx, cfg.steady)
 	defer stop()
-	writes, err := steadily(writing, cfg.rate, func(ctx context.Context, i int64) error { return mixed(ctx, s, rows, i) })
+	writes, err := steadily(writing, cfg.rate, func(ctx context.Context, i int64) error { return mixed(ctx, s, table, rows, i) })
 	if err != nil {
 		return fmt.Errorf("at a steady rate: %w", err)
 	}
-	r["write p50"], r["write p99"] = percentile(took(writes), .5), percentile(took(writes), .99)
-	log.Printf("  steady: a write takes %.1f ms (p99 %.1f)", r["write p50"], r["write p99"])
+	r[prefix+"write p50"], r[prefix+"write p99"] = percentile(took(writes), .5), percentile(took(writes), .99)
+	log.Printf("  steady: a write takes %.1f ms (p99 %.1f)", r[prefix+"write p50"], r[prefix+"write p99"])
 	if !s.tells(inserted) {
 		return nil
 	}
@@ -558,17 +697,17 @@ func steady(ctx context.Context, s system, r result, cfg config, f *follower, ro
 		return errors.New("at a steady rate: changes are missing")
 	}
 	late := f.time(false)
-	r["late p50"], r["late p99"] = percentile(late, .5), percentile(late, .99)
-	log.Printf("  its change comes after %.1f ms (p99 %.1f)", r["late p50"], r["late p99"])
+	r[prefix+"late p50"], r[prefix+"late p99"] = percentile(late, .5), percentile(late, .99)
+	log.Printf("  its change comes after %.1f ms (p99 %.1f)", r[prefix+"late p50"], r[prefix+"late p99"])
 	return nil
 }
 
 // mixed is the i-th of writes that insert a row and update it in turn.
-func mixed(ctx context.Context, s system, rows, i int64) error {
+func mixed(ctx context.Context, s system, table string, rows, i int64) error {
 	if i%2 == 0 {
-		return s.insert(ctx, streamTable, rows+i, note(time.Now()), 0, 0)
+		return s.insert(ctx, table, rows+i, note(time.Now()), 0, 0)
 	}
-	return s.update(ctx, streamTable, rows+max(0, i-101), note(time.Now()))
+	return s.update(ctx, table, rows+max(0, i-101), note(time.Now()))
 }
 
 func took(writes []timed) (out []time.Duration) {
@@ -616,7 +755,7 @@ func expiry(ctx context.Context, fail context.CancelCauseFunc, wg *sync.WaitGrou
 	var werr error
 	var writer sync.WaitGroup
 	writer.Go(func() {
-		writes, werr = steadily(writing, cfg.rate/2, func(ctx context.Context, i int64) error { return mixed(ctx, s, rows, i) })
+		writes, werr = steadily(writing, cfg.rate/2, func(ctx context.Context, i int64) error { return mixed(ctx, s, streamTable, rows, i) })
 	})
 	defer writer.Wait()
 	defer end()

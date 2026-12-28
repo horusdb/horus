@@ -94,6 +94,13 @@ func (c *cassandraCluster) create(ctx context.Context, table string, cdc, _ bool
 	return c.exec(ctx, q)
 }
 
+func (c *cassandraCluster) createExpiring(ctx context.Context, table string) error {
+	if err := c.create(ctx, table, true, true); err != nil {
+		return err
+	}
+	return c.defaultTTL(ctx, table)
+}
+
 func (c *cassandraCluster) memory() (sum int64, err error) {
 	for i := range c.nodes {
 		m, err := c.nodes[i].memory()
