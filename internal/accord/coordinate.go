@@ -890,7 +890,9 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 	}
 	tr := newTracker(ts, quorum)
 	oks := map[NodeID]*recoverReply{}
-	for i := 0; i < len(ts.nodes()) && !tr.done(); i++ {
+	answered := map[NodeID]bool{}
+	never := false
+	for i := 0; i < len(ts.nodes()) && !tr.done() && !never; i++ {
 		var r response[recoverReply]
 		select {
 		case r = <-ch:
@@ -909,14 +911,20 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 				txn = r.reply.Txn
 			}
 		}
-		// (Without a quorum too, what the others say may settle it.)
+		// Without a quorum too, what the others say may settle it: once
+		// every replica still in the cluster answered or failed, those that
+		// left, which may never do either, are not waited for then.
+		answered[r.from] = true
+		if !tr.done() && n.onlyGone(ts, answered) {
+			never = neverCommits(oks)
+			if !never && txn == nil && n.onlyGone(ts, oks) && n.s.cameWithData(id) {
+				return nil
+			}
+		}
 	}
 	if !tr.done() && txn == nil {
-		if neverCommits(oks) {
+		if never {
 			return n.commitInvalidate(ts, id, keys)
-		}
-		if n.allGone(ts, oks) && n.s.cameWithData(id) {
-			return nil
 		}
 		return ErrTimeout
 	}
@@ -928,7 +936,7 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 		return n.recoverFrom(ctx, id, txn, txn.Keys, wide)
 	}
 	if !tr.done() {
-		if neverCommits(oks) {
+		if never {
 			return n.commitInvalidate(ts, id, keys)
 		}
 		return ErrTimeout
@@ -1014,14 +1022,10 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 	}
 	// Nothing accepted: was the fast path possible?
 	rejects := false
-	var wait []TxnID
+	wait := Deps{}
 	for _, r := range oks {
 		rejects = rejects || r.Rejects
-		for _, w := range r.Wait {
-			if !slices.Contains(wait, w) {
-				wait = append(wait, w)
-			}
-		}
+		wait = wait.with(r.Wait)
 	}
 	if r := oks[n.coordinator(id)]; id.Privileged && r != nil {
 		// The privileged coordinator answered without having decided: it
@@ -1077,9 +1081,11 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 	if len(wait) > 0 {
 		// Earlier transactions that may execute after this one have not
 		// decided their dependencies: wait for them, then start again.
-		for _, w := range wait {
-			if err := n.awaitDecided(ctx, w, keys); err != nil {
-				return err
+		for _, ids := range wait {
+			for _, w := range ids {
+				if err := n.awaitDecided(ctx, w, depKeys(wait, w)); err != nil {
+					return err
+				}
 			}
 		}
 		return n.recover(ctx, id, txn, keys)
@@ -1105,14 +1111,15 @@ func neverCommits(oks map[NodeID]*recoverReply) bool {
 	return never
 }
 
-// allGone reports whether every replica that did not answer has left the
+// onlyGone reports whether every replica but those in heard has left the
 // cluster.
-func (n *Node) allGone(ts *Topologies, oks map[NodeID]*recoverReply) bool {
+func (n *Node) onlyGone[T any](ts *Topologies, heard map[NodeID]T) bool {
 	n.topoMu.RLock()
 	defer n.topoMu.RUnlock()
 	now := n.topos[n.latest]
 	return now != nil && !slices.ContainsFunc(ts.nodes(), func(id NodeID) bool {
-		return oks[id] == nil && slices.Contains(now.Nodes, id)
+		_, ok := heard[id]
+		return !ok && slices.Contains(now.Nodes, id)
 	})
 }
 
@@ -1274,7 +1281,9 @@ func (n *Node) commitInvalidate(ts *Topologies, id TxnID, keys []Key) error {
 }
 
 // awaitDecided waits until a transaction's execution timestamp is decided
-// (or it is invalidated), recovering it if it stalls.
+// (or it is invalidated), recovering it if it stalls. keys are keys it touches:
+// on another, a sync point without it would pass for the proof that it never
+// commits.
 func (n *Node) awaitDecided(ctx context.Context, id TxnID, keys []Key) error {
 	start := n.cfg.Now()
 	for {
@@ -1283,7 +1292,7 @@ func (n *Node) awaitDecided(ctx context.Context, id TxnID, keys []Key) error {
 		var known []Key
 		for _, to := range ts.nodes() {
 			var rep checkStatusReply
-			if err := n.send(ctx, to, mCheckStatus, &checkStatusReq{ID: id}, &rep); err != nil {
+			if err := n.send(ctx, to, mCheckStatus, &checkStatusReq{ID: id, Keys: keys}, &rep); err != nil {
 				continue
 			}
 			if rep.Status.decided() || rep.Status == Invalidated {

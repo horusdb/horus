@@ -384,7 +384,7 @@ func (cs *commandStores) beginRecovery(r *recoverReq) (*recoverReply, error) {
 	}
 	out := *base
 	out.Redundant = truncated
-	out.Deps, out.Scope, out.LocalDeps, out.Wait = Deps{}, []Key{}, Deps{}, nil
+	out.Deps, out.Scope, out.LocalDeps, out.Wait = Deps{}, []Key{}, Deps{}, Deps{}
 	keys := r.Keys
 	if out.Txn != nil {
 		keys = out.Txn.Keys
@@ -398,11 +398,7 @@ func (cs *commandStores) beginRecovery(r *recoverReq) (*recoverReply, error) {
 		out.Refused = out.Refused || rep.Refused
 		out.NeverCommits = out.NeverCommits || rep.NeverCommits
 		out.LocalDeps = out.LocalDeps.with(rep.LocalDeps)
-		for _, w := range rep.Wait {
-			if !slices.Contains(out.Wait, w) {
-				out.Wait = append(out.Wait, w)
-			}
-		}
+		out.Wait = out.Wait.with(rep.Wait)
 		if out.Txn == nil {
 			out.Txn = rep.Txn
 		}
