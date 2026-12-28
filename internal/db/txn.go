@@ -37,7 +37,6 @@ const (
 	txnIncompletePrimary   = "SELECT must specify either all primary key elements or all partition key elements and LIMIT 1. In both cases partition key elements must be always specified with equality operators; %s %s"
 	txnNoConditions        = "Updates within transactions may not specify their own conditions; %s statement %s"
 	txnNoTimestamps        = "Updates within transactions may not specify custom timestamps; %s statement %s"
-	txnNoTTLs              = "Updates within transactions may not specify custom ttls; %s statement %s"
 	txnDisabledOnTable     = "Accord transactions are disabled on table (See transactional_mode in table options); %s statement %s"
 	txnNoCounters          = "Counter columns cannot be accessed within a transaction; %s statement %s"
 	txnNoAggregation       = "No aggregation functions allowed within a transaction; %s statement %s"
@@ -240,8 +239,6 @@ func (d *DB) prepareTransaction(s *Schema, session string, st *cql.Transaction, 
 				return nil, invalidf(txnNoConditions, kind, src)
 			case m.timestamp != nil:
 				return nil, invalidf(txnNoTimestamps, kind, src)
-			case m.ttl != nil:
-				return nil, invalidf(txnNoTTLs, kind, src)
 			}
 			if err := checkTable(m.t, kind, src); err != nil {
 				return nil, err

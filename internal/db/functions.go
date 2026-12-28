@@ -277,7 +277,7 @@ func resolveScalar(name string, args []fnArg, receiver *types.Type) (*scalarFn, 
 // arithmeticFailure is the error Cassandra reports for an ArithmeticException
 // a native function throws (a server error).
 func arithmeticFailure(msg string) error {
-	return errors.New("java.lang.ArithmeticException: " + msg)
+	return &requestError{kind: errArithmetic, msg: "java.lang.ArithmeticException: " + msg}
 }
 
 // javaD2L converts a double to a long as Java's (long) cast does.

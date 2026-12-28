@@ -5,11 +5,18 @@ package db
 
 import (
 	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/datastax/go-cassandra-native-protocol/message"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/horusdb/horus/internal/accord"
-
-	"github.com/stretchr/testify/require"
+	"github.com/horusdb/horus/internal/storage/row"
 )
 
 func TestTransactions(t *testing.T) {
@@ -96,11 +103,140 @@ func TestTransactions(t *testing.T) {
 	s.fails("BEGIN TRANSACTION SELECT * FROM ks.acct; COMMIT TRANSACTION", "Range queries are not allowed")
 	s.fails("BEGIN TRANSACTION UPDATE ks.acct SET balance = 1 WHERE id = 1 IF balance = 2; COMMIT TRANSACTION", "may not specify their own conditions")
 	s.fails("BEGIN TRANSACTION UPDATE ks.acct USING TIMESTAMP 5 SET balance = 1 WHERE id = 1; COMMIT TRANSACTION", "custom timestamps")
-	s.fails("BEGIN TRANSACTION INSERT INTO ks.acct (id, balance) VALUES (1, 1) USING TTL 5; COMMIT TRANSACTION", "custom ttls")
+	s.fails("BEGIN TRANSACTION INSERT INTO ks.acct (id, balance) VALUES (1, 1) USING TTL 5 AND TIMESTAMP 5; COMMIT TRANSACTION", "custom timestamps")
 	s.fails("BEGIN TRANSACTION LET a = (SELECT balance FROM ks.acct WHERE id = 1); UPDATE ks.acct SET owner = a.balance WHERE id = 1; COMMIT TRANSACTION", "Invalid reference")
 	s.fails("BEGIN TRANSACTION LET a = (SELECT balance FROM ks.acct WHERE id = 1); SELECT a.owner; COMMIT TRANSACTION", "does not select a column owner")
 	s.fails("BEGIN TRANSACTION COMMIT TRANSACTION", "Transaction contains no reads or writes")
 	s.fails("BEGIN TRANSACTION SELECT * FROM ks.acct WHERE id = 1 ORDER BY id; COMMIT TRANSACTION", "")
+}
+
+// TestTransactionTTL: a transaction's statements may each have a TTL, unlike
+// Cassandra's. Every replica has the same expiry.
+func TestTransactionTTL(t *testing.T) {
+	t.Parallel()
+	c := newTestCluster(t, 3)
+	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3}")
+	c.ok(0, quorum, "CREATE TABLE ks.a (id int PRIMARY KEY, v int, w int) WITH transactional_mode = 'full'")
+	c.ok(0, quorum, "CREATE TABLE ks.d (id int PRIMARY KEY, v int) WITH transactional_mode = 'full' AND default_time_to_live = 5000")
+	c.ok(0, quorum, "INSERT INTO ks.a (id, v, w) VALUES (1, 1, 1)")
+	c.ok(1, quorum, `BEGIN TRANSACTION
+		LET a = (SELECT v FROM ks.a WHERE id = 1);
+		IF a.v = 1 THEN
+			INSERT INTO ks.a (id, v) VALUES (2, 2) USING TTL ?;
+			INSERT INTO ks.a (id, v) VALUES (3, 3);
+			UPDATE ks.a USING TTL 3000 SET w = 9 WHERE id = 1;
+			INSERT INTO ks.d (id, v) VALUES (4, 4);
+			INSERT INTO ks.d (id, v) VALUES (5, 5) USING TTL 0;
+			INSERT INTO ks.d (id, v) VALUES (6, 6) USING TTL 2000;
+		END IF
+	COMMIT TRANSACTION`, 1000)
+	for _, x := range []struct {
+		q    string
+		want int // about; 0: does not expire
+	}{
+		{"SELECT ttl(v) FROM ks.a WHERE id = 1", 0}, {"SELECT ttl(w) FROM ks.a WHERE id = 1", 3000},
+		{"SELECT ttl(v) FROM ks.a WHERE id = 2", 1000}, {"SELECT ttl(v) FROM ks.a WHERE id = 3", 0},
+		{"SELECT ttl(v) FROM ks.d WHERE id = 4", 5000}, {"SELECT ttl(v) FROM ks.d WHERE id = 5", 0},
+		{"SELECT ttl(v) FROM ks.d WHERE id = 6", 2000},
+	} {
+		got := c.values(0, quorum, x.q)
+		require.Len(t, got, 1, x.q)
+		if x.want == 0 {
+			require.Equal(t, "null", got[0], x.q)
+			continue
+		}
+		n, err := strconv.Atoi(got[0])
+		require.NoError(t, err, x.q)
+		require.InDelta(t, x.want, n, 30, x.q)
+	}
+	// The same on every replica.
+	stored := func(d *DB) (out []string) {
+		for _, name := range []string{"a", "d"} {
+			tbl, err := d.schema.Load().table("ks", name)
+			require.NoError(t, err)
+			lt, err := d.engine.Table(tbl.Storage)
+			require.NoError(t, err)
+			it, err := lt.NewIter(nil, nil)
+			require.NoError(t, err)
+			for ok := it.First(); ok; ok = it.Next() {
+				r, err := row.Decode(it.Value())
+				require.NoError(t, err)
+				for _, cell := range r.Cells {
+					out = append(out, fmt.Sprintf("%s %x %d: %d %d", name, it.Key(), cell.Column, cell.TTL, cell.LocalDeletionTime))
+				}
+			}
+			it.Close()
+		}
+		return out
+	}
+	require.NotEmpty(t, stored(c.nodes[0]))
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		require.Equal(ct, stored(c.nodes[0]), stored(c.nodes[1]))
+		require.Equal(ct, stored(c.nodes[0]), stored(c.nodes[2]))
+	}, 10*time.Second, 20*time.Millisecond)
+
+	// A TTL that is refused writes nothing of the transaction.
+	for _, ttl := range []any{-1, maxTTL + 1} {
+		refused, ok := c.exec(0, quorum, `BEGIN TRANSACTION
+			INSERT INTO ks.a (id, v) VALUES (7, 7);
+			INSERT INTO ks.a (id, v) VALUES (8, 8) USING TTL ?;
+		COMMIT TRANSACTION`, ttl).(message.Error)
+		require.True(t, ok)
+		require.Contains(t, strings.ToLower(refused.GetErrorMessage()), "ttl")
+	}
+	require.Empty(t, c.values(0, quorum, "SELECT id FROM ks.a WHERE id IN (7, 8)"))
+	// One that expires does.
+	c.ok(0, quorum, "BEGIN TRANSACTION INSERT INTO ks.a (id, v) VALUES (9, 9) USING TTL 1; COMMIT TRANSACTION")
+	require.Eventually(t, func() bool { return len(c.values(0, quorum, "SELECT id FROM ks.a WHERE id = 9")) == 0 }, 10*time.Second, 50*time.Millisecond)
+}
+
+// TestTransactionRefused: a statement that cannot be executed tells why, writes
+// nothing, and does not hold up what comes after it.
+func TestTransactionRefused(t *testing.T) {
+	t.Parallel()
+	c := newTestCluster(t, 3)
+	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3}")
+	const columns = "(id int, c int, v int, l list<int>, big varint, PRIMARY KEY (id, c)) WITH transactional_mode = 'full'"
+	c.ok(0, quorum, "CREATE TABLE ks.plain "+columns)
+	c.ok(0, quorum, "CREATE TABLE ks.cdc "+columns+" AND cdc = 'order'")
+	for _, table := range []string{"plain", "cdc"} {
+		for i, x := range []struct {
+			q, want string
+			args    []any
+		}{
+			{"BEGIN TRANSACTION LET a = (SELECT v FROM T WHERE id = ID AND c = 1); UPDATE T SET v = a.v / 0 WHERE id = ID AND c = 1; COMMIT TRANSACTION", "divide by zero", nil},
+			{"BEGIN TRANSACTION LET a = (SELECT v FROM T WHERE id = ID AND c = 1); IF a.v / 0 = 1 THEN UPDATE T SET v = 3 WHERE id = ID AND c = 1; END IF COMMIT TRANSACTION", "divide by zero", nil},
+			{"BEGIN TRANSACTION INSERT INTO T (id, c, v) VALUES (ID, 1, 7); INSERT INTO T (id, c, v) VALUES (0, 1, 7) USING TTL ?; COMMIT TRANSACTION", "TTL must be", []any{-1}},
+			{"BEGIN TRANSACTION UPDATE T SET l[5] = 1 WHERE id = ID AND c = 1; COMMIT TRANSACTION", "out of bound", nil},
+			{"BEGIN TRANSACTION LET a = (SELECT v FROM T WHERE id = ID LIMIT ?); SELECT a.v; COMMIT TRANSACTION", "strictly positive", []any{-1}},
+			{"INSERT INTO T (id, c, v) VALUES (ID, 1, 7) USING TTL ?", "TTL must be", []any{-1}},
+			{"INSERT INTO T (id, c, v, l, big) VALUES (ID, 1, 7, null, null) USING TTL ?", "TTL must be", []any{-1}},
+			{"INSERT INTO T (id, c, v) VALUES (ID, 1, ?)", "expected 4 bytes", []any{"abc"}},
+			{"INSERT INTO T JSON ?", "decoding JSON", []any{`{"id": ID, "c": 1, "v": "zz"}`}},
+			{"UPDATE T SET l[5] = 1 WHERE id = ID AND c = 1", "out of bound", nil},
+			{"DELETE l[5] FROM T WHERE id = ID AND c = 1", "out of bound", nil},
+			{"UPDATE T SET l[5] = 1 WHERE id = ID AND c = 1 IF v = 1", "out of bound", nil},
+			{"UPDATE T SET v = 2 WHERE id = ID AND c = 1 IF v IN ?", "invalid collection", []any{"abc"}},
+			{"SELECT v / 0 FROM T WHERE id = ID", "divide by zero", nil},
+			{"SELECT exp(big) FROM T WHERE id = ID", "Overflow", nil},
+			{"SELECT v / 0 FROM T LIMIT 5", "divide by zero", nil},
+		} {
+			fill := strings.NewReplacer("ID", strconv.Itoa(i+1), " T ", " ks."+table+" ").Replace
+			c.ok(0, quorum, fill("INSERT INTO T (id, c, v, l, big) VALUES (ID, 1, 1, [1], 200000000000)"))
+			for j, a := range x.args {
+				if s, ok := a.(string); ok {
+					x.args[j] = fill(s)
+				}
+			}
+			q := fill(x.q)
+			refused, ok := c.exec(i%3, quorum, q, x.args...).(message.Error)
+			require.True(t, ok, q)
+			require.Contains(t, refused.GetErrorMessage(), x.want, q)
+			require.Equal(t, []string{"1"}, c.values((i+1)%3, quorum, fill("SELECT v FROM T WHERE id = ID")), q)
+			c.ok((i+2)%3, quorum, fill("UPDATE T SET v = 5 WHERE id = ID AND c = 1"))
+		}
+		require.Empty(t, c.values(0, quorum, "SELECT v FROM ks."+table+" WHERE id = 0"))
+	}
 }
 
 // TestTransactionSchemaPinned: a transaction carries the schema it was

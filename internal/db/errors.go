@@ -29,6 +29,7 @@ const (
 	errConfig
 	errAlreadyExists
 	errUnauthorized
+	errArithmetic // a server error, as Cassandra reports it
 )
 
 func (e *requestError) Error() string { return e.msg }
@@ -89,6 +90,8 @@ func ErrorMessage(err error) message.Message {
 			return &message.AlreadyExists{ErrorMessage: re.msg, Keyspace: re.keyspace, Table: re.table}
 		case errUnauthorized:
 			return &message.Unauthorized{ErrorMessage: re.msg}
+		case errArithmetic:
+			return &message.ServerError{ErrorMessage: re.msg}
 		}
 		return &message.Invalid{ErrorMessage: re.msg}
 	case errors.As(err, &se):
