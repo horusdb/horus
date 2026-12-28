@@ -147,11 +147,13 @@ func TestEpochSync(t *testing.T) {
 		return func(r Range) []RangeShard { return []RangeShard{{Range: r, Nodes: nodes}} }
 	}
 	full := []Range{{Lo: math.MinInt64, Hi: math.MaxInt64}}
+	c.reconfigure(func(cfg *Config) {
+		id := cfg.ID
+		cfg.EpochRanges = func() []Range { return full }
+		cfg.IsLeader = func() bool { return id == "n1" }
+	})
 	for i := 0; i < 4; i++ {
-		n := c.node(i)
-		n.cfg.EpochRanges = func() []Range { return full }
-		n.cfg.IsLeader = func() bool { return n.cfg.ID == "n1" }
-		n.SetTopology(&Topology{Epoch: 1, Replicas: c.replicas, Nodes: c.ids, RangeReplicas: split("n0", "n1", "n2"),
+		c.node(i).SetTopology(&Topology{Epoch: 1, Replicas: c.replicas, Nodes: c.ids, RangeReplicas: split("n0", "n1", "n2"),
 			Pending: func(Key) []NodeID { return []NodeID{"n3"} }})
 	}
 	require.Eventually(t, func() bool { return c.node(3).synced.Load() >= 1 }, 10*time.Second, 20*time.Millisecond)

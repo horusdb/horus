@@ -622,6 +622,9 @@ type applyReq struct {
 	// the transactions since.
 	Replicas bool  `json:",omitempty"`
 	From     int64 `json:",omitempty"`
+	// Settles and Floor: a sync point's (Command.Settles).
+	Settles int64     `json:",omitempty"`
+	Floor   Timestamp `json:",omitzero"`
 }
 
 type applyReply struct {
@@ -674,6 +677,9 @@ type recoverReply struct {
 	// against it, not the proof that it was not taken (Rejects): the others
 	// may be a fast quorum.
 	Refused bool `json:",omitempty"`
+	// NeverCommits: a sync point here proves that it never commits
+	// (neverCommitsLocked).
+	NeverCommits bool `json:",omitempty"`
 	// Redundant: below this replica's redundancy bound on some of its keys
 	// (a command store answered Truncated).
 	Redundant bool `json:",omitempty"`
@@ -724,6 +730,9 @@ type checkStatusReply struct {
 	Keys   []Key
 	Writes Writes
 	Result []byte
+	// Settles and Floor: a sync point's (Command.Settles).
+	Settles int64     `json:",omitempty"`
+	Floor   Timestamp `json:",omitzero"`
 	// Redundant are the replica's redundancy bounds over the keys, with
 	// Status Truncated: the transaction is below one.
 	Redundant []bound `json:",omitempty"`

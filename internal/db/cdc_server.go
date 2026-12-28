@@ -679,9 +679,11 @@ func (s *cdcStream) finish(t *streamTable) error {
 		t.done, t.end = true, l.end
 		since := t.since()
 		s.next(t, s.checked)
-		if !t.done && l.at < since {
+		if !t.done && s.checked.byCDC[t.log].CDCStart.At <= since {
+			// Over before the time the client asked for: the next log has
+			// all changes since.
 			t.schema = 0
-			continue // before the time the client asked for, and past
+			continue
 		}
 		change := &changestream.TableChanges{Keyspace: t.keyspace, Table: t.name, Event: event}
 		// (The rows that follow have the next log's schema.)

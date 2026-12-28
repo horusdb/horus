@@ -183,6 +183,9 @@ type simCluster struct {
 	// data, where set, is what a node started from then on uses for its
 	// store (one wrapping c.stores').
 	data map[NodeID]DataStore
+	// configure, if set, changes the configuration of the nodes started from
+	// then on (a running node reads its own all the time).
+	configure func(*Config)
 }
 
 func newSimCluster(t *testing.T, nodes, rf, keys int) *simCluster {
@@ -243,9 +246,13 @@ func (c *simCluster) start(i int) {
 	if d := c.data[id]; d != nil {
 		data = d
 	}
-	n, err := NewNode(Config{ID: id, Transport: &simTransport{net: c.net, from: id}, Data: data, Agent: agent,
+	cfg := Config{ID: id, Transport: &simTransport{net: c.net, from: id}, Data: data, Agent: agent,
 		Journal: c.jours[id], ProgressInterval: 20 * time.Millisecond, RecoverAfter: 500 * time.Millisecond,
-		RequestTimeout: time.Second, RetainApplied: time.Hour, Alive: c.net.up, CommandStores: c.cmdStores})
+		RequestTimeout: time.Second, RetainApplied: time.Hour, Alive: c.net.up, CommandStores: c.cmdStores}
+	if c.configure != nil {
+		c.configure(&cfg)
+	}
+	n, err := NewNode(cfg)
 	require.NoError(c.t, err)
 	n.SetTopology(&Topology{Epoch: 1, Replicas: c.replicas, Nodes: c.ids})
 	n.Start()
@@ -724,5 +731,16 @@ func (c *simCluster) explain(ks string, e entry, at Timestamp) {
 			}
 		})
 		n.s.unlockAll()
+	}
+}
+
+// reconfigure restarts every node with a changed configuration.
+func (c *simCluster) reconfigure(f func(*Config)) {
+	c.configure = f
+	for i := range c.ids {
+		c.crash(i)
+	}
+	for i := range c.ids {
+		c.start(i)
 	}
 }

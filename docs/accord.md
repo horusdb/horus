@@ -366,6 +366,12 @@ journal when needed (`AccordCommandStore.loadCommand`).
      same keys. `TestRecoverRefused`.) A replica that pre-accepted `T`
      before the barrier, on the slow path, refused nothing: it remembers
      that (`Command.Witnessed`), and the sync point has `T` from it.
+     Refused by a quorum, `T` never commits. A sync point is the proof of
+     it: one that a quorum of the replicas of `T`'s epoch witnessed, without
+     `T` among its dependencies (`Command.Settles`, `neverCommitsLocked`).
+     Needed when those replicas have left the cluster: with no quorum left,
+     `T` could never be recovered, and what follows on its keys would wait
+     for it.
   2. **Wait and retry (`simpleWait`, `rep.Wait`):** if an earlier
      transaction (`O.TxnID = 50 < T.TxnID (100)`) is only `Accepted` at
      `ExecuteAt = 200` without `T`, seeing `O (50)` before `T (100)` did
@@ -720,7 +726,9 @@ journal when needed (`AccordCommandStore.loadCommand`).
   - **Earlier dependencies:** the node doesn't wait to apply earlier ones it
     doesn't know, because writes are timestamped cells and the latest wins
     in any order. Its reads wait until they are fetched; it answers "not
-    ready" and the coordinator reads from another replica.
+    ready" and the coordinator reads from another replica. If every node
+    that could tell more has left the cluster, they count as finished: the
+    data holds their writes, or they never commit (`cameWithData`).
   - **Reads:** a replica reads, for a transaction, only the keys it is a
     read replica of at the execution epoch, and waits only for their
     dependencies: keys it is only pending on may still be streaming to it.

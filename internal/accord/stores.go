@@ -396,6 +396,7 @@ func (cs *commandStores) beginRecovery(r *recoverReq) (*recoverReply, error) {
 		out.FastVote = out.FastVote && rep.FastVote
 		out.Rejects = out.Rejects || rep.Rejects
 		out.Refused = out.Refused || rep.Refused
+		out.NeverCommits = out.NeverCommits || rep.NeverCommits
 		out.LocalDeps = out.LocalDeps.with(rep.LocalDeps)
 		for _, w := range rep.Wait {
 			if !slices.Contains(out.Wait, w) {
@@ -590,6 +591,7 @@ func (cs *commandStores) syncPropose(r *syncReq) (*syncReply, error) {
 		}
 		out.Outcome = worst(out.Outcome, rep.Outcome)
 		out.Deps = out.Deps.with(rep.Deps)
+		out.Floor = maxTimestamp(out.Floor, rep.Floor)
 	}
 	return out, nil
 }
@@ -621,6 +623,16 @@ func (cs *commandStores) setBootstrapped(pts BootstrapPoints) error {
 		}
 	}
 	return nil
+}
+
+// cameWithData settles a transaction in every store that waits for it; it
+// reports whether they all could.
+func (cs *commandStores) cameWithData(id TxnID) bool {
+	all := true
+	for _, s := range cs.holding(id) {
+		all = s.cameWithData(id) && all
+	}
+	return all
 }
 
 func (cs *commandStores) dirty(r Range) bool {

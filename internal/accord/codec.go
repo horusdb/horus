@@ -218,6 +218,8 @@ const (
 	// fWaits: Waits is set (nil and empty differ).
 	fWaits
 	fWitnessed
+	// fSettles: Settles and Floor are set.
+	fSettles
 )
 
 func (e *encoder) command(c *Command) {
@@ -250,6 +252,7 @@ func (e *encoder) command(c *Command) {
 	set(fStores, c.Stores != 0)
 	set(fWaits, c.Waits != nil)
 	set(fWitnessed, c.Witnessed)
+	set(fSettles, c.Settles != 0)
 	e.txnID(c.ID)
 	e.uvarint(uint64(c.Status))
 	e.uvarint(f)
@@ -317,6 +320,10 @@ func (e *encoder) command(c *Command) {
 	}
 	if f&fWaits != 0 {
 		e.keys(c.Waits)
+	}
+	if f&fSettles != 0 {
+		e.varint(c.Settles)
+		e.timestamp(c.Floor)
 	}
 }
 
@@ -569,6 +576,9 @@ func (d *decoder) command() *Command {
 		if c.Waits = d.keys(); c.Waits == nil {
 			c.Waits = []Key{}
 		}
+	}
+	if f&fSettles != 0 {
+		c.Settles, c.Floor = d.varint(), d.timestamp()
 	}
 	return c
 }

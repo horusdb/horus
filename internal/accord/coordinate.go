@@ -909,11 +909,15 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 				txn = r.reply.Txn
 			}
 		}
-		if tr.impossible() {
-			return ErrTimeout
-		}
+		// (Without a quorum too, what the others say may settle it.)
 	}
-	if !tr.done() {
+	if !tr.done() && txn == nil {
+		if neverCommits(oks) {
+			return n.commitInvalidate(ts, id, keys)
+		}
+		if n.allGone(ts, oks) && n.s.cameWithData(id) {
+			return nil
+		}
 		return ErrTimeout
 	}
 	if req.Txn == nil && txn != nil && !sameKeys(keys, txn.Keys) {
@@ -922,6 +926,12 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 		// does not touch has no votes for it, which would read as "no fast
 		// path" and could invalidate a transaction decided on the fast path.
 		return n.recoverFrom(ctx, id, txn, txn.Keys, wide)
+	}
+	if !tr.done() {
+		if neverCommits(oks) {
+			return n.commitInvalidate(ts, id, keys)
+		}
+		return ErrTimeout
 	}
 	// The most advanced state found (by phase, then ballot).
 	var best *recoverReply
@@ -1080,6 +1090,30 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 	}
 	_, err := n.propose(ctx, ballot, id, txn, id.Timestamp, deps, false)
 	return err
+}
+
+// neverCommits reports whether a replica can tell that a transaction never
+// commits (recoverReply.NeverCommits), and none has it decided.
+func neverCommits(oks map[NodeID]*recoverReply) bool {
+	never := false
+	for _, r := range oks {
+		if r.Status.decided() {
+			return false
+		}
+		never = never || r.NeverCommits
+	}
+	return never
+}
+
+// allGone reports whether every replica that did not answer has left the
+// cluster.
+func (n *Node) allGone(ts *Topologies, oks map[NodeID]*recoverReply) bool {
+	n.topoMu.RLock()
+	defer n.topoMu.RUnlock()
+	now := n.topos[n.latest]
+	return now != nil && !slices.ContainsFunc(ts.nodes(), func(id NodeID) bool {
+		return oks[id] == nil && slices.Contains(now.Nodes, id)
+	})
 }
 
 // depsPart is the decided dependencies one replica holds, and the keys
@@ -1420,7 +1454,7 @@ func (n *Node) fetch(ctx context.Context, id TxnID, keys []Key) bool {
 			n.background(func(ctx context.Context) {
 				actx, cancel := context.WithTimeout(ctx, n.recoveryTimeout())
 				defer cancel()
-				_, _ = n.s.apply(actx, &applyReq{ID: id, ExecuteAt: rep.ExecuteAt, UniqueHLC: rep.UniqueHLC, Deps: deps, Scope: scope, Txn: rep.Txn, Writes: rep.Writes, Result: rep.Result})
+				_, _ = n.s.apply(actx, &applyReq{ID: id, ExecuteAt: rep.ExecuteAt, UniqueHLC: rep.UniqueHLC, Deps: deps, Scope: scope, Txn: rep.Txn, Writes: rep.Writes, Result: rep.Result, Settles: rep.Settles, Floor: rep.Floor})
 			})
 			return true
 		}

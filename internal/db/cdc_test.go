@@ -712,6 +712,10 @@ func (f *follower) change(table string, sc *changestream.Schema, c *changestream
 }
 
 // table reads the table as the follower's rows.
+//
+// A read waits for the writes a node just killed left halfway: until the others
+// know that it is down, and have finished them. That may take longer than its
+// timeout.
 func (c *cdcCluster) table() map[string]string {
 	c.t.Helper()
 	rows := map[string]string{}
@@ -720,7 +724,18 @@ func (c *cdcCluster) table() map[string]string {
 			continue
 		}
 		for _, t := range c.all() {
-			res := c.ok(i, quorum, `SELECT p, c, v FROM ks.`+t).(*message.RowsResult)
+			q := `SELECT p, c, v FROM ks.` + t
+			var res *message.RowsResult
+			for deadline := time.Now().Add(10 * time.Second); res == nil; {
+				m := c.exec(i, quorum, q)
+				if _, slow := m.(*message.ReadTimeout); slow && time.Now().Before(deadline) {
+					continue
+				}
+				if e, bad := m.(message.Error); bad {
+					c.t.Fatalf("node %d: %s: %T %s", i, q, e, e.GetErrorMessage())
+				}
+				res = m.(*message.RowsResult)
+			}
 			for _, r := range res.Data {
 				n := func(b []byte) int32 { return int32(binary.BigEndian.Uint32(b)) }
 				k := fmt.Sprintf("%s p=%d c=%d", t, n(r[0]), n(r[1]))

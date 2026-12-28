@@ -60,6 +60,9 @@ func randCommand(r *rand.Rand) *Command {
 			c.Txn.Ranges = append(c.Txn.Ranges, Range{Prefix: "p", Lo: -r.Int64N(9), Hi: r.Int64N(9)})
 		}
 	}
+	if r.IntN(2) == 0 {
+		c.Settles, c.Floor = 1+r.Int64N(9), randTS(r)
+	}
 	for range r.IntN(3) {
 		c.Keys = append(c.Keys, Key{Token: r.Int64(), ID: "k"})
 	}

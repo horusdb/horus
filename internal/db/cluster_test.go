@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/horusdb/horus/internal/cluster"
+	"math/rand/v2"
 	"net"
 	"os"
 	"slices"
@@ -39,11 +40,24 @@ type testCluster struct {
 	nodes []*DB
 }
 
+// testPort is the last port freeAddr tried.
+var testPort atomic.Int32
+
+func init() { testPort.Store(10000 + rand.Int32N(20000)) }
+
+// freeAddr returns an address to listen at later, also again after a restart.
+// Its port is below those the system gives to connections and to listeners at
+// port 0, which could take it meanwhile.
 func freeAddr(t testing.TB) string {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer ln.Close()
-	return ln.Addr().String()
+	for range 1000 {
+		addr := fmt.Sprintf("127.0.0.1:%d", 10000+testPort.Add(1)%20000)
+		if ln, err := net.Listen("tcp", addr); err == nil {
+			require.NoError(t, ln.Close())
+			return addr
+		}
+	}
+	t.Fatal("no free port")
+	return ""
 }
 
 func newTestCluster(t testing.TB, n int, dcs ...string) *testCluster {
