@@ -20,26 +20,26 @@ import (
 	"github.com/horusdb/horus/changestream"
 )
 
-// horus is a cluster of n processes, with as many replicas.
+// horus is a cluster of three processes.
 type horus struct {
 	cql
-	server  string
-	n       int
-	dir     string
-	cmds    []*exec.Cmd
-	exited  []chan struct{}
-	streams []string
+	server   string
+	replicas int
+	dir      string
+	cmds     []*exec.Cmd
+	exited   []chan struct{}
+	streams  []string
 }
 
 func (h *horus) start(ctx context.Context) (err error) {
 	if h.dir, err = os.MkdirTemp("", "bench-horus"); err != nil {
 		return err
 	}
-	ports, err := freePorts(3 * h.n)
+	ports, err := freePorts(3 * clusterNodes)
 	if err != nil {
 		return err
 	}
-	for i := range h.n {
+	for i := range clusterNodes {
 		out, err := os.Create(filepath.Join(h.dir, fmt.Sprintf("log%d", i)))
 		if err != nil {
 			return err
@@ -60,7 +60,7 @@ func (h *horus) start(ctx context.Context) (err error) {
 			return fmt.Errorf("%w\n%s", err, log[max(0, len(log)-2000):])
 		}
 	}
-	return h.exec(ctx, fmt.Sprintf(`CREATE KEYSPACE bench WITH replication = {'class': 'SimpleStrategy', 'replication_factor': %d}`, h.n))
+	return h.exec(ctx, fmt.Sprintf(`CREATE KEYSPACE bench WITH replication = {'class': 'SimpleStrategy', 'replication_factor': %d}`, h.replicas))
 }
 
 func (h *horus) stop() {

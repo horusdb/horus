@@ -6,8 +6,6 @@ package main
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,34 +17,15 @@ import (
 
 func TestNote(t *testing.T) {
 	at := time.UnixMicro(1798353496545378)
-	n := note("cdc", at)
+	n := note(at)
 	require.Len(t, n, noteSize)
 	got, ok := noteTime(n)
 	require.True(t, ok)
 	require.True(t, at.Equal(got))
-	for _, s := range []string{"", "@c", n[:markSize-1], "x" + n[1:], "@c" + strings.Repeat("z", 16) + "."} {
+	for _, s := range []string{"", "@", n[:markSize-1], "x" + n[1:], "@" + strings.Repeat("z", 16) + "."} {
 		_, ok := noteTime(s)
 		require.False(t, ok, s)
 	}
-}
-
-// TestFindNotes: only those of the table, within the part that is asked for.
-func TestFindNotes(t *testing.T) {
-	at := time.UnixMicro(1798353496545378)
-	mine, other := note("cdc", at), note("warm", at)
-	log := "@c" + mine + "\x00\x03new..." + other + "\x00\x03new" + mine + "@@c" + mine
-	f := filepath.Join(t.TempDir(), "segment")
-	require.NoError(t, os.WriteFile(f, []byte(log), 0o644))
-	find := func(from, to int) (out []kind) {
-		require.NoError(t, findNotes(f, int64(from), int64(to), "cdc", func(c change) {
-			require.Equal(t, mine, c.note)
-			out = append(out, c.kind)
-		}))
-		return out
-	}
-	require.Equal(t, []kind{inserted, updated, updated}, find(0, len(log)))
-	require.Equal(t, []kind{updated, updated}, find(10, len(log)))
-	require.Equal(t, []kind{inserted}, find(0, 300))
 }
 
 func TestDecodeRow(t *testing.T) {
@@ -72,13 +51,13 @@ func TestPercentile(t *testing.T) {
 }
 
 func TestReport(t *testing.T) {
-	r := &report{cfg: config{rate: 500, expire: 5000}, rounds: 2}
-	pr, main := target{name: "This PR", nodes: 1, horus: true}, target{name: "main", nodes: 1, horus: true}
+	r := &report{cfg: config{rate: 500, expire: 5000}, rounds: 2, replicas: 2}
+	pr, main := target{name: "This PR", horus: true}, target{name: "main", horus: true}
 	r.add(pr, result{"cdc INSERT": 1300, "cdc UPDATE": 900, "late p50": 40, "write p50": 1}, nil)
 	r.add(main, result{"cdc INSERT": 1000, "cdc UPDATE": 1000, "late p50": 20, "write p50": 2}, nil)
 	r.add(pr, result{"cdc INSERT": 1300, "cdc UPDATE": 1300, "late p50": 40, "write p50": 1}, nil)
 	r.add(main, result{"cdc INSERT": 1000, "cdc UPDATE": 1000, "late p50": 20, "write p50": 2}, nil)
-	r.add(target{name: "Cassandra", nodes: 1}, result{"cdc INSERT": 2000}, errors.New("it `broke`\nand more"))
+	r.add(target{name: "Cassandra"}, result{"cdc INSERT": 2000}, errors.New("it `broke`\nand more"))
 	text := r.markdown()
 	for _, l := range []string{
 		"| With CDC: writes per second at full speed, while a consumer reads the changes | This PR | main | Difference | Cassandra |\n|---|--:|--:|--:|--:|\n",
@@ -87,12 +66,11 @@ func TestReport(t *testing.T) {
 		"| From the write to its change, median | 40 ms | 20 ms | **+100%** worse | – |\n",
 		"| Write, median | 1.0 ms | 2.0 ms | **-50%** better | – |\n",
 		"| From the expiry to the last change | – | – | – | – |\n",
-		"**Cassandra (1 node(s)) failed:** `it 'broke'`\n",
+		"**Cassandra failed:** `it 'broke'`\n",
 	} {
 		require.Contains(t, text, l)
 	}
 	require.True(t, strings.HasPrefix(text, marker))
-	require.NotContains(t, text, "three nodes")
 	require.NotContains(t, text, "%!")
 }
 
