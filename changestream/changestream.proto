@@ -128,6 +128,9 @@ message Position {
     string copied = 5;
     // Set while the changes since a time a client chose are looked for.
     int64 since = 6;
+    // Of a table with cdc = true: the node whose changes are read, and whose
+    // clock timestamp is of.
+    string node = 7;
   }
 }
 
@@ -201,6 +204,8 @@ message Change {
   // cells' WRITETIME. Of a copied row, the newest of its cells'.
   // With the table and the primary key, it identifies the change, also only until
   // then: it is the same every time the change is sent, by any node.
+  // With cdc = true, it is when the replica that is read got the write, by its
+  // clock: apply such changes in the order they come, whatever it is.
   int64 timestamp = 4;
 }
 

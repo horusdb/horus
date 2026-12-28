@@ -87,6 +87,10 @@ type ClusterOptions struct {
 	// nodes, as replicas refuse a transaction older than one they saw, and
 	// it is coordinated again.
 	CDCDelay time.Duration
+	// CDCSwitchAfter is how long a stream waits for the replica it reads the
+	// changes of a table with cdc = true from, before it goes on with another
+	// (30 s by default).
+	CDCSwitchAfter time.Duration
 	// Messaging configures internode encryption and compression.
 	Messaging cluster.MessagingOptions
 	// Membership tunes failure detection and gossip (memberlist's LAN
@@ -231,6 +235,9 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	}
 	if o.CDCHeartbeat <= 0 {
 		o.CDCHeartbeat = 5 * time.Second
+	}
+	if o.CDCSwitchAfter <= 0 {
+		o.CDCSwitchAfter = cdcSwitchAfter
 	}
 	if o.CDCDelay <= 0 {
 		o.CDCDelay = 10 * time.Millisecond
@@ -803,6 +810,8 @@ func (p *proxy) stop() {
 	}
 	p.g.Stop()
 	p.m.Close()
+	// Hints being replayed are read from the engine; none are from now on.
+	p.hintMu.Lock()
 	// Last: nothing reads Accord's commands back from it any more.
 	if p.accordJournal != nil {
 		p.accordJournal.Close()
@@ -1398,6 +1407,12 @@ func (p *proxy) replayHints() {
 	}
 	failed := map[string]bool{}
 	for ok := it.First(); ok; ok = it.Next() {
+		select {
+		case <-p.stopCh:
+			_ = p.d.applyLocal(done)
+			return
+		default:
+		}
 		k := it.Key()
 		if len(k) < 16 {
 			continue

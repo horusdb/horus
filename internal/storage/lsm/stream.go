@@ -166,6 +166,30 @@ func openExternal(fs vfs.FS, path string) (*externalTable, error) {
 	return &externalTable{path: path, r: r, size: uint64(st.Size())}, nil
 }
 
+// ReadFile reads the entries of an exported file (ExportRange), in order. key
+// and value are only valid during the call.
+func ReadFile(fs vfs.FS, path string, f func(key, value []byte) error) error {
+	x, err := openExternal(fs, path)
+	if err != nil {
+		return err
+	}
+	defer x.r.Close()
+	var bp block.BufferPool
+	bp.Init(4, block.ForCompaction)
+	defer bp.Release()
+	src, err := newCompactionSource(&tableReader{r: x.r}, &bp)
+	if err != nil {
+		return err
+	}
+	defer src.close()
+	for k, v, _, ok := src.first(); ok; k, v, _, ok = src.next() {
+		if err := f(k, v); err != nil {
+			return err
+		}
+	}
+	return src.err()
+}
+
 // validate reads the whole table: keys strictly increasing (one entry per
 // key, as the engine's sstables hold), only SET and MERGE entries, and
 // values the Merger decodes. It fills in meta: key range, sequence numbers,

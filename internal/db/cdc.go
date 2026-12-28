@@ -57,7 +57,8 @@ const (
 // The values of cdc.
 const (
 	cdcOff = ""
-	// cdcOn is for changes without one order, which is not supported yet.
+	// cdcOn: each replica records the changes writes make to its own rows, as
+	// they come (cdc_unordered.go).
 	cdcOn = "true"
 	// cdcOrder: the rows before and after each change, in one order.
 	cdcOrder = "order"
@@ -67,6 +68,9 @@ const (
 func (t *Table) cdcOption() string {
 	if t.CDCLog == 0 {
 		return "false"
+	}
+	if t.Params.CDC == cdcOn {
+		return cdcOn
 	}
 	return cqlString(t.Params.CDC)
 }
@@ -106,12 +110,15 @@ func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
 		nt.CDCLog, nt.CDCRetention, nt.CDCStart = 0, 0, cdcStart{}
 		return nil
 	}
-	if nt.Params.CDC == cdcOn {
-		return invalidf("cdc = true is not supported yet: use cdc = 'order', which gives the changes one order")
-	}
 	full := nt.Params.TransactionalMode == txnModeFull
+	off := nt.Params.TransactionalMode == txnModeOff || nt.Params.TransactionalMode == ""
 	if nt.CDCLog != 0 {
-		if !full {
+		switch {
+		case old != nil && old.CDCLog != 0 && old.Params.CDC != nt.Params.CDC:
+			return invalidf("cdc is %s: set cdc = false first", old.cdcOption())
+		case nt.Params.CDC == cdcOn && !off:
+			return invalidf("cdc = true needs transactional_mode 'off': set cdc = false first")
+		case nt.Params.CDC == cdcOrder && !full:
 			return invalidf("cdc needs transactional_mode 'full': set cdc = false first")
 		}
 		return nil
@@ -123,11 +130,13 @@ func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
 	}
 	switch {
 	case d.proxy == nil:
-		return invalidf("cdc = 'order' needs a node of a cluster (-listen-address): a single node runs no Accord transactions")
-	case !full:
-		return invalidf("cdc = 'order' needs transactional_mode 'full': only Accord gives the changes one order on every replica")
+		return invalidf("cdc needs a node of a cluster (-listen-address)")
+	case nt.Params.CDC == cdcOn && !off:
+		return invalidf("cdc = true needs transactional_mode 'off': with 'full', use cdc = 'order'")
+	case nt.Params.CDC == cdcOrder && !full:
+		return invalidf("cdc = 'order' needs transactional_mode 'full': only Accord gives the changes one order on every replica (cdc = true does without)")
 	case nt.IsCounter():
-		return invalidf("cdc = 'order' is not supported on counter tables")
+		return invalidf("cdc is not supported on counter tables")
 	}
 	nt.CDCLog = next.newStorageID()
 	nt.CDCRetention = max(1, int64(d.proxy.opts.CDCRetention/time.Second))
@@ -142,19 +151,20 @@ func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
 func cdcReplicationConflict(k *Keyspace) error {
 	for _, t := range k.Tables {
 		if t.CDCLog != 0 {
-			return invalidf("Table %s.%s has cdc enabled: set cdc = false, change the replication, repair the keyspace, set cdc = 'order' again and restart its change streams from a new copy", k.Name, t.Name)
+			return invalidf("Table %s.%s has cdc enabled: set cdc = false, change the replication, repair the keyspace, turn cdc on again and restart its change streams from a new copy", k.Name, t.Name)
 		}
 	}
 	return nil
 }
 
-// cdcTableOf is the table of a key, if it captures its changes in sc.
+// cdcTableOf is the table of a key, if it captures its changes in sc with
+// transactions (cdc = 'order').
 func cdcTableOf(sc *Schema, k accord.Key) *Table {
 	id, _, err := splitAccordKey(k)
 	if err != nil || sc == nil {
 		return nil
 	}
-	if t := sc.byStorage[id]; t != nil && t.CDCLog != 0 {
+	if t := sc.byStorage[id]; t != nil && t.CDCLog != 0 && !t.unordered() {
 		return t
 	}
 	return nil
@@ -691,6 +701,7 @@ func (im *images) changes(t *Table, p []byte, writes []write, at, nowSec int64, 
 		}
 	}
 	sort.Strings(touched) // (headerSuffix is below every row's)
+	touched = slices.Compact(touched)
 	// state is the row after the change, or the row before it, and what
 	// expired of the first, as tombstones.
 	state := func(suffix string, value []byte, dels *deletions, before bool) (*row.Row, *row.Row, error) {

@@ -21,8 +21,8 @@ func TestCDCOption(t *testing.T) {
 	require.Contains(t, described(), "cdc = 'order'")
 	for q, why := range map[string]string{
 		`CREATE TABLE ks.a (p int PRIMARY KEY) WITH transactional_mode = 'full' AND cdc = 'yes'`: "true, false or 'order'",
-		`CREATE TABLE ks.a (p int PRIMARY KEY) WITH transactional_mode = 'full' AND cdc = true`:  "not supported yet",
-		`ALTER TABLE ks.t WITH cdc = true`: "not supported yet",
+		`CREATE TABLE ks.a (p int PRIMARY KEY) WITH transactional_mode = 'full' AND cdc = true`:  "use cdc = 'order'",
+		`ALTER TABLE ks.t WITH cdc = true`: "cdc = false first",
 	} {
 		e, ok := c.exec(0, one, q).(message.Error)
 		require.True(t, ok, q)

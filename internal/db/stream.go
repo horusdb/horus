@@ -278,6 +278,11 @@ func (p *proxy) fetchFiles(ctx context.Context, from string, id lsm.TableID, lo,
 		paths = append(paths, path)
 		total += sf.Size
 	}
+	if len(paths) > 0 && t.unordered() && p.replicatesKeys(id, lo, hi) {
+		// (A node a range moves to gets the changes made of its rows apart:
+		// copyCDCLog.)
+		return total, p.repairRows(t, paths)
+	}
 	if len(paths) > 0 {
 		imported, err := d.expiry.importing(t, lo, hi)
 		if err != nil {

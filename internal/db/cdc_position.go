@@ -71,7 +71,7 @@ func (t *cdcToken) common() (low []byte) {
 
 // plain reports whether the piece is just at a watermark.
 func (p *cdcPiece) plain() bool {
-	return !p.copying && p.since == 0 && len(p.cursor) == cdcPlainCursor
+	return !p.copying && p.since == 0 && p.node == "" && len(p.cursor) == cdcPlainCursor
 }
 
 // encode returns the position for the client; sc has the definitions of the
@@ -99,6 +99,7 @@ func (t *cdcToken) encode(sc *Schema) *changestream.Position {
 			same = binary.BigEndian.AppendUint64(same, uint64(p.Lo))
 			same = binary.BigEndian.AppendUint64(same, uint64(p.Hi))
 			same = binary.AppendVarint(appendBytes(appendBytes(same, p.cursor), []byte(ranges[i].Copied)), p.since)
+			same = appendBytes(same, []byte(p.node))
 			if p.copying {
 				same = append(same, 1)
 			} else {
@@ -122,7 +123,7 @@ func (t *cdcToken) encode(sc *Schema) *changestream.Position {
 }
 
 func (p *cdcPiece) encode(t *Table) *changestream.Position_Range {
-	r := &changestream.Position_Range{Copying: p.copying}
+	r := &changestream.Position_Range{Copying: p.copying, Node: p.node}
 	if len(p.after) > 0 {
 		r.Copied = keyText(t, p.after)
 	}
@@ -268,7 +269,7 @@ func (p *cdcPiece) find(t *Table) error {
 }
 
 func decodeRange(r *changestream.Position_Range) (*cdcPiece, error) {
-	p := &cdcPiece{tokens: tokens{math.MinInt64, math.MaxInt64}, copying: r.Copying, copied: r.Copied}
+	p := &cdcPiece{tokens: tokens{math.MinInt64, math.MaxInt64}, copying: r.Copying, copied: r.Copied, node: r.Node}
 	if r.Tokens != nil {
 		p.tokens = tokens{r.Tokens.First, r.Tokens.Last}
 	}

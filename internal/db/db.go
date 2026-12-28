@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/horusdb/horus/internal/accord"
 	"github.com/horusdb/horus/internal/cluster"
 	"github.com/horusdb/horus/internal/storage/lsm"
 	"github.com/horusdb/horus/internal/storage/row"
@@ -110,6 +111,7 @@ type DB struct {
 	// counterLocks are the leader's locks on counter cells, striped by
 	// cell (Cassandra's counter lock stripes).
 	counterLocks [1024]sync.Mutex
+	cdcLocal     cdcLocal
 	// traces keeps recent traced requests (system_traces).
 	traces traces
 	// prog records the progress of resumable streaming operations.
@@ -187,6 +189,7 @@ func Open(dir string, opts Options) (*DB, error) {
 	}
 	d := &DB{opts: opts, fs: opts.FS, dir: dir, wo: lsm.NoSync, streamHook: opts.StreamHook}
 	d.expiry = newCDCExpiry(d)
+	d.cdcLocal.writing = map[accord.Timestamp]bool{}
 	d.metrics = newMetrics(d)
 	d.store = localStorage{d}
 	if opts.SyncWrites {

@@ -64,7 +64,7 @@ type cdcHub struct {
 	mu               sync.Mutex
 	stopped, running bool
 	// tables are the ranges of the ring, by the tables' storage.
-	tables map[lsm.TableID]map[tokens]*cdcRange
+	tables map[hubTable]map[tokens]*cdcRange
 	// wake tells the loop there is something to do; changed is closed, and
 	// replaced, whenever watermarks move.
 	wake    chan struct{}
@@ -83,14 +83,21 @@ type cdcRange struct {
 	dirty, busy bool
 }
 
+// hubTable is a table's storage. local: its records are this node's own
+// (Table.unordered), and so are their positions.
+type hubTable struct {
+	storage lsm.TableID
+	local   bool
+}
+
 // hubRange is a range of a table.
 type hubRange struct {
-	storage lsm.TableID
-	tokens  tokens
+	hubTable
+	tokens tokens
 }
 
 func newCDCHub(p *proxy) *cdcHub {
-	return &cdcHub{p: p, tables: map[lsm.TableID]map[tokens]*cdcRange{}, wake: make(chan struct{}, 1), changed: make(chan struct{})}
+	return &cdcHub{p: p, tables: map[hubTable]map[tokens]*cdcRange{}, wake: make(chan struct{}, 1), changed: make(chan struct{})}
 }
 
 // stop has the loop not start any more.
@@ -109,13 +116,24 @@ func (h *cdcHub) kick() {
 
 // applied notes that a transaction's changes to a partition are in the log.
 func (h *cdcHub) applied(k accord.Key) {
+	h.note(k, false)
+}
+
+// appliedAll notes that records this node made on its own are in the log.
+func (h *cdcHub) appliedAll(keys []accord.Key) {
+	for _, k := range keys {
+		h.note(k, true)
+	}
+}
+
+func (h *cdcHub) note(k accord.Key, local bool) {
 	id, _, err := splitAccordKey(k)
 	if err != nil {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for r, st := range h.tables[id] {
+	for r, st := range h.tables[hubTable{id, local}] {
 		if r.contains(k.Token) {
 			st.dirty = true
 			h.kick()
@@ -129,7 +147,7 @@ func (h *cdcHub) ended(s *Schema) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for id, ranges := range h.tables {
-		l := s.endedBy[id]
+		l := s.endedBy[id.storage]
 		if l == nil {
 			continue
 		}
@@ -158,10 +176,10 @@ func (h *cdcHub) watermarks(ranges []hubRange) ([]accord.Timestamp, <-chan struc
 	}
 	now := time.Now()
 	for i, r := range ranges {
-		t := h.tables[r.storage]
+		t := h.tables[r.hubTable]
 		if t == nil {
 			t = map[tokens]*cdcRange{}
-			h.tables[r.storage] = t
+			h.tables[r.hubTable] = t
 		}
 		st := t[r.tokens]
 		if st == nil {
@@ -235,6 +253,21 @@ func (h *cdcHub) run() {
 // the others'.
 func (h *cdcHub) take(ranges []hubRange, since []accord.Timestamp) {
 	p := h.p
+	var local, others []hubRange
+	var sinceOthers []accord.Timestamp
+	for i, r := range ranges {
+		if r.local {
+			local = append(local, r)
+		} else {
+			others, sinceOthers = append(others, r), append(sinceOthers, since[i])
+		}
+	}
+	if len(local) > 0 {
+		h.done(local, p.d.cdcLocal.watermark(p), nil)
+	}
+	if ranges, since = others, sinceOthers; len(ranges) == 0 {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), cdcWatermarkTimeout)
 	defer cancel()
 	go func() {
@@ -294,12 +327,12 @@ func (h *cdcHub) done(ranges []hubRange, at accord.Timestamp, err error) {
 	defer h.mu.Unlock()
 	moved := false
 	for i, r := range ranges {
-		st := h.tables[r.storage][r.tokens]
+		st := h.tables[r.hubTable][r.tokens]
 		if st == nil {
 			continue
 		}
 		if !owner[i] {
-			delete(h.tables[r.storage], r.tokens)
+			delete(h.tables[r.hubTable], r.tokens)
 			moved = true // its readers find out
 			continue
 		}
@@ -568,11 +601,15 @@ func (c *cdcSafety) to() ([][][]byte, <-chan struct{}, bool) {
 	if ring, schema := p.ring.Load(), p.d.schema.Load(); ring != c.ring || schema != c.schema {
 		c.ring, c.schema, c.ranges, c.parts, c.replica = ring, schema, nil, nil, true
 		for _, t := range c.r.Tables {
+			table := hubTable{storage: t.Storage}
+			if def := schema.byCDC[t.Log]; def != nil {
+				table.local = def.unordered()
+			}
 			for _, s := range t.Segments {
 				rs := ringRanges(ring, s.Range)
 				c.parts = append(c.parts, len(rs))
 				for _, r := range rs {
-					c.ranges = append(c.ranges, hubRange{t.Storage, r})
+					c.ranges = append(c.ranges, hubRange{table, r})
 					c.replica = c.replica && p.replicates(t.Storage, r)
 				}
 			}
@@ -761,6 +798,7 @@ func (p *proxy) readLog(r *cdcTableRequest, safe [][]byte, rep *cdcTableReply, m
 	size, skipped := 0, 0
 	var last []byte
 	var bad error
+	var reread []int // records to look at
 	err := p.d.engine.ReadLog(r.Log, from, to, func(key, value []byte) bool {
 		tok, err := cdcKeyToken(key)
 		if err != nil {
@@ -791,6 +829,9 @@ func (p *proxy) readLog(r *cdcTableRequest, safe [][]byte, rep *cdcTableReply, m
 				return true
 			}
 		}
+		if t := p.d.schema.Load().byCDC[r.Log]; t != nil && t.unordered() {
+			reread = append(reread, len(rep.Records))
+		}
 		rep.Records = append(rep.Records, cdcRecord{key, value})
 		if size += len(key) + len(value); size >= maxBytes {
 			last = key
@@ -800,6 +841,12 @@ func (p *proxy) readLog(r *cdcTableRequest, safe [][]byte, rep *cdcTableReply, m
 	})
 	if err := cmp.Or(err, bad); err != nil {
 		return 0, err
+	}
+	for _, i := range reread {
+		rec := &rep.Records[i]
+		if rec.Value, err = p.d.rereadRecord(r.Log, rec.Key, rec.Value); err != nil {
+			return 0, err
+		}
 	}
 	for i, c := range rep.Cursors {
 		if len(c) == 0 {
