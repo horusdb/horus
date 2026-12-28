@@ -2,6 +2,8 @@ package accord
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -71,4 +73,73 @@ func TestAnyDoneWithoutReplicas(t *testing.T) {
 	require.False(t, tr.anyDone())
 	tr.success("b")
 	require.True(t, tr.anyDone())
+}
+
+// TestRefusedByItself: a sync point passes a transaction's id before the
+// transaction reaches even its own node, a replica (the process was held up):
+// it is made again with a new id. No outcome is waited for, as there is none:
+// once the sync point has applied everywhere, that ended in a timeout.
+func TestRefusedByItself(t *testing.T) {
+	for _, nodes := range []int{1, 3} {
+		for _, applied := range []bool{false, true} {
+			t.Run(fmt.Sprintf("nodes=%d applied=%t", nodes, applied), func(t *testing.T) {
+				c := newSimCluster(t, nodes, nodes, 1)
+				key, passed := c.keys[0], 0
+				c.crash(0)
+				c.configure = func(cfg *Config) {
+					// Asked after a transaction got its timestamp.
+					cfg.Privileged = func() bool {
+						if passed++; passed > 1 {
+							return true
+						}
+						at := Timestamp{Epoch: 1, HLC: c.node(0).clock.Next(0), Node: "n0"}
+						all := Range{Lo: math.MinInt64, Hi: math.MaxInt64}
+						for i := range c.ids {
+							for _, s := range c.node(i).s.all {
+								s.mu.Lock()
+								s.barriers.add(all, at)
+								if applied {
+									s.redundant = addBound(s.redundant, all, at)
+								}
+								s.mu.Unlock()
+							}
+						}
+						return true
+					}
+				}
+				c.start(0)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				start := time.Now()
+				_, err := c.node(0).Coordinate(ctx, &Txn{Kind: Write, Keys: []Key{key}, Update: []byte(`{}`)})
+				require.NoError(t, err)
+				require.Equal(t, 2, passed)
+				require.Less(t, time.Since(start), settleAfter)
+			})
+		}
+	}
+}
+
+// TestRefusedClockBehind: the clock of a coordinator is behind a sync point that
+// the replicas have: the refusal tells it, rather than each attempt being
+// refused until time has caught up.
+func TestRefusedClockBehind(t *testing.T) {
+	c := newSimCluster(t, 4, 3, 1)
+	var coord *Node // no replica
+	for i, id := range c.ids {
+		n := c.node(i)
+		if !contains(c.replicas(c.keys[0]), id) {
+			coord = n
+			continue
+		}
+		for _, s := range n.s.all {
+			s.mu.Lock()
+			s.barriers.add(Range{Lo: math.MinInt64, Hi: math.MaxInt64}, Timestamp{Epoch: 1, HLC: time.Now().Add(time.Minute).UnixMicro(), Node: id})
+			s.mu.Unlock()
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := coord.Coordinate(ctx, &Txn{Kind: Write, Keys: c.keys, Update: []byte(`{}`)})
+	require.NoError(t, err)
 }
