@@ -684,8 +684,9 @@ type recoverReply struct {
 	// (a command store answered Truncated).
 	Redundant bool `json:",omitempty"`
 	// Wait: transactions that may execute later and have not decided their
-	// dependencies yet; recovery must wait for them (simpleWait).
-	Wait   []TxnID
+	// dependencies yet; recovery must wait for them (simpleWait),
+	// by the key they are on here: never recovered on one they do not touch.
+	Wait   Deps
 	Txn    *Txn
 	Writes Writes
 	Result []byte

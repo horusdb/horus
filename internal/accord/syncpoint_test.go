@@ -449,6 +449,8 @@ func TestRecoverRefused(t *testing.T) {
 		c.start(4)
 		require.Eventually(t, func() bool {
 			_ = recovering(c, 0, id, txn)
+			c.stores["n0"].mu.Lock()
+			defer c.stores["n0"].mu.Unlock()
 			return len(c.stores["n0"].data[keyString(c.keys[0])]) == 1
 		}, 10*time.Second, 50*time.Millisecond)
 	})
@@ -876,4 +878,132 @@ func TestCameWithData(t *testing.T) {
 	move(3, "n1", "n2")
 	require.NoError(t, read(id, 20*time.Second))
 	require.Error(t, read(after, time.Second), "not in the data")
+}
+
+// placed is a topology of the cluster's keys at the nodes of gives.
+func (c *simCluster) placed(epoch int64, nodes []NodeID, of func(Key) []NodeID) *Topology {
+	return &Topology{Epoch: epoch, Nodes: nodes, Replicas: of, RangeReplicas: func(r Range) []RangeShard {
+		var out []RangeShard
+		for _, k := range c.keys {
+			if r.contains(k) {
+				out = append(out, RangeShard{Range: Range{Prefix: r.Prefix, Lo: k.Token, Hi: k.Token}, Nodes: of(k)})
+			}
+		}
+		return out
+	}}
+}
+
+// TestWaitOnItsKeys: the recovery of a transaction on two keys waits for an
+// earlier one, on the first key only, whose replicas stop answering. A sync
+// point on the second key does not have that one, which proves nothing: it may
+// have committed, and is not invalidated.
+func TestWaitOnItsKeys(t *testing.T) {
+	c := newSimCluster(t, 6, 3, 2)
+	c.reconfigure(func(cfg *Config) { cfg.DurabilityRanges = func() []Range { return nil } })
+	k1, k2 := c.keys[0], c.keys[1]
+	of := func(k Key) []NodeID {
+		if k == k1 {
+			return c.ids[:3]
+		}
+		return c.ids[3:]
+	}
+	for i := range c.ids {
+		c.node(i).SetTopology(c.placed(2, c.ids, of))
+		c.node(i).synced.Store(2)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	earlier := c.node(5).newTxnID(Write, k1)
+	for i := range c.ids {
+		c.node(i).SetTopology(c.placed(3, c.ids, of))
+	}
+	_, _, _, err := c.node(5).syncPoint(ctx, []Range{{Lo: k2.Token, Hi: k2.Token}}, syncOpts{universal: true})
+	require.NoError(t, err)
+	both := transferTxn(t, k1, k2)
+	id := c.node(5).newTxnID(Write, k1, k2)
+	for i := range c.ids {
+		rep, err := c.node(i).s.preAccept(&preAcceptReq{ID: id, Txn: both})
+		require.NoError(t, err)
+		require.True(t, rep.FastVote)
+	}
+	// A quorum accepted the earlier one, to execute later.
+	at := c.node(0).newTxnID(Write, k1).Timestamp
+	require.True(t, id.Timestamp.Less(at))
+	for i := range 2 {
+		rep, err := c.node(i).s.accept(&acceptReq{ID: earlier, Txn: appendTxn(t, k1, 1), Keys: []Key{k1}, ExecuteAt: at, Deps: Deps{}})
+		require.NoError(t, err)
+		require.Equal(t, ok, rep.Outcome)
+	}
+	c.crash(5) // their coordinator
+	c.net.mu.Lock()
+	c.net.observe = func(_, _ NodeID, payload []byte) {
+		if MessageKind(payload) == string(mCheckStatus) {
+			c.net.down["n0"], c.net.down["n1"] = true, true
+		}
+	}
+	c.net.mu.Unlock()
+	rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
+	defer rcancel()
+	require.Error(t, c.node(4).recover(rctx, id, both, both.Keys))
+	time.Sleep(100 * time.Millisecond) // (invalidations are sent in the background)
+	require.NotEqual(t, Invalidated, c.node(2).s.checkStatus(earlier, nil).Status)
+	c.net.mu.Lock()
+	c.net.observe = nil
+	delete(c.net.down, "n0")
+	delete(c.net.down, "n1")
+	c.net.mu.Unlock()
+	require.Eventually(t, func() bool { return c.node(2).s.checkStatus(earlier, nil).Status == Applied }, 20*time.Second, 10*time.Millisecond)
+}
+
+// TestRefusedBeforeData: a transaction from before the bootstrap point of a
+// node taking a key over, refused by the one that left. The sync point of the
+// move proves that it never commits, whatever the bootstrap point: the replicas
+// of the epoch before have all there was before it among its dependencies.
+// (Were the point part of syncReply.Floor, what follows on the key would wait
+// for good.) The node that left does not answer at all, and is not waited for.
+func TestRefusedBeforeData(t *testing.T) {
+	for _, known := range []bool{true, false} {
+		t.Run(fmt.Sprintf("definition known %v", known), func(t *testing.T) {
+			c := newSimCluster(t, 3, 1, 1)
+			c.reconfigure(func(cfg *Config) {
+				cfg.DurabilityRanges = func() []Range { return nil }
+				cfg.RequestTimeout = 20 * time.Second
+			})
+			k := c.keys[0]
+			all := []Range{{Lo: math.MinInt64, Hi: math.MaxInt64}}
+			move := func(epoch int64, to NodeID, nodes ...NodeID) {
+				for i := range c.ids {
+					c.node(i).SetTopology(c.placed(epoch, nodes, func(Key) []NodeID { return []NodeID{to} }))
+				}
+			}
+			move(2, "n0", c.ids...)
+			for i := range c.ids {
+				c.node(i).synced.Store(2)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			refused := c.node(2).newTxnID(Write, k)
+			points, _, err := c.node(2).BootstrapPoints(ctx, all)
+			require.NoError(t, err)
+			require.NoError(t, c.node(1).s.setBootstrapped(points))
+			move(3, "n1", c.ids...)
+			_, _, _, err = c.node(2).syncPoint(ctx, all, syncOpts{})
+			require.NoError(t, err)
+			for i := range c.ids {
+				c.node(i).advanceSynced(3)
+			}
+			move(4, "n1", "n1", "n2")
+			c.net.mu.Lock()
+			c.net.silent = map[NodeID]bool{"n0": true}
+			c.net.mu.Unlock()
+			txn := appendTxn(t, k, 1)
+			def := txn
+			if !known {
+				def = nil
+			}
+			require.NoError(t, c.node(2).recover(ctx, refused, def, txn.Keys))
+			_, err = c.node(2).Coordinate(ctx, appendTxn(t, k, 2))
+			require.NoError(t, err)
+		})
+	}
 }

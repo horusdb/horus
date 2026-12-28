@@ -28,10 +28,12 @@ import (
 // serializability).
 
 type simNet struct {
-	mu      sync.Mutex
-	nodes   map[NodeID]*Node
-	down    map[NodeID]bool
-	cut     map[[2]NodeID]bool
+	mu    sync.Mutex
+	nodes map[NodeID]*Node
+	down  map[NodeID]bool
+	cut   map[[2]NodeID]bool
+	// silent nodes do not answer at all: requests to them time out.
+	silent  map[NodeID]bool
 	drop    float64
 	maxWait time.Duration
 	// rng draws the network's delays and losses, and the tests' faults
@@ -58,11 +60,16 @@ func (t *simTransport) Request(ctx context.Context, to NodeID, payload []byte) (
 	nt.mu.Lock()
 	n := nt.nodes[to]
 	fail := nt.down[to] || nt.down[t.from] || nt.cut[[2]NodeID{t.from, to}] || nt.cut[[2]NodeID{to, t.from}] || nt.rng.Float64() < nt.drop
+	silent := nt.silent[to]
 	wait := time.Duration(nt.rng.Int64N(int64(nt.maxWait) + 1))
 	if nt.observe != nil {
 		nt.observe(t.from, to, payload)
 	}
 	nt.mu.Unlock()
+	if silent {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if fail || n == nil {
 		select {
 		case <-time.After(wait + 5*time.Millisecond):

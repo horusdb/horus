@@ -1122,8 +1122,11 @@ func (s *store) beginRecoveryLocked2(r *recoverReq) (*recoverReply, error) {
 					// include it: it pre-accepted where this one was not
 					// witnessed first, so this one has no fast path.
 					rep.Rejects = true
-				} else if !slices.Contains(rep.Wait, id) {
-					rep.Wait = append(rep.Wait, id)
+				} else {
+					if rep.Wait == nil {
+						rep.Wait = Deps{}
+					}
+					rep.Wait.add(k, id)
 				}
 			}
 		}
