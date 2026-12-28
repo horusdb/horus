@@ -12,23 +12,23 @@ import (
 
 // report has the results of every target.
 type report struct {
-	cfg    config
-	rounds int
-	rows   []*measured
+	cfg      config
+	rounds   int
+	replicas int
+	rows     []*measured
 }
 
 type measured struct {
 	name  string
-	nodes int
 	horus bool
 	runs  []result
 	errs  []string
 }
 
 func (r *report) add(t target, res result, err error) {
-	i := slices.IndexFunc(r.rows, func(m *measured) bool { return m.name == t.name && m.nodes == t.nodes })
+	i := slices.IndexFunc(r.rows, func(m *measured) bool { return m.name == t.name })
 	if i < 0 {
-		i, r.rows = len(r.rows), append(r.rows, &measured{name: t.name, nodes: t.nodes, horus: t.horus})
+		i, r.rows = len(r.rows), append(r.rows, &measured{name: t.name, horus: t.horus})
 	}
 	m := r.rows[i]
 	m.runs = append(m.runs, res)
@@ -102,39 +102,23 @@ const marker = "<!-- cdc-bench -->"
 func (r *report) markdown() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s\n## Benchmark, without and with change data capture (CDC)\n", marker)
-	for _, nodes := range []int{1, 3} {
-		var ms []*measured
-		for _, m := range r.rows {
-			if m.nodes == nodes {
-				ms = append(ms, m)
-			}
-		}
-		if len(ms) == 0 {
-			continue
-		}
-		if nodes == 1 {
-			b.WriteString("\n### One node, one copy of the data\n")
-		} else {
-			b.WriteString("\n### Horus with three nodes, three copies\n")
-		}
-		for _, t := range r.tables() {
-			table(&b, t.title, t.lines, ms)
-		}
+	fmt.Fprintf(&b, "\nHorus and Cassandra have %d nodes and %d replicas of each row, Vitess has %d shards without replicas.\n", clusterNodes, r.replicas, clusterNodes)
+	for _, t := range r.tables() {
+		table(&b, t.title, t.lines, r.rows)
 	}
 	for _, m := range r.rows {
 		for _, e := range m.errs {
-			fmt.Fprintf(&b, "\n**%s (%d node(s)) failed:** `%s`\n", m.name, m.nodes, strings.ReplaceAll(e, "`", "'"))
+			fmt.Fprintf(&b, "\n**%s failed:** `%s`\n", m.name, strings.ReplaceAll(e, "`", "'"))
 		}
 	}
 	fmt.Fprintf(&b, `
 <details><summary>How to read this</summary>
 
-- They run one at a time on the same machine, each started anew without data. The writers and the consumer share its cores. Each Horus is measured %d time(s) and has the mean, the others once. A difference in **bold** is over 10%% and more than the rounds differ by; take the others for noise.
-- All write to disk before they acknowledge. The rows read are few enough to be in memory.
-- **Vitess**: one MySQL (Percona Server with MyRocks), without replicas. Its binlog always has the changes, so "without CDC" only means without a consumer. MySQL has no rows that expire: a job deletes them every second, %d at a time.
-- **Cassandra** has no stream: the consumer reads its commit log files. It does not decode them, but only looks for the inserts and updates. They do not have the old row, and nothing tells that a row expired. With more replicas, each has its own copy.
-- **Cassandra with transactions**: a test release. Its tables with CDC have transactional_mode = 'full', like Horus's, but its CDC does not have what transactions write, so there are no changes to receive (–). Without CDC its tables are ordinary ones.
+- They run one at a time on the same machine, each started anew without data. All nodes, the writers and the consumer share its cores, so this does not show how fast they are on machines of their own. Each Horus is measured %d time(s) and has the mean, the others once. A difference in **bold** is over 10%% and more than the rounds differ by; take the others for noise.
+- All write to disk before they acknowledge. With 2 replicas, both have to; Vitess writes each row once. The rows read are few enough to be in memory.
 - **Horus**: without CDC it is an ordinary table. One with CDC also has transactions (transactional_mode = 'full'), which is most of what CDC costs. An update and a delete read the old row, and send it.
+- **Cassandra**: the same modes. Its CDC does not have what transactions write, so there are no changes to receive (–): only the writes compare.
+- **Vitess**: each shard has a MySQL of its own (Percona Server with MyRocks). The binlog always has the changes, so "without CDC" only means without a consumer. MySQL has no rows that expire: a job deletes them every second, %d at a time in each shard.
 </details>
 `, r.rounds, purgeBatch)
 	return b.String()

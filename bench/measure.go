@@ -69,25 +69,24 @@ type change struct {
 	exp  int64  // of a deleted row
 }
 
-// A note has when it was written, and its table, so that who finds it anywhere
-// knows how late it is: "@", the table's letter, the time in hexadecimal
-// digits, ".", and padding.
+// A note has when it was written, so that who gets it knows how late it is: "@",
+// the time in hexadecimal digits, ".", and padding.
 const noteSize = 200
 
 var padding = strings.Repeat("The quick brown fox jumps over the lazy dog. ", 8)
 
-func note(table string, at time.Time) string {
-	s := fmt.Sprintf("@%c%016x.", table[0], at.UnixMicro())
+func note(at time.Time) string {
+	s := fmt.Sprintf("@%016x.", at.UnixMicro())
 	return s + padding[:noteSize-len(s)]
 }
 
-const markSize = 19 // up to the "."
+const markSize = 18 // up to the "."
 
 func noteTime(s string) (time.Time, bool) {
 	if len(s) < markSize || s[0] != '@' || s[markSize-1] != '.' {
 		return time.Time{}, false
 	}
-	at, err := strconv.ParseInt(s[2:markSize-1], 16, 64)
+	at, err := strconv.ParseInt(s[1:markSize-1], 16, 64)
 	return time.UnixMicro(at), err == nil
 }
 
@@ -255,12 +254,12 @@ func percentile(d []time.Duration, p float64) float64 {
 	return float64(d[min(len(d)-1, int(float64(len(d))*p))]) / float64(time.Millisecond)
 }
 
-// Tables, told apart in notes by their first letter.
 const (
-	warmTable   = "warm"
-	plainTable  = "plain" // its changes are not captured
-	streamTable = "cdc"
-	expiryTable = "ttl"
+	warmTable      = "warm"
+	warmPlainTable = "warm_plain"
+	plainTable     = "plain" // its changes are not captured
+	streamTable    = "cdc"
+	expiryTable    = "ttl"
 )
 
 // changeWait is how long to wait for changes that do not come.
@@ -287,31 +286,34 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 	for _, t := range []struct {
 		name         string
 		cdc, expires bool
-	}{{warmTable, true, false}, {plainTable, false, false}, {streamTable, true, false}, {expiryTable, true, true}} {
+	}{{warmPlainTable, false, false}, {warmTable, true, false}, {plainTable, false, false}, {streamTable, true, false}, {expiryTable, true, true}} {
 		if err := s.create(ctx, t.name, t.cdc, t.expires); err != nil {
 			return r, fmt.Errorf("create %s: %w", t.name, err)
 		}
 	}
-	if _, _, err := flood(ctx, cfg, cfg.warm, func(i int64) (bool, error) {
-		// (Each kind, so that what compiles as it runs has.)
-		id := i / 4
-		switch i % 4 {
-		case 0:
-			return true, s.insert(ctx, warmTable, id, note(warmTable, time.Now()), 0, 0)
-		case 1:
-			return true, s.update(ctx, warmTable, id, note(warmTable, time.Now()))
-		case 2:
-			if id >= 2000 {
-				return true, s.remove(ctx, warmTable, id-2000)
+	// Each kind of statement, on both kinds of tables, so that what compiles as
+	// it runs has.
+	for _, table := range []string{warmPlainTable, warmTable} {
+		if _, _, err := flood(ctx, cfg, cfg.warm/2, func(i int64) (bool, error) {
+			id := i / 4
+			switch i % 4 {
+			case 0:
+				return true, s.insert(ctx, table, id, note(time.Now()), 0, 0)
+			case 1:
+				return true, s.update(ctx, table, id, note(time.Now()))
+			case 2:
+				if id >= 2000 {
+					return true, s.remove(ctx, table, id-2000)
+				}
+			case 3:
+				if id >= 1000 {
+					return true, s.read(ctx, table, id-1000)
+				}
 			}
-		case 3:
-			if id >= 1000 {
-				return true, s.read(ctx, warmTable, id-1000)
-			}
+			return true, nil
+		}); err != nil {
+			return r, fmt.Errorf("warming up: %w", err)
 		}
-		return true, nil
-	}); err != nil {
-		return r, fmt.Errorf("warming up: %w", err)
 	}
 	if err := plain(ctx, s, r, cfg); err != nil {
 		return r, err
@@ -332,9 +334,6 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 			return r, err
 		}
 	}
-	if n := f.got[inserted].Load() + f.got[updated].Load(); n > 0 && !s.tells(inserted) {
-		return r, fmt.Errorf("%d changes arrived, though the system is said to have none", n)
-	}
 	return r, nil
 }
 
@@ -344,7 +343,7 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 func plain(ctx context.Context, s system, r result, cfg config) error {
 	var rows int64
 	update := func(ctx context.Context) error {
-		return s.update(ctx, plainTable, rand.Int64N(rows), note(plainTable, time.Now()))
+		return s.update(ctx, plainTable, rand.Int64N(rows), note(time.Now()))
 	}
 	read := func(ctx context.Context) error { return s.read(ctx, plainTable, rand.Int64N(rows)) }
 	mix := func(ctx context.Context, i int64) error {
@@ -358,7 +357,7 @@ func plain(ctx context.Context, s system, r result, cfg config) error {
 		do   func(i int64) (bool, error)
 	}{
 		{"INSERT", func(i int64) (bool, error) {
-			return true, s.insert(ctx, plainTable, i, note(plainTable, time.Now()), 0, 0)
+			return true, s.insert(ctx, plainTable, i, note(time.Now()), 0, 0)
 		}},
 		{"UPDATE", func(int64) (bool, error) { return true, update(ctx) }},
 		{"SELECT", func(int64) (bool, error) { return true, read(ctx) }},
@@ -410,9 +409,9 @@ func floods(ctx context.Context, s system, r result, cfg config, table string, f
 		n, rate, err := flood(ctx, cfg, cfg.phase, func(i int64) (bool, error) {
 			switch k {
 			case inserted:
-				return true, s.insert(ctx, table, i, note(table, time.Now()), 0, 0)
+				return true, s.insert(ctx, table, i, note(time.Now()), 0, 0)
 			case updated:
-				return true, s.update(ctx, table, rand.Int64N(rows), note(table, time.Now()))
+				return true, s.update(ctx, table, rand.Int64N(rows), note(time.Now()))
 			}
 			if i >= rows {
 				return false, nil
@@ -480,9 +479,9 @@ func steady(ctx context.Context, s system, r result, cfg config, f *follower, ro
 // mixed is the i-th of writes that insert a row and update it in turn.
 func mixed(ctx context.Context, s system, rows, i int64) error {
 	if i%2 == 0 {
-		return s.insert(ctx, streamTable, rows+i, note(streamTable, time.Now()), 0, 0)
+		return s.insert(ctx, streamTable, rows+i, note(time.Now()), 0, 0)
 	}
-	return s.update(ctx, streamTable, rows+max(0, i-101), note(streamTable, time.Now()))
+	return s.update(ctx, streamTable, rows+max(0, i-101), note(time.Now()))
 }
 
 func took(writes []timed) (out []time.Duration) {
@@ -507,12 +506,12 @@ func expiry(ctx context.Context, fail context.CancelCauseFunc, wg *sync.WaitGrou
 		return err
 	}
 	f.time(true)
-	at := time.Now().Truncate(time.Second).Add(18 * time.Second)
+	at := time.Now().Truncate(time.Second).Add(24 * time.Second)
 	n, _, err := flood(ctx, cfg, time.Until(at)-8*time.Second, func(i int64) (bool, error) {
 		if i >= int64(cfg.expire) {
 			return false, nil
 		}
-		return true, s.insert(ctx, expiryTable, i, note(expiryTable, time.Now()), at.Unix(), at.Unix()-time.Now().Unix())
+		return true, s.insert(ctx, expiryTable, i, note(time.Now()), at.Unix(), at.Unix()-time.Now().Unix())
 	})
 	if err != nil {
 		return fmt.Errorf("rows that expire: %w", err)

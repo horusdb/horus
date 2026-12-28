@@ -6,11 +6,13 @@ package main
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	_ "embed"
 	"errors"
 	"fmt"
-	"os/exec"
+	"slices"
 	"strconv"
-	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -23,53 +25,40 @@ import (
 	"vitess.io/vitess/go/vt/proto/vtgateservice"
 )
 
-// vitessServer is Vitess with one shard, of one MySQL (Percona Server) whose
-// tables are in MyRocks. Its changes are read with VStream.
-type vitessServer struct {
-	container
-	version string
-	db      *sql.DB
+// vitessCluster is Vitess with three shards (vitess.sh), whose changes are read
+// with VStream.
+type vitessCluster struct {
+	image  string
+	etcd   container
+	vitess container
+	db     *sql.DB
 }
 
-// vitessImage has Vitess's servers in one process, from its image for tests,
-// with the MySQL of its image with Percona Server: the former has no MyRocks.
-const vitessImage = `FROM vitess/vttestserver:%[1]s-mysql84 AS vitess
-FROM vitess/lite:%[1]s-percona84
-USER root
-COPY --from=vitess --chown=vitess:vitess /vt /vt
-USER vitess
-`
+const (
+	etcdImage   = "quay.io/coreos/etcd:v3.5.21"
+	etcdAddr    = "127.0.0.1:33590"
+	etcdPeer    = "http://127.0.0.1:33591"
+	vitessPort  = 33574
+	vitessGRPC  = 33575
+	vitessMySQL = 33577
+)
 
-const vitessPort = 33574 // the next is gRPC's, and the one two after that MySQL's
+var vitessShards = [clusterNodes]string{"-55", "55-aa", "aa-"}
 
-func (v *vitessServer) start(ctx context.Context) (err error) {
-	image := "horus-bench-vitess:" + v.version
-	build := exec.CommandContext(ctx, "docker", "build", "-q", "-t", image, "-")
-	build.Stdin = strings.NewReader(fmt.Sprintf(vitessImage, v.version))
-	if out, err := build.CombinedOutput(); err != nil {
-		return fmt.Errorf("docker build: %w: %s", err, out)
+//go:embed vitess.sh
+var vitessScript string
+
+func (v *vitessCluster) start(ctx context.Context) (err error) {
+	if err := v.etcd.run(ctx, etcdImage, "etcd", "--data-dir", "/tmp/etcd", "--listen-client-urls", "http://"+etcdAddr, "--advertise-client-urls", "http://"+etcdAddr,
+		"--listen-peer-urls", etcdPeer, "--initial-advertise-peer-urls", etcdPeer, "--initial-cluster", "default="+etcdPeer); err != nil {
+		return err
 	}
-	// The image is for tests: its MySQL does not sync what it writes, and has
-	// next to no memory. These are settings for production. (MyRocks has no
-	// gap locks, so it is not used with REPEATABLE READ. "loose", as MySQL
-	// makes its first files without plugins.)
-	const setup = `cat >> /vt/config/mycnf/test-suite.cnf <<END
-plugin-load-add = rocksdb=ha_rocksdb.so
-sync_binlog = 1
-loose_rocksdb_flush_log_at_trx_commit = 1
-loose_rocksdb_block_cache_size = 2G
-transaction-isolation = READ-COMMITTED
-innodb_flush_log_at_trx_commit = 1
-innodb_doublewrite = 1
-innodb_redo_log_capacity = 100M
-END
-exec /vt/run.sh 8.4.6-Vitess`
-	if err := v.run(ctx, "-e", fmt.Sprintf("PORT=%d", vitessPort), "-e", "KEYSPACES=bench", "-e", "NUM_SHARDS=1",
-		"--entrypoint", "bash", image, "-c", setup); err != nil {
+	if err := v.vitess.run(ctx, "-e", "ETCD="+etcdAddr, "-e", fmt.Sprintf("PORT=%d", vitessPort), "-e", fmt.Sprintf("GRPC_PORT=%d", vitessGRPC),
+		"-e", fmt.Sprintf("MYSQL_PORT=%d", vitessMySQL), "--entrypoint", "bash", v.image, "-c", vitessScript); err != nil {
 		return err
 	}
 	cfg := mysql.NewConfig()
-	cfg.User, cfg.Net, cfg.Addr, cfg.DBName = "root", "tcp", fmt.Sprintf("127.0.0.1:%d", vitessPort+3), "bench"
+	cfg.User, cfg.Net, cfg.Addr, cfg.DBName = "root", "tcp", fmt.Sprintf("127.0.0.1:%d", vitessMySQL), "bench"
 	cfg.InterpolateParams = true // one round trip
 	cfg.Logger = &mysql.NopLogger{}
 	c, err := mysql.NewConnector(cfg)
@@ -79,43 +68,68 @@ exec /vt/run.sh 8.4.6-Vitess`
 	v.db = sql.OpenDB(c)
 	v.db.SetMaxOpenConns(256)
 	v.db.SetMaxIdleConns(256)
-	// (Nobody would notice if the settings above stopped having an effect.)
-	var flush, sync int
 	for end := time.Now().Add(2 * time.Minute); ; {
-		if err = v.db.QueryRowContext(ctx, `SELECT @@global.rocksdb_flush_log_at_trx_commit, @@global.sync_binlog`).Scan(&flush, &sync); err == nil {
+		if err = v.db.PingContext(ctx); err == nil {
 			break
 		}
 		if time.Now().After(end) {
-			return fmt.Errorf("%w\n%s", err, v.logs())
+			return fmt.Errorf("%w\n%s", err, v.vitess.logs())
 		}
 		select {
-		case <-v.exited:
-			return fmt.Errorf("the server stopped by itself\n%s", v.logs())
+		case <-v.vitess.exited:
+			return fmt.Errorf("the server stopped by itself\n%s", v.vitess.logs())
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
-	if flush != 1 || sync != 1 {
-		return fmt.Errorf("MySQL does not sync its writes: %d, %d", flush, sync)
+	// (Nobody would notice if the settings of MySQL stopped having an effect.)
+	for _, shard := range vitessShards {
+		if err := v.inShard(ctx, shard, func(c *sql.Conn) error {
+			var flush, sync int
+			if err := c.QueryRowContext(ctx, `SELECT @@global.rocksdb_flush_log_at_trx_commit, @@global.sync_binlog`).Scan(&flush, &sync); err != nil {
+				return err
+			}
+			if flush != 1 || sync != 1 {
+				return fmt.Errorf("MySQL does not sync its writes: %d, %d", flush, sync)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func (v *vitessServer) stop() {
+// inShard gives a connection whose statements go to one shard.
+func (v *vitessCluster) inShard(ctx context.Context, shard string, do func(*sql.Conn) error) error {
+	c, err := v.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	// (Not to be used for all shards again.)
+	defer c.Raw(func(any) error { return driver.ErrBadConn })
+	if _, err := c.ExecContext(ctx, "USE `bench:"+shard+"`"); err != nil {
+		return err
+	}
+	return do(c)
+}
+
+func (v *vitessCluster) stop() {
 	if v.db != nil {
 		v.db.Close()
 	}
-	v.container.stop()
+	v.vitess.stop()
+	v.etcd.stop()
 }
 
-func (v *vitessServer) exec(ctx context.Context, q string, args ...any) error {
+func (v *vitessCluster) exec(ctx context.Context, q string, args ...any) error {
 	_, err := v.db.ExecContext(ctx, q, args...)
 	return err
 }
 
 // create: the binlog has the changes of every table.
-func (v *vitessServer) create(ctx context.Context, table string, _, expires bool) error {
+func (v *vitessCluster) create(ctx context.Context, table string, _, expires bool) error {
 	q := `CREATE TABLE ` + table + ` (id BIGINT PRIMARY KEY, state TEXT, amount INT, note TEXT, exp BIGINT`
 	if expires {
 		q += `, KEY (exp)` // for purge
@@ -123,54 +137,64 @@ func (v *vitessServer) create(ctx context.Context, table string, _, expires bool
 	return v.exec(ctx, q+`) ENGINE = ROCKSDB`)
 }
 
-func (v *vitessServer) insert(ctx context.Context, table string, id int64, note string, exp, _ int64) error {
+func (v *vitessCluster) insert(ctx context.Context, table string, id int64, note string, exp, _ int64) error {
 	return v.exec(ctx, `INSERT INTO `+table+` (id, state, amount, note, exp) VALUES (?, ?, ?, ?, ?)`, id, "new", id%1000, note, exp)
 }
 
-func (v *vitessServer) update(ctx context.Context, table string, id int64, note string) error {
+func (v *vitessCluster) update(ctx context.Context, table string, id int64, note string) error {
 	return v.exec(ctx, `UPDATE `+table+` SET note = ? WHERE id = ?`, note, id)
 }
 
-func (v *vitessServer) remove(ctx context.Context, table string, id int64) error {
+func (v *vitessCluster) remove(ctx context.Context, table string, id int64) error {
 	return v.exec(ctx, `DELETE FROM `+table+` WHERE id = ?`, id)
 }
 
-func (v *vitessServer) read(ctx context.Context, table string, id int64) error {
+func (v *vitessCluster) read(ctx context.Context, table string, id int64) error {
 	var state, note string
 	var amount int
 	var exp int64
 	return v.db.QueryRowContext(ctx, `SELECT state, amount, note, exp FROM `+table+` WHERE id = ?`, id).Scan(&state, &amount, &note, &exp)
 }
 
-func (v *vitessServer) tells(kind) bool { return true }
+func (v *vitessCluster) tells(kind) bool { return true }
 
 const (
 	purgeInterval = time.Second
 	purgeBatch    = 1000
 )
 
-// purge does what applications do for want of rows that expire.
-func (v *vitessServer) purge(ctx context.Context, table string) error {
-	for {
-		r, err := v.db.ExecContext(ctx, `DELETE FROM `+table+` WHERE exp <= ? LIMIT `+strconv.Itoa(purgeBatch), time.Now().Unix())
-		if err != nil {
-			return err
-		}
-		n, err := r.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n == purgeBatch {
-			continue
-		}
-		if err := sleepUntil(ctx, time.Now().Add(purgeInterval)); err != nil {
-			return err
-		}
+// purge does what applications do for want of rows that expire, in each shard.
+func (v *vitessCluster) purge(ctx context.Context, table string) error {
+	var wg sync.WaitGroup
+	errs := make([]error, len(vitessShards))
+	for i, shard := range vitessShards {
+		wg.Go(func() {
+			errs[i] = v.inShard(ctx, shard, func(c *sql.Conn) error {
+				for {
+					r, err := c.ExecContext(ctx, `DELETE FROM `+table+` WHERE exp <= ? LIMIT `+strconv.Itoa(purgeBatch), time.Now().Unix())
+					if err != nil {
+						return err
+					}
+					n, err := r.RowsAffected()
+					if err != nil {
+						return err
+					}
+					if n == purgeBatch {
+						continue
+					}
+					if err := sleepUntil(ctx, time.Now().Add(purgeInterval)); err != nil {
+						return err
+					}
+				}
+			})
+		})
 	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
-func (v *vitessServer) stream(ctx context.Context, table string, started func(), pass func(change)) error {
-	conn, err := grpc.NewClient(fmt.Sprintf("127.0.0.1:%d", vitessPort+1), grpc.WithTransportCredentials(insecure.NewCredentials()),
+func (v *vitessCluster) stream(ctx context.Context, table string, started func(), pass func(change)) error {
+	conn, err := grpc.NewClient(fmt.Sprintf("127.0.0.1:%d", vitessGRPC), grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20)))
 	if err != nil {
 		return err
@@ -178,7 +202,7 @@ func (v *vitessServer) stream(ctx context.Context, table string, started func(),
 	defer conn.Close()
 	st, err := vtgateservice.NewVitessClient(conn).VStream(ctx, &vtgate.VStreamRequest{
 		TabletType: topodata.TabletType_PRIMARY,
-		Vgtid:      &binlogdata.VGtid{ShardGtids: []*binlogdata.ShardGtid{{Keyspace: "bench", Shard: "0", Gtid: "current"}}},
+		Vgtid:      &binlogdata.VGtid{ShardGtids: []*binlogdata.ShardGtid{{Keyspace: "bench", Gtid: "current"}}},
 		Filter:     &binlogdata.Filter{Rules: []*binlogdata.Rule{{Match: table, Filter: "SELECT * FROM " + table}}},
 		Flags:      &vtgate.VStreamFlags{},
 	})
@@ -191,9 +215,13 @@ func (v *vitessServer) stream(ctx context.Context, table string, started func(),
 		if err != nil {
 			return err
 		}
-		started()
 		for _, e := range m.Events {
 			switch e.Type {
+			case binlogdata.VEventType_VGTID:
+				// (Of all shards, until each has begun it is where it was told to.)
+				if g := e.Vgtid.ShardGtids; len(g) == len(vitessShards) && !slices.ContainsFunc(g, func(g *binlogdata.ShardGtid) bool { return g.Gtid == "current" }) {
+					started()
+				}
 			case binlogdata.VEventType_FIELD:
 				fields = e.FieldEvent.Fields
 			case binlogdata.VEventType_ROW:

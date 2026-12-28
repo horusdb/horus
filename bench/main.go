@@ -22,11 +22,14 @@ import (
 	"time"
 )
 
+// clusterNodes is how many nodes Horus and Cassandra have, and Vitess shards.
+const clusterNodes = 3
+
 // target is a system to measure.
 type target struct {
 	name  string
-	nodes int
 	horus bool
+	java  bool
 	make  func() system
 }
 
@@ -43,20 +46,19 @@ func main() {
 		servers = append(servers, s)
 		return nil
 	})
-	vitess := flag.String("vitess", "v24.0.6", "Vitess's version (empty: not measured)")
-	cassandra := flag.String("cassandra", "cassandra:5.0.9", "Cassandra's image (empty: not measured)")
-	cassandraTx := flag.String("cassandra-tx", "cassandra:6.0-alpha2", "The image of a Cassandra to measure with transactions (empty: not measured)")
-	cluster := flag.Bool("cluster", true, "Also measure Horus with three nodes")
+	vitess := flag.String("vitess", "vitess/lite:v24.0.6-percona84", "Vitess's image with Percona Server (empty: not measured)")
+	cassandra := flag.String("cassandra", "cassandra:6.0-alpha2", "Cassandra's image, 6 or later (empty: not measured)")
+	replicas := flag.Int("replicas", 2, "Replicas of each row, in Horus and Cassandra")
 	rounds := flag.Int("rounds", 2, "How many times each horus binary is measured")
 	out := flag.String("out", "", "Where to write the results (Markdown); empty: to standard output")
 	flag.IntVar(&cfg.writers, "writers", 32, "Concurrent writers at full speed")
 	flag.DurationVar(&cfg.phase, "phase", 6*time.Second, "How long each kind of write is measured at full speed")
-	flag.DurationVar(&cfg.warm, "warm", 10*time.Second, "How long to write before measuring")
-	flag.IntVar(&cfg.rate, "rate", 500, "Writes per second at a steady rate")
-	flag.DurationVar(&cfg.steady, "steady", 10*time.Second, "How long to write at a steady rate")
-	flag.IntVar(&cfg.expire, "expire", 5000, "Rows that expire at the same second (0: do not measure it)")
+	flag.DurationVar(&cfg.warm, "warm", 10*time.Second, "How long to warm up before measuring; Cassandra has 6 times as long, as Java compiles it meanwhile")
+	flag.IntVar(&cfg.rate, "rate", 200, "Writes per second at a steady rate")
+	flag.DurationVar(&cfg.steady, "steady", 15*time.Second, "How long to write at a steady rate")
+	flag.IntVar(&cfg.expire, "expire", 3000, "Rows that expire at the same second (0: do not measure it)")
 	flag.Parse()
-	if flag.NArg() > 0 || *rounds < 1 || len(servers) == 0 && *vitess == "" && *cassandra == "" && *cassandraTx == "" {
+	if flag.NArg() > 0 || *rounds < 1 || *replicas < 1 || *replicas > clusterNodes || len(servers) == 0 && *vitess == "" && *cassandra == "" {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -64,33 +66,28 @@ func main() {
 	defer stop()
 
 	var targets []target
-	for _, nodes := range []int{1, 3} {
-		if nodes == 3 && !*cluster {
-			break
-		}
-		for range *rounds {
-			for _, s := range servers {
-				name, path, _ := strings.Cut(s, "=")
-				targets = append(targets, target{name, nodes, true, func() system { return &horus{server: path, n: nodes} }})
-			}
-		}
-		if nodes == 1 && *vitess != "" {
-			targets = append(targets, target{"Vitess", 1, false, func() system { return &vitessServer{version: *vitess} }})
-		}
-		if nodes == 1 && *cassandra != "" {
-			targets = append(targets, target{"Cassandra " + tag(*cassandra), 1, false, func() system { return &cassandraServer{image: *cassandra} }})
-		}
-		if nodes == 1 && *cassandraTx != "" {
-			targets = append(targets, target{"Cassandra " + tag(*cassandraTx) + ", transactions", 1, false,
-				func() system { return &cassandraServer{image: *cassandraTx, transactions: true} }})
+	for range *rounds {
+		for _, s := range servers {
+			name, path, _ := strings.Cut(s, "=")
+			targets = append(targets, target{name: name, horus: true, make: func() system { return &horus{server: path, replicas: *replicas} }})
 		}
 	}
-	rep := &report{cfg: cfg, rounds: *rounds}
+	if *vitess != "" {
+		targets = append(targets, target{name: "Vitess", make: func() system { return &vitessCluster{image: *vitess} }})
+	}
+	if *cassandra != "" {
+		targets = append(targets, target{name: "Cassandra " + tag(*cassandra), java: true, make: func() system { return &cassandraCluster{image: *cassandra, replicas: *replicas} }})
+	}
+	rep := &report{cfg: cfg, rounds: *rounds, replicas: *replicas}
 	failed := false
 	for _, t := range targets {
 		// What the one before left to be written is not this one's to wait for.
 		syscall.Sync()
-		log.Printf("%s, %d node(s)", t.name, t.nodes)
+		log.Print(t.name)
+		cfg := cfg
+		if t.java {
+			cfg.warm *= 6
+		}
 		r, err := measure(ctx, t.make(), cfg)
 		if ctx.Err() != nil {
 			log.Fatal("interrupted")
