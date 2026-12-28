@@ -617,7 +617,10 @@ func (f *follower) handle(r *changestream.StreamResponse) error {
 		}
 		if t.Event != changestream.Event_NONE {
 			f.events++
-			maps.DeleteFunc(f.rows, func(k row, _ int64) bool { return k.table == table })
+			// (The timestamps begin anew too: docs/cdc.md.)
+			for _, m := range []map[row]int64{f.rows, f.at, f.last} {
+				maps.DeleteFunc(m, func(k row, _ int64) bool { return k.table == table })
+			}
 		}
 	}
 	f.copied = !r.Position.Copying()

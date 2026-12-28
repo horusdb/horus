@@ -227,6 +227,53 @@ func TestCDCTruncate(t *testing.T) {
 	}
 }
 
+// TestCDCTruncateClockBehind: a node whose clock is behind, and which is no
+// replica of most rows, writes to a table just truncated: its writes are refused
+// below the watermarks, and made again above them, not until they time out.
+func TestCDCTruncateClockBehind(t *testing.T) {
+	c := newCDCCluster(t, 3, nil)
+	c.kill(2)
+	c.options = func(o *Options) { o.Now = func() time.Time { return time.Now().Add(-time.Minute) } }
+	c.start(2)
+	c.waitConverged()
+	c.createTables(1, 1, cdcTestTable)
+	f := c.follow(changestream.Start_START_LATEST, 0)
+	insert := func(node, v int) {
+		t.Helper()
+		for p := range 30 {
+			c.ok(node, quorum, fmt.Sprintf(`INSERT INTO ks.t0 (p, c, v) VALUES (%d, 1, %d)`, p, v))
+		}
+	}
+	insert(0, 1)
+	c.wait(f)
+	c.ok(0, one, `TRUNCATE ks.t0`)
+	insert(2, 2)
+	c.wait(f)
+}
+
+// TestCDCFollowTruncated: a row written as its table is truncated may have a
+// lower timestamp than it had before (they are transactions on two tables, for
+// Accord). By the rule of docs/cdc.md, a copy has it, also if all comes again.
+func TestCDCFollowTruncated(t *testing.T) {
+	f := &follower{rows: map[string]string{}, at: map[string]int64{}, seen: map[string]string{}, last: map[string]int64{}, values: map[string]bool{}}
+	insert := func(v, at int64) *changestream.StreamResponse {
+		return &changestream.StreamResponse{Tables: []*changestream.TableChanges{{Table: "t0",
+			Schema:  &changestream.Schema{Columns: []*changestream.Column{{Name: "p", Kind: changestream.Column_PARTITION_KEY}, {Name: "v"}}},
+			Changes: []*changestream.Change{{Operation: changestream.Operation_INSERT, After: fmt.Sprintf(`{"p": 1, "v": %d}`, v), Timestamp: at}}}}}
+	}
+	for range 2 {
+		f.handle(map[string]*changestream.Schema{}, insert(1, 20))
+		f.handle(map[string]*changestream.Schema{}, &changestream.StreamResponse{Tables: []*changestream.TableChanges{{Table: "t0", Event: changestream.Event_TRUNCATED,
+			Schema: &changestream.Schema{}}}})
+		f.handle(map[string]*changestream.Schema{}, insert(2, 10))
+		require.Empty(t, f.problem)
+		require.Len(t, f.rows, 1)
+		for _, row := range f.rows {
+			require.Contains(t, row, "v=2")
+		}
+	}
+}
+
 // TestCDCCopyTruncated: a table is truncated while it is copied.
 func TestCDCCopyTruncated(t *testing.T) {
 	c := newCDCCluster(t, 1, nil)
