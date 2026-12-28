@@ -38,6 +38,8 @@ type system interface {
 	insert(ctx context.Context, table string, id int64, note string, exp, ttl int64) error
 	update(ctx context.Context, table string, id int64, note string) error
 	remove(ctx context.Context, table string, id int64) error
+	// transaction updates rows, whose ids ascend, in one transaction.
+	transaction(ctx context.Context, table string, ids []int64, note string) error
 	// read selects a row by its key, and fails if there is none.
 	read(ctx context.Context, table string, id int64) error
 	// stream passes on a table's changes from now on, until the context ends.
@@ -315,6 +317,12 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 			return r, fmt.Errorf("warming up: %w", err)
 		}
 	}
+	// (Rows that nothing removes: what is there does not matter.)
+	if _, _, err := flood(ctx, cfg, cfg.warm/4, func(int64) (bool, error) {
+		return true, s.transaction(ctx, warmTable, someRows(10000), note(time.Now()))
+	}); err != nil {
+		return r, fmt.Errorf("warming up: transactions: %w", err)
+	}
 	if err := plain(ctx, s, r, cfg); err != nil {
 		return r, err
 	}
@@ -406,6 +414,11 @@ func plain(ctx context.Context, s system, r result, cfg config) error {
 func floods(ctx context.Context, s system, r result, cfg config, table string, f *follower) (int64, error) {
 	var rows int64
 	for k := inserted; k <= removed; k++ {
+		if k == removed {
+			if err := transactions(ctx, s, r, cfg, f, rows); err != nil {
+				return 0, err
+			}
+		}
 		n, rate, err := flood(ctx, cfg, cfg.phase, func(i int64) (bool, error) {
 			switch k {
 			case inserted:
@@ -443,6 +456,59 @@ func floods(ctx context.Context, s system, r result, cfg config, table string, f
 	}
 	log.Printf("  full speed (%s): %.0f inserts, %.0f updates, %.0f deletes a second", table, r["cdc INSERT"], r["cdc UPDATE"], r["cdc DELETE"])
 	return rows, nil
+}
+
+// transactionRows is how many rows a transaction updates.
+const transactionRows = 4
+
+// someRows are different rows, in the order of their ids: so transactions of
+// systems that lock rows wait for each other, but not in a circle.
+func someRows(rows int64) []int64 {
+	ids := make([]int64, 0, transactionRows)
+	for len(ids) < transactionRows {
+		if id := rand.Int64N(rows); !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// transactions measures transactions of several rows: how many a second at full
+// speed, with the change of each row arriving, and how long one takes at a
+// steady rate that updates as many rows as steady does.
+func transactions(ctx context.Context, s system, r result, cfg config, f *follower, rows int64) error {
+	if rows < transactionRows {
+		return fmt.Errorf("only %d rows for transactions", rows)
+	}
+	before := f.got[updated].Load()
+	run := func(ctx context.Context) error {
+		return s.transaction(ctx, streamTable, someRows(rows), note(time.Now()))
+	}
+	n, rate, err := flood(ctx, cfg, cfg.phase, func(int64) (bool, error) { return true, run(ctx) })
+	if err != nil {
+		return fmt.Errorf("transactions: %w", err)
+	}
+	running, stop := context.WithTimeout(ctx, cfg.steady)
+	defer stop()
+	timed, err := steadily(running, max(1, cfg.rate/transactionRows), func(ctx context.Context, _ int64) error { return run(ctx) })
+	if err != nil {
+		return fmt.Errorf("transactions at a steady rate: %w", err)
+	}
+	r["transactions"] = rate
+	r["transaction p50"], r["transaction p99"] = percentile(took(timed), .5), percentile(took(timed), .99)
+	log.Printf("  transactions of %d rows: %.0f a second; one takes %.1f ms (p99 %.1f)", transactionRows, rate, r["transaction p50"], r["transaction p99"])
+	if !s.tells(updated) {
+		return nil
+	}
+	want := (n + int64(len(timed))) * transactionRows
+	if _, err := waitFor(ctx, changeWait, func() bool { return f.got[updated].Load()-before >= want }); err != nil {
+		return err
+	}
+	if got := f.got[updated].Load() - before; got != want {
+		return fmt.Errorf("transactions: %d changes for %d rows updated", got, want)
+	}
+	return nil
 }
 
 // steady measures how long writes take, and how late their changes are, at a
