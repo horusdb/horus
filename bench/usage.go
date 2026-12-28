@@ -117,7 +117,8 @@ func (c *container) disk(dir string) (disk, error) {
 	if err != nil {
 		return disk{}, err
 	}
-	user := strconv.FormatInt(sumOf(string(status), "Uid:"), 10)
+	// (With its group, which one that the container does not know does not have.)
+	user := fmt.Sprintf("%d:%d", sumOf(string(status), "Uid:"), sumOf(string(status), "Gid:"))
 	out, err := exec.Command("docker", "exec", "-u", user, c.id, "sh", "-c", `cat /proc/[0-9]*/io 2>/dev/null; echo space: $(du -sk "$0" 2>/dev/null)`, dir).Output()
 	if err != nil {
 		return disk{}, fmt.Errorf("docker exec: %w", err)

@@ -46,10 +46,12 @@ connections to etcd do not, which no statement waits for. Its tablets reach thei
 MySQL through a Unix socket.)
 
 A row is about 250 bytes. First 100,000 rows are inserted,
-and 5,000 with CDC, to see what they take on the disk. Then each table has 5
+and 5,000 with CDC, to see what they take on the disk. Then each table has 10
 seconds to warm up, with every kind of statement. Cassandra has 90, as Java
 compiles what runs most only then: it was 3 times as fast after 90 seconds as
-after 30, and then no faster. Horus and Vitess were at full speed within 4. Then:
+after 30, and then no faster. Horus and Vitess were at full speed within 4,
+but Horus is slower for up to 8 seconds after many transactions, so the ordinary
+table, which is measured first, is warmed up last. Then:
 
 1. **Without CDC, full speed**: 32 clients insert rows, update one column, read
    rows by primary key, read and update in turn, and delete.
