@@ -237,14 +237,16 @@ if it comes back, it begins anew.
 An event comes after every change made before it, and before every one made
 after, also for a client that was away: as long as the changes are kept
 (`-cdc-retention`), so is what happened. Delete the table's rows from a copy at
-`TRUNCATED` and `DROPPED`. Of different tables, one may be ahead of another,
+`TRUNCATED` and `DROPPED`, and the timestamps kept of them: a row written as the table is
+truncated may have a lower one than it had before. Of different tables, one may be ahead of another,
 unless the stream has whole `transactions`.
 
 A table being copied when it is truncated stops being copied.
 
 **Applying a stream to a copy of the table**, safely for repeats and for rows
 that change while they are copied: for each primary key, keep the timestamp of the
-last change applied, and ignore a change with a lower one. Rows are whole, so
+last change applied, and ignore a change with a lower one, until the table is
+`TRUNCATED` or `DROPPED`: then forget them all. Rows are whole, so
 the last one is all there is to keep. Static columns are changes of their own,
 whose rows have no clustering columns.
 

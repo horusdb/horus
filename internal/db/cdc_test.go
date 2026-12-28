@@ -668,7 +668,11 @@ func (f *follower) handle(schemas map[string]*changestream.Schema, r *changestre
 		switch t.Event {
 		case changestream.Event_TRUNCATED, changestream.Event_DROPPED:
 			f.events++
+			// (The timestamps begin anew too: docs/cdc.md.)
 			maps.DeleteFunc(f.rows, func(k, _ string) bool { return strings.HasPrefix(k, t.Table+" ") })
+			for _, m := range []map[string]int64{f.at, f.last} {
+				maps.DeleteFunc(m, func(k string, _ int64) bool { return strings.HasPrefix(k, t.Table+" ") })
+			}
 		}
 	}
 	f.position, f.copied = r.Position, !r.Position.Copying()

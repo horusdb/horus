@@ -77,10 +77,11 @@ type Event int32
 const (
 	Event_NONE Event = 0
 	// The table was truncated: it has no rows any more. Its next changes
-	// follow, without another copy.
+	// follow, without another copy. Their timestamps may be lower than those
+	// of the changes before.
 	Event_TRUNCATED Event = 1
 	// The table was dropped. If one of that name is created again, with cdc,
-	// its changes follow.
+	// its changes follow, as after TRUNCATED.
 	Event_DROPPED Event = 2
 	// cdc was turned off: changes are missed from here on. If it is turned on
 	// again, the table goes on: with a copy if StreamRequest.start is
@@ -691,8 +692,8 @@ type Change struct {
 	Before string `protobuf:"bytes,2,opt,name=before,proto3" json:"before,omitempty"`
 	After  string `protobuf:"bytes,3,opt,name=after,proto3" json:"after,omitempty"`
 	// When the change was made (microseconds since 1970): it grows with every
-	// change of a row, and is its cells' WRITETIME. Of a copied row, the
-	// newest of its cells'.
+	// change of a row, until the table is truncated or dropped, and is its
+	// cells' WRITETIME. Of a copied row, the newest of its cells'.
 	// With the table and the primary key, it identifies the change: it is the same
 	// every time the change is sent, by any node.
 	Timestamp     int64 `protobuf:"varint,4,opt,name=timestamp,proto3" json:"timestamp,omitempty"`

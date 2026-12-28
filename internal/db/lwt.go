@@ -159,9 +159,8 @@ func evalConditions(mods []boundModification, current func(boundModification) ([
 		if err != nil {
 			return false, 0, nil, err
 		}
-		if m.ofStaticRow() && (m.cond.ifNotExists || m.cond.ifExists) && !hasStatics(m.t, vals) {
-			// It is the static columns that exist or not, not the
-			// partition's rows (AbstractBTreePartition.getRow).
+		exists := m.targetExists(vals)
+		if !exists && !m.seesStatics(vals) {
 			vals = nil
 		}
 		var row map[*Column][]byte
@@ -174,9 +173,9 @@ func evalConditions(mods []boundModification, current func(boundModification) ([
 		applied := true
 		switch {
 		case m.cond.ifNotExists:
-			applied = row == nil
+			applied = !exists
 		case m.cond.ifExists:
-			applied = row != nil
+			applied = exists
 		default:
 			for _, f := range m.cond.conds {
 				ok, err := f.matchesCAS(e, row)
@@ -194,6 +193,40 @@ func evalConditions(mods []boundModification, current func(boundModification) ([
 		}
 	}
 	return true, 0, nil, nil
+}
+
+// targetExists reports whether what a conditional statement is of exists,
+// given what was read for its condition: its row, or the static columns if
+// it is of these alone (AbstractBTreePartition.getRow).
+func (m *modification) targetExists(vals [][]byte) bool {
+	if vals == nil || len(m.t.Clustering) == 0 {
+		return vals != nil
+	}
+	if m.ofStaticRow() {
+		return hasStatics(m.t, vals)
+	}
+	return vals[slices.Index(m.t.AllColumns(), m.t.Clustering[0])] != nil
+}
+
+// seesStatics reports whether a condition whose row does not exist is still
+// of something: the static columns it is about, or that the statement sets
+// (CQL3CasRequest.columnsToRead); or the partition's rows, if it is of the
+// static columns alone.
+func (m *modification) seesStatics(vals [][]byte) bool {
+	if vals == nil || len(m.cond.conds) == 0 {
+		return false
+	}
+	if m.ofStaticRow() {
+		return true
+	}
+	for i, col := range m.t.AllColumns() {
+		if vals[i] != nil && col.Kind == Static &&
+			(slices.ContainsFunc(m.cond.conds, func(f filter) bool { return f.col == col }) ||
+				slices.ContainsFunc(m.ops, func(op setOp) bool { return op.col.Kind == Static })) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasStatics reports whether a row, of all columns, has a static one.
@@ -224,7 +257,11 @@ func casResult(mods []boundModification, applied bool, failed int, current [][]b
 		}
 		for _, col := range cols {
 			md.Columns = append(md.Columns, &message.ColumnMetadata{Name: col.Name, Type: col.Type.DataType()})
-			out = append(out, current[slices.Index(all, col)])
+			v := current[slices.Index(all, col)]
+			if m.ofStaticRow() && col.Kind == Regular {
+				v = nil // (of a row that the statement is not about)
+			}
+			out = append(out, v)
 		}
 	}
 	for i, c := range md.Columns {

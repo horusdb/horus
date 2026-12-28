@@ -430,8 +430,8 @@ func (s *store) preAcceptLocked2(r *preAcceptReq) (*preAcceptReply, error) {
 	if c.Status == NotDefined && r.Ballot.IsZero() && r.Txn != nil && s.belowBarrierLocked(r.ID, r.Txn.Keys) {
 		// A sync point witnessed here follows every transaction with a
 		// lower id it knew of: a new one is refused (it is retried with a
-		// new id).
-		return &preAcceptReply{Outcome: stale, Refused: true}, nil
+		// new id, above the barrier).
+		return &preAcceptReply{Outcome: stale, Refused: true, ExecuteAt: s.barrierLocked(r.ID, r.Txn.Keys)}, nil
 	}
 	if c.Status == NotDefined && r.Ballot.IsZero() && r.ID.Epoch < s.n.synced.Load() {
 		// A coordinator still on an epoch every node has moved past: its
@@ -1615,6 +1615,15 @@ func (s *store) belowBarrierLocked(id TxnID, keys []Key) bool {
 		}
 	}
 	return false
+}
+
+// barrierLocked is the highest sync point witnessed on a transaction's keys
+// here.
+func (s *store) barrierLocked(id TxnID, keys []Key) (ts Timestamp) {
+	for _, k := range s.mine(s.n.owned(keys, id.Epoch)) {
+		ts = maxTimestamp(ts, boundFor(s.barriers.bounds, k))
+	}
+	return ts
 }
 
 // forgottenLocked reports whether a transaction this replica does not

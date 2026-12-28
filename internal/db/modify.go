@@ -279,26 +279,38 @@ func (d *DB) prepareModification(s *Schema, session string, raw cql.Statement, v
 		m.staticOnly = m.staticOnly && op.col.Kind == Static
 	}
 	fullClustering := len(w.ck) == len(t.Clustering)
+	// A condition on a regular column is of a row, which has to be given.
+	ofRow := m.cond != nil && slices.ContainsFunc(m.cond.conds, func(f filter) bool { return f.col.Kind != Static })
+	if m.kind == deleteKind && m.cond != nil && !fullClustering {
+		if !m.staticOnly {
+			return nil, invalidf("DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to delete non static columns")
+		}
+		if ofRow {
+			return nil, invalidf("DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to use IF condition on non static columns")
+		}
+	}
 	switch {
 	case m.kind != deleteKind && w.slice != nil:
 		return nil, invalidf("Slice restrictions are not supported on the clustering columns in UPDATE statements")
 	case m.kind == deleteKind && len(m.ops) == 0:
 		// whole rows, a range, or the whole partition
-	case !fullClustering && !(m.staticOnly && len(w.ck) == 0 && w.slice == nil):
+	case !fullClustering && !(m.staticOnly && !ofRow && len(w.ck) == 0 && w.slice == nil):
 		if m.kind == deleteKind && w.slice != nil {
 			return nil, invalidf("Range deletions are not supported for specific columns")
 		}
 		missing := t.Clustering[len(w.ck)].Name
 		return nil, invalidf("Some clustering keys are missing: %s", missing)
 	}
-	if m.staticOnly && len(w.ck) > 0 && m.kind != insertKind {
+	if m.staticOnly && !ofRow && len(w.ck) > 0 && m.kind != insertKind {
 		return nil, invalidf("Invalid restrictions on clustering columns since the %s statement modifies only static columns", map[modKind]string{updateKind: "UPDATE", deleteKind: "DELETE"}[m.kind])
 	}
 	if m.cond != nil && m.cond.ifNotExists && m.kind != insertKind {
 		return nil, invalidf("IF NOT EXISTS is only supported for INSERT")
 	}
 	if m.cond != nil {
-		m.cond.read = &selectStmt{t: t, where: m.where}
+		// The static columns can be of a condition whether the row exists or
+		// not; without a row, they are read with the partition's first one.
+		m.cond.read = &selectStmt{t: t, where: m.where, orStatics: true, limit: &constTerm{v: binary.BigEndian.AppendUint32(nil, 1)}}
 		for _, col := range t.AllColumns() {
 			m.cond.read.sels = append(m.cond.read.sels, selector{kind: selColumn, name: col.Name, typ: col.Type, col: col})
 		}
