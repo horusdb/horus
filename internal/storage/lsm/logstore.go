@@ -599,22 +599,24 @@ func (s *logStore) remove(g *logSegment) error {
 // returns true, but only those of which may returns true for every log they
 // hold records of, given the last key of each. It returns their size. The
 // logs' floors rise first, durably.
+//
+// Deleting a segment whose rows are not all flushed frees nothing: the commit
+// log has it too. One table that is seldom written to can hold up all the
+// segments since, so the tables are flushed then.
 func (e *Engine) DropOldestLogs(more func() bool, may func(log TableID, last []byte) bool) (freed int64, err error) {
-	// Deleting a segment whose rows are not flushed frees nothing: the
-	// commit log has it too.
-	live := map[uint64]bool{}
-	e.mu.Lock()
-	for _, w := range e.mu.walSegs {
-		live[w.num] = true
+	live := func(num uint64) bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return slices.ContainsFunc(e.mu.walSegs, func(w walSegment) bool { return w.num == num })
 	}
-	e.mu.Unlock()
+	flushed := false
 	s := e.logs
 	s.mu.Lock()
 	segs := slices.Clone(s.segs)
 	s.mu.Unlock()
 	for _, g := range segs {
 		x := g.index.Load()
-		if x == nil || live[g.num] {
+		if x == nil {
 			continue
 		}
 		last := map[TableID][]byte{}
@@ -628,6 +630,17 @@ func (e *Engine) DropOldestLogs(more func() bool, may func(log TableID, last []b
 		}
 		if !more() {
 			break
+		}
+		if live(g.num) {
+			if flushed {
+				continue // the one written to
+			}
+			if err := e.Flush(); err != nil {
+				return freed, err
+			}
+			if flushed = true; live(g.num) {
+				continue
+			}
 		}
 		if err := s.dropAt(g, last); err != nil {
 			return freed, err
