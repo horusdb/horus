@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 
 	"github.com/horusdb/horus/changestream"
 )
@@ -45,7 +45,10 @@ func (h *horus) start(ctx context.Context) (err error) {
 			return err
 		}
 		cmd := exec.Command(h.server, "-addr", ports[3*i], "-listen-address", ports[3*i+1], "-seeds", ports[1],
-			"-change-stream-addr", ports[3*i+2], "-commitlog-sync", "batch", "-data-dir", filepath.Join(h.dir, fmt.Sprintf("data%d", i)))
+			"-change-stream-addr", ports[3*i+2],
+			"-client-cert", h.certs.file("cert.pem"), "-client-key", h.certs.file("key.pem"),
+			"-internode-cert", h.certs.file("cert.pem"), "-internode-key", h.certs.file("key.pem"), "-internode-ca", h.certs.file("ca.pem"), "-internode-verify-hostname",
+			"-commitlog-sync", "batch", "-data-dir", filepath.Join(h.dir, fmt.Sprintf("data%d", i)))
 		cmd.Stdout, cmd.Stderr = out, out
 		err = cmd.Start()
 		out.Close() // (the process has its own)
@@ -82,10 +85,30 @@ func (h *horus) create(ctx context.Context, table string, cdc, _ bool) error {
 	return h.exec(ctx, q)
 }
 
+func (h *horus) memory() (int64, error) {
+	var pids []int
+	for _, cmd := range h.cmds {
+		pids = append(pids, cmd.Process.Pid)
+	}
+	return memoryOf(pids), nil
+}
+
+func (h *horus) disk() (d disk, err error) {
+	for _, cmd := range h.cmds {
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/io", cmd.Process.Pid))
+		if err != nil {
+			return d, err
+		}
+		d.written += sumOf(string(b), written)
+	}
+	d.space, err = spaceOf(h.dir)
+	return d, err
+}
+
 func (h *horus) tells(kind) bool { return true }
 
 func (h *horus) stream(ctx context.Context, table string, started func(), pass func(change)) error {
-	conn, err := grpc.NewClient(h.streams[0], grpc.WithTransportCredentials(insecure.NewCredentials()),
+	conn, err := grpc.NewClient(h.streams[0], grpc.WithTransportCredentials(credentials.NewTLS(h.certs.client())),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20)))
 	if err != nil {
 		return err

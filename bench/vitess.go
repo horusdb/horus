@@ -17,7 +17,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 	"vitess.io/vitess/go/vt/proto/binlogdata"
 	"vitess.io/vitess/go/vt/proto/query"
 	"vitess.io/vitess/go/vt/proto/topodata"
@@ -28,6 +28,7 @@ import (
 // vitessCluster is Vitess with three shards (vitess.sh), whose changes are read
 // with VStream.
 type vitessCluster struct {
+	certs  *certs
 	image  string
 	etcd   container
 	vitess container
@@ -53,12 +54,13 @@ func (v *vitessCluster) start(ctx context.Context) (err error) {
 		"--listen-peer-urls", etcdPeer, "--initial-advertise-peer-urls", etcdPeer, "--initial-cluster", "default="+etcdPeer); err != nil {
 		return err
 	}
-	if err := v.vitess.run(ctx, "-e", "ETCD="+etcdAddr, "-e", fmt.Sprintf("PORT=%d", vitessPort), "-e", fmt.Sprintf("GRPC_PORT=%d", vitessGRPC),
+	if err := v.vitess.run(ctx, "-v", v.certs.dir+":/certs:ro", "-e", "ETCD="+etcdAddr, "-e", fmt.Sprintf("PORT=%d", vitessPort), "-e", fmt.Sprintf("GRPC_PORT=%d", vitessGRPC),
 		"-e", fmt.Sprintf("MYSQL_PORT=%d", vitessMySQL), "--entrypoint", "bash", v.image, "-c", vitessScript); err != nil {
 		return err
 	}
 	cfg := mysql.NewConfig()
 	cfg.User, cfg.Net, cfg.Addr, cfg.DBName = "root", "tcp", fmt.Sprintf("127.0.0.1:%d", vitessMySQL), "bench"
+	cfg.TLS = v.certs.client()
 	cfg.InterpolateParams = true // one round trip
 	cfg.Logger = &mysql.NopLogger{}
 	c, err := mysql.NewConnector(cfg)
@@ -100,6 +102,11 @@ func (v *vitessCluster) start(ctx context.Context) (err error) {
 	}
 	return nil
 }
+
+// memory is without etcd's, which only has where the shards are.
+func (v *vitessCluster) memory() (int64, error) { return v.vitess.memory() }
+
+func (v *vitessCluster) disk() (disk, error) { return v.vitess.disk("/vt/vtdataroot") }
 
 // inShard gives a connection whose statements go to one shard.
 func (v *vitessCluster) inShard(ctx context.Context, shard string, do func(*sql.Conn) error) error {
@@ -211,7 +218,7 @@ func (v *vitessCluster) purge(ctx context.Context, table string) error {
 }
 
 func (v *vitessCluster) stream(ctx context.Context, table string, started func(), pass func(change)) error {
-	conn, err := grpc.NewClient(fmt.Sprintf("127.0.0.1:%d", vitessGRPC), grpc.WithTransportCredentials(insecure.NewCredentials()),
+	conn, err := grpc.NewClient(fmt.Sprintf("127.0.0.1:%d", vitessGRPC), grpc.WithTransportCredentials(credentials.NewTLS(v.certs.client())),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20)))
 	if err != nil {
 		return err

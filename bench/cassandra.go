@@ -29,7 +29,8 @@ func (c *cassandraCluster) start(ctx context.Context) (err error) {
 	// acknowledged, as those of the others. Each node has an address and a JMX
 	// port of its own.
 	const setup = `cd /etc/cassandra
-sed -e 's/^cdc_enabled:.*/cdc_enabled: true/' -e 's/^commitlog_sync:.*/commitlog_sync: batch/' -e '/^commitlog_sync_period:/d' cassandra.yaml > /tmp/yaml
+sed -e 's/^cdc_enabled:.*/cdc_enabled: true/' -e 's/^commitlog_sync:.*/commitlog_sync: batch/' -e '/^commitlog_sync_period:/d' cassandra.yaml |
+  awk '/^(server|client)_encryption_options:/ {skip = 1; next} /^[a-z]/ {skip = 0} !skip' > /tmp/yaml
 cat >> /tmp/yaml <<END
 
 accord:
@@ -37,6 +38,19 @@ accord:
   journal_directory: /var/lib/cassandra/accord_journal
   journal:
     flush_mode: BATCH
+server_encryption_options:
+  internode_encryption: all
+  require_client_auth: true
+  require_endpoint_verification: true
+  ssl_context_factory: &pem
+    class_name: org.apache.cassandra.security.PEMBasedSslContextFactory
+  keystore: /certs/node.pem
+  truststore: /certs/ca.pem
+client_encryption_options:
+  enabled: true
+  optional: false
+  ssl_context_factory: *pem
+  keystore: /certs/node.pem
 END
 cat /tmp/yaml > cassandra.yaml
 sed "s/7199/$BENCH_JMX/" cassandra-env.sh > /tmp/env
@@ -48,7 +62,7 @@ exec docker-entrypoint.sh cassandra -f`
 			return err
 		}
 		n := &c.nodes[i]
-		if err := n.run(ctx, "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), "-v", dir+":/var/lib/cassandra",
+		if err := n.run(ctx, "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), "-v", dir+":/var/lib/cassandra", "-v", c.certs.dir+":/certs:ro",
 			"-e", "CASSANDRA_LISTEN_ADDRESS="+addr, "-e", "CASSANDRA_RPC_ADDRESS="+addr, "-e", "CASSANDRA_SEEDS=127.0.0.1",
 			"-e", fmt.Sprintf("BENCH_JMX=%d", 7199+i), "-e", "MAX_HEAP_SIZE=1536M", "-e", "HEAP_NEWSIZE=384M",
 			"--entrypoint", "bash", c.image, "-c", setup); err != nil {
@@ -78,6 +92,28 @@ func (c *cassandraCluster) create(ctx context.Context, table string, cdc, _ bool
 		q += ` WITH transactional_mode = 'full' AND cdc = true`
 	}
 	return c.exec(ctx, q)
+}
+
+func (c *cassandraCluster) memory() (sum int64, err error) {
+	for i := range c.nodes {
+		m, err := c.nodes[i].memory()
+		if err != nil {
+			return 0, err
+		}
+		sum += m
+	}
+	return sum, nil
+}
+
+func (c *cassandraCluster) disk() (sum disk, err error) {
+	for i := range c.nodes {
+		d, err := c.nodes[i].disk("/var/lib/cassandra")
+		if err != nil {
+			return sum, err
+		}
+		sum.written, sum.space = sum.written+d.written, sum.space+d.space
+	}
+	return sum, nil
 }
 
 // tells: nothing. Cassandra's CDC is its commit log's segments, and what

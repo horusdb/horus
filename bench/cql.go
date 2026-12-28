@@ -18,6 +18,7 @@ import (
 
 // cql writes to Horus and to Cassandra, with the same driver and statements.
 type cql struct {
+	certs    *certs
 	sessions []*gocql.Session // one for each node
 	next     atomic.Uint64
 }
@@ -37,6 +38,7 @@ func (c *cql) connect(ctx context.Context, addr string, atMost time.Duration, ex
 	cc.DisableInitialHostLookup = true
 	cc.Events.DisableTopologyEvents, cc.Events.DisableNodeStatusEvents = true, true
 	cc.Consistency = gocql.Quorum
+	cc.SslOpts = &gocql.SslOptions{Config: c.certs.client(), EnableHostVerification: true}
 	cc.NumConns = 4
 	cc.Timeout, cc.ConnectTimeout = 10*time.Second, 5*time.Second
 	cc.Logger = gocql.NewLogger(gocql.LogLevelNone)
@@ -89,9 +91,9 @@ func (c *cql) remove(ctx context.Context, table string, id int64) error {
 }
 
 // transactionCQL updates rows. (The driver only prepares a statement that begins
-// with BEGIN if its last word is "batch".)
+// with BEGIN if its last word is "batch". Cassandra needs the end of the line.)
 func transactionCQL(table string) string {
-	return "BEGIN TRANSACTION\n" + strings.Repeat(`UPDATE bench.`+table+" SET note = ? WHERE id = ?;\n", transactionRows) + "COMMIT TRANSACTION -- batch"
+	return "BEGIN TRANSACTION\n" + strings.Repeat(`UPDATE bench.`+table+" SET note = ? WHERE id = ?;\n", transactionRows) + "COMMIT TRANSACTION -- batch\n"
 }
 
 func (c *cql) transaction(ctx context.Context, table string, ids []int64, note string) error {

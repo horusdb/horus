@@ -53,9 +53,10 @@ func main() {
 	out := flag.String("out", "", "Where to write the results (Markdown); empty: to standard output")
 	flag.IntVar(&cfg.writers, "writers", 32, "Concurrent writers at full speed")
 	flag.DurationVar(&cfg.phase, "phase", 6*time.Second, "How long each kind of write is measured at full speed")
-	flag.DurationVar(&cfg.warm, "warm", 10*time.Second, "How long to warm up before measuring; Cassandra has 6 times as long, as Java compiles it meanwhile")
+	flag.DurationVar(&cfg.warm, "warm", 10*time.Second, "How long to warm up before measuring; Cassandra has 18 times as long, as Java compiles it meanwhile")
 	flag.IntVar(&cfg.rate, "rate", 200, "Writes per second at a steady rate")
 	flag.DurationVar(&cfg.steady, "steady", 15*time.Second, "How long to write at a steady rate")
+	flag.IntVar(&cfg.load, "load", 100000, "Rows inserted to measure what they take on the disk, and a 20th of them with CDC (0: do not measure it)")
 	flag.IntVar(&cfg.expire, "expire", 3000, "Rows that expire at the same second (0: do not measure it)")
 	flag.Parse()
 	if flag.NArg() > 0 || *rounds < 1 || *replicas < 1 || *replicas > clusterNodes || len(servers) == 0 && *vitess == "" && *cassandra == "" {
@@ -65,18 +66,24 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	certs, err := makeCerts()
+	if err != nil {
+		log.Fatal(err)
+	}
 	var targets []target
 	for range *rounds {
 		for _, s := range servers {
 			name, path, _ := strings.Cut(s, "=")
-			targets = append(targets, target{name: name, horus: true, make: func() system { return &horus{server: path, replicas: *replicas} }})
+			targets = append(targets, target{name: name, horus: true, make: func() system { return &horus{cql: cql{certs: certs}, server: path, replicas: *replicas} }})
 		}
 	}
 	if *vitess != "" {
-		targets = append(targets, target{name: "Vitess", make: func() system { return &vitessCluster{image: *vitess} }})
+		targets = append(targets, target{name: "Vitess", make: func() system { return &vitessCluster{certs: certs, image: *vitess} }})
 	}
 	if *cassandra != "" {
-		targets = append(targets, target{name: "Cassandra " + tag(*cassandra), java: true, make: func() system { return &cassandraCluster{image: *cassandra, replicas: *replicas} }})
+		targets = append(targets, target{name: "Cassandra " + tag(*cassandra), java: true, make: func() system {
+			return &cassandraCluster{cql: cql{certs: certs}, image: *cassandra, replicas: *replicas}
+		}})
 	}
 	rep := &report{cfg: cfg, rounds: *rounds, replicas: *replicas}
 	failed := false
@@ -86,10 +93,11 @@ func main() {
 		log.Print(t.name)
 		cfg := cfg
 		if t.java {
-			cfg.warm *= 6
+			cfg.warm *= 18
 		}
 		r, err := measure(ctx, t.make(), cfg)
 		if ctx.Err() != nil {
+			certs.remove()
 			log.Fatal("interrupted")
 		}
 		if err != nil {
@@ -99,6 +107,7 @@ func main() {
 		}
 		rep.add(t, r, err)
 	}
+	certs.remove()
 	text := rep.markdown()
 	if *out == "" {
 		fmt.Print(text)

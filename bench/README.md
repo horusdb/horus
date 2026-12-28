@@ -40,8 +40,16 @@ All write to disk before they acknowledge: Horus with batch commit log syncs,
 Cassandra too, and with `accord.journal.flush_mode: BATCH`, and MySQL with
 `sync_binlog = 1` and `rocksdb_flush_log_at_trx_commit = 1`.
 
-A row is about 250 bytes. After 10 seconds to warm up (60 for
-Cassandra, as Java compiles what runs most only then):
+All connections use TLS, with certificates made for the run: of clients, of the
+consumer, and between nodes, which check each other's certificate. (Only Vitess's
+connections to etcd do not, which no statement waits for. Its tablets reach their
+MySQL through a Unix socket.)
+
+A row is about 250 bytes. First 100,000 rows are inserted,
+and 5,000 with CDC, to see what they take on the disk. Then each table has 5
+seconds to warm up, with every kind of statement. Cassandra has 90, as Java
+compiles what runs most only then: it was 3 times as fast after 90 seconds as
+after 30, and then no faster. Horus and Vitess were at full speed within 4. Then:
 
 1. **Without CDC, full speed**: 32 clients insert rows, update one column, read
    rows by primary key, read and update in turn, and delete.
@@ -58,7 +66,16 @@ Cassandra, as Java compiles what runs most only then):
 6. **With CDC, expiry**: 3,000 rows that expire in the same second. How late their changes
    are, and how long other writes take meanwhile.
 
+**Memory** is what all processes of a system have allocated, when idle and at most,
+without the files that the operating system keeps in memory. **Disk** is what they
+write for each of the first inserts (logs, and data written again as files are
+merged, on all replicas: what wears an SSD), and the space their files take
+after these. Linux counts both (`/proc/<pid>`). Vitess's are without its etcd.
+
 ## What is not alike
+
+- **Cassandra's memory** is mostly the heap it is given, 1.5 GB for each node. The
+  disk space has logs that some make at their full size at the start.
 
 - **One machine** has all nodes, the clients and the consumer. It shows what each
   write costs in all, not how fast three machines are.
