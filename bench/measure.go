@@ -1,0 +1,532 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"math/rand/v2"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type config struct {
+	writers     int
+	warm, phase time.Duration
+	rate        int
+	steady      time.Duration
+	expire      int
+}
+
+// system is a database being measured. Its tables have a bigint primary key
+// id, the columns state and note (text), amount (int) and exp (bigint: when
+// the row expires, in seconds).
+type system interface {
+	start(ctx context.Context) error
+	stop()
+	// create makes a table, whose changes are captured if cdc. Rows of one
+	// that expires are inserted with a time to live.
+	create(ctx context.Context, table string, cdc, expires bool) error
+	// insert writes a row, which expires after ttl seconds unless 0.
+	insert(ctx context.Context, table string, id int64, note string, exp, ttl int64) error
+	update(ctx context.Context, table string, id int64, note string) error
+	remove(ctx context.Context, table string, id int64) error
+	// stream passes on a table's changes from now on, until the context ends.
+	// It calls started once it gets them.
+	stream(ctx context.Context, table string, started func(), change func(change)) error
+	// tells reports which changes the stream has.
+	tells(k kind) bool
+	// purge deletes a table's expired rows until the context ends, if the
+	// system does not by itself.
+	purge(ctx context.Context, table string) error
+}
+
+type kind int
+
+const (
+	inserted kind = iota
+	updated
+	removed
+	expired // (a deletion that nobody asked for)
+	kinds
+)
+
+func (k kind) String() string { return [...]string{"INSERT", "UPDATE", "DELETE", "expiry"}[k] }
+
+// change is one that a consumer got.
+type change struct {
+	kind kind
+	note string // of the row after it; before it, if it was deleted
+	exp  int64  // of a deleted row
+}
+
+// A note has when it was written, and its table, so that who finds it anywhere
+// knows how late it is: "@", the table's letter, the time in hexadecimal
+// digits, ".", and padding.
+const noteSize = 200
+
+var padding = strings.Repeat("The quick brown fox jumps over the lazy dog. ", 8)
+
+func note(table string, at time.Time) string {
+	s := fmt.Sprintf("@%c%016x.", table[0], at.UnixMicro())
+	return s + padding[:noteSize-len(s)]
+}
+
+const markSize = 19 // up to the "."
+
+func noteTime(s string) (time.Time, bool) {
+	if len(s) < markSize || s[0] != '@' || s[markSize-1] != '.' {
+		return time.Time{}, false
+	}
+	at, err := strconv.ParseInt(s[2:markSize-1], 16, 64)
+	return time.UnixMicro(at), err == nil
+}
+
+// result is what was measured. (NaN is not used: a missing key is "not
+// measured".)
+type result map[string]float64
+
+// follower counts the changes that a stream sends, and how late they are.
+type follower struct {
+	got    [kinds]atomic.Int64
+	mu     sync.Mutex
+	timing bool // keep lateness
+	late   []time.Duration
+	last   time.Time
+}
+
+func (f *follower) change(c change) {
+	now := time.Now()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.last = now
+	if f.timing {
+		if c.kind == expired {
+			f.late = append(f.late, now.Sub(time.Unix(c.exp, 0)))
+		} else if at, ok := noteTime(c.note); ok && c.kind != removed {
+			f.late = append(f.late, now.Sub(at))
+		}
+	}
+	f.got[c.kind].Add(1)
+}
+
+func (f *follower) time(on bool) []time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.timing = on
+	out := f.late
+	f.late = nil
+	return out
+}
+
+func (f *follower) lastAt() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.last
+}
+
+// follow starts a follower of a table. Its stream's failure cancels the
+// measurement.
+func follow(ctx context.Context, fail context.CancelCauseFunc, wg *sync.WaitGroup, s system, table string) (*follower, error) {
+	f := &follower{}
+	started := make(chan struct{})
+	wg.Go(func() {
+		err := s.stream(ctx, table, sync.OnceFunc(func() { close(started) }), f.change)
+		if ctx.Err() == nil {
+			fail(fmt.Errorf("the stream of %s ended: %w", table, err))
+		}
+	})
+	select {
+	case <-started:
+		return f, nil
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	case <-time.After(30 * time.Second):
+		return nil, fmt.Errorf("the stream of %s did not start", table)
+	}
+}
+
+// waitFor waits until done, at most a while.
+func waitFor(ctx context.Context, atMost time.Duration, done func() bool) (bool, error) {
+	for end := time.Now().Add(atMost); !done(); {
+		if time.Now().After(end) {
+			return false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return false, context.Cause(ctx)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	return true, nil
+}
+
+// flood makes writes with all writers for a while, or until there are none
+// left (write returns false), and returns how many a second there were.
+func flood(ctx context.Context, cfg config, d time.Duration, write func(i int64) (bool, error)) (n int64, rate float64, err error) {
+	var next, made atomic.Int64
+	var wg sync.WaitGroup
+	errs := make(chan error, cfg.writers)
+	start := time.Now()
+	for range cfg.writers {
+		wg.Go(func() {
+			for time.Since(start) < d && ctx.Err() == nil && len(errs) == 0 {
+				more, err := write(next.Add(1) - 1)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if !more {
+					return
+				}
+				made.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	took := time.Since(start)
+	select {
+	case err := <-errs:
+		return 0, 0, err
+	default:
+	}
+	if ctx.Err() != nil {
+		return 0, 0, context.Cause(ctx)
+	}
+	return made.Load(), float64(made.Load()) / took.Seconds(), nil
+}
+
+// timed is a write made at a steady rate.
+type timed struct {
+	at   time.Time // when it was due
+	took time.Duration
+}
+
+// steadily makes writes at a rate until the context ends. A write that is slow
+// does not delay the next ones, and its time counts from when it was due.
+func steadily(ctx context.Context, rate int, write func(ctx context.Context, i int64) error) ([]timed, error) {
+	var (
+		mu   sync.Mutex
+		out  []timed
+		errs []error
+		wg   sync.WaitGroup
+	)
+	start := time.Now()
+	for i := int64(0); ; i++ {
+		due := start.Add(time.Duration(i) * time.Second / time.Duration(rate))
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return out, errors.Join(errs...)
+		case <-time.After(time.Until(due)):
+		}
+		wg.Go(func() {
+			err := write(context.WithoutCancel(ctx), i)
+			took := time.Since(due)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if len(errs) < 3 {
+					errs = append(errs, err)
+				}
+				return
+			}
+			out = append(out, timed{due, took})
+		})
+	}
+}
+
+// percentile of durations, in milliseconds.
+func percentile(d []time.Duration, p float64) float64 {
+	if len(d) == 0 {
+		return 0
+	}
+	d = slices.Sorted(slices.Values(d))
+	return float64(d[min(len(d)-1, int(float64(len(d))*p))]) / float64(time.Millisecond)
+}
+
+// Tables, told apart in notes by their first letter.
+const (
+	warmTable   = "warm"
+	plainTable  = "plain" // its changes are not captured, or nobody reads them
+	streamTable = "cdc"
+	expiryTable = "ttl"
+)
+
+// changeWait is how long to wait for changes that do not come.
+var changeWait = time.Minute
+
+// measure starts a system and measures it. What was measured before an error is
+// returned with it.
+func measure(ctx context.Context, s system, cfg config) (r result, err error) {
+	r = result{}
+	ctx, fail := context.WithCancelCause(ctx)
+	defer func() {
+		// What failed first, rather than what that interrupted.
+		if cause := context.Cause(ctx); err != nil && cause != nil && !errors.Is(cause, context.Canceled) {
+			err = cause
+		}
+	}()
+	defer s.stop()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer fail(nil)
+	if err := s.start(ctx); err != nil {
+		return r, fmt.Errorf("start: %w", err)
+	}
+	for _, t := range []struct {
+		name         string
+		cdc, expires bool
+	}{{warmTable, true, false}, {plainTable, false, false}, {streamTable, true, false}, {expiryTable, true, true}} {
+		if err := s.create(ctx, t.name, t.cdc, t.expires); err != nil {
+			return r, fmt.Errorf("create %s: %w", t.name, err)
+		}
+	}
+	if _, _, err := flood(ctx, cfg, cfg.warm, func(i int64) (bool, error) {
+		// (Each kind, so that what compiles as it runs has.)
+		id := i / 3
+		switch i % 3 {
+		case 0:
+			return true, s.insert(ctx, warmTable, id, note(warmTable, time.Now()), 0, 0)
+		case 1:
+			return true, s.update(ctx, warmTable, id, note(warmTable, time.Now()))
+		}
+		return true, s.remove(ctx, warmTable, max(0, id-1000))
+	}); err != nil {
+		return r, fmt.Errorf("warming up: %w", err)
+	}
+	if _, err := floods(ctx, s, r, cfg, plainTable, nil); err != nil {
+		return r, err
+	}
+	f, err := follow(ctx, fail, &wg, s, streamTable)
+	if err != nil {
+		return r, err
+	}
+	rows, err := floods(ctx, s, r, cfg, streamTable, f)
+	if err != nil {
+		return r, err
+	}
+	if err := steady(ctx, s, r, cfg, f, rows); err != nil {
+		return r, err
+	}
+	if cfg.expire > 0 {
+		if err := expiry(ctx, fail, &wg, s, r, cfg, rows+int64(cfg.rate)*int64(cfg.steady/time.Second+1)); err != nil {
+			return r, err
+		}
+	}
+	return r, nil
+}
+
+// floods measures inserts, updates and deletes at full speed, and with a
+// follower how long it needs for the rest of them afterwards. It returns the
+// next id to insert.
+func floods(ctx context.Context, s system, r result, cfg config, table string, f *follower) (int64, error) {
+	var rows, sent int64
+	for k := inserted; k <= removed; k++ {
+		n, rate, err := flood(ctx, cfg, cfg.phase, func(i int64) (bool, error) {
+			switch k {
+			case inserted:
+				return true, s.insert(ctx, table, i, note(table, time.Now()), 0, 0)
+			case updated:
+				return true, s.update(ctx, table, rand.Int64N(rows), note(table, time.Now()))
+			}
+			if i >= rows {
+				return false, nil
+			}
+			return true, s.remove(ctx, table, i)
+		})
+		if err != nil {
+			return 0, fmt.Errorf("%s: %s: %w", table, k, err)
+		}
+		if k == inserted {
+			rows = n
+		}
+		if f == nil {
+			r["plain "+k.String()] = rate
+			continue
+		}
+		r["cdc "+k.String()] = rate
+		if !s.tells(k) {
+			continue
+		}
+		sent += n
+		done := time.Now()
+		all, err := waitFor(ctx, changeWait, func() bool { return f.got[k].Load() >= n })
+		if err != nil {
+			return 0, err
+		}
+		if !all {
+			return 0, fmt.Errorf("%s: only %d changes of %d arrived", k, f.got[k].Load(), n)
+		}
+		if got := f.got[k].Load(); got != n {
+			return 0, fmt.Errorf("%s: %d changes for %d writes", k, got, n)
+		}
+		r["catch up"] = max(r["catch up"], max(0, f.lastAt().Sub(done).Seconds()))
+	}
+	log.Printf("  full speed (%s): %.0f inserts, %.0f updates, %.0f deletes a second", table, r[prefix(f)+"INSERT"], r[prefix(f)+"UPDATE"], r[prefix(f)+"DELETE"])
+	return rows, nil
+}
+
+func prefix(f *follower) string {
+	if f == nil {
+		return "plain "
+	}
+	return "cdc "
+}
+
+// steady measures how long writes take, and how late their changes are, at a
+// rate that every system can keep up with.
+func steady(ctx context.Context, s system, r result, cfg config, f *follower, rows int64) error {
+	before := f.got[inserted].Load() + f.got[updated].Load()
+	f.time(true)
+	writing, stop := context.WithTimeout(ctx, cfg.steady)
+	defer stop()
+	writes, err := steadily(writing, cfg.rate, func(ctx context.Context, i int64) error { return mixed(ctx, s, rows, i) })
+	if err != nil {
+		return fmt.Errorf("at a steady rate: %w", err)
+	}
+	all, err := waitFor(ctx, changeWait, func() bool {
+		return f.got[inserted].Load()+f.got[updated].Load()-before >= int64(len(writes))
+	})
+	if err != nil {
+		return err
+	}
+	if !all {
+		return errors.New("at a steady rate: changes are missing")
+	}
+	late := f.time(false)
+	r["write p50"], r["write p99"] = percentile(took(writes), .5), percentile(took(writes), .99)
+	r["late p50"], r["late p99"] = percentile(late, .5), percentile(late, .99)
+	log.Printf("  steady: a write takes %.1f ms (p99 %.1f), its change comes after %.1f ms (p99 %.1f)", r["write p50"], r["write p99"], r["late p50"], r["late p99"])
+	return nil
+}
+
+// mixed is the i-th of writes that insert a row and update it in turn.
+func mixed(ctx context.Context, s system, rows, i int64) error {
+	if i%2 == 0 {
+		return s.insert(ctx, streamTable, rows+i, note(streamTable, time.Now()), 0, 0)
+	}
+	return s.update(ctx, streamTable, rows+max(0, i-101), note(streamTable, time.Now()))
+}
+
+func took(writes []timed) (out []time.Duration) {
+	for _, w := range writes {
+		out = append(out, w.took)
+	}
+	return out
+}
+
+// expiry measures rows that all expire at the same second: when their changes
+// come, and what that does to the writes made meanwhile to another table.
+func expiry(ctx context.Context, fail context.CancelCauseFunc, wg *sync.WaitGroup, s system, r result, cfg config, rows int64) error {
+	purging, stop := context.WithCancel(ctx)
+	defer stop()
+	wg.Go(func() {
+		if err := s.purge(purging, expiryTable); err != nil && purging.Err() == nil {
+			fail(fmt.Errorf("purge: %w", err))
+		}
+	})
+	f, err := follow(ctx, fail, wg, s, expiryTable)
+	if err != nil {
+		return err
+	}
+	f.time(true)
+	at := time.Now().Truncate(time.Second).Add(18 * time.Second)
+	n, _, err := flood(ctx, cfg, time.Until(at)-8*time.Second, func(i int64) (bool, error) {
+		if i >= int64(cfg.expire) {
+			return false, nil
+		}
+		return true, s.insert(ctx, expiryTable, i, note(expiryTable, time.Now()), at.Unix(), at.Unix()-time.Now().Unix())
+	})
+	if err != nil {
+		return fmt.Errorf("rows that expire: %w", err)
+	}
+	if n < int64(cfg.expire) {
+		return fmt.Errorf("only %d of %d rows that expire were written in time", n, cfg.expire)
+	}
+	// (Half the rate, and from a while before, to compare.)
+	if err := sleepUntil(ctx, at.Add(-6*time.Second)); err != nil {
+		return err
+	}
+	writing, end := context.WithCancel(ctx)
+	defer end()
+	var writes []timed
+	var werr error
+	var writer sync.WaitGroup
+	writer.Go(func() {
+		writes, werr = steadily(writing, cfg.rate/2, func(ctx context.Context, i int64) error { return mixed(ctx, s, rows, i) })
+	})
+	defer writer.Wait()
+	defer end()
+	if err := sleepUntil(ctx, at); err != nil {
+		return err
+	}
+	f.time(true) // (forgets the inserts)
+	if s.tells(expired) {
+		// None at all for some seconds: from before Horus had them.
+		some, err := waitFor(ctx, 10*time.Second, func() bool { return f.got[expired].Load() > 0 })
+		if err != nil {
+			return err
+		}
+		if some {
+			all, err := waitFor(ctx, changeWait, func() bool { return f.got[expired].Load() >= n })
+			if err != nil {
+				return err
+			}
+			if !all {
+				return fmt.Errorf("only %d changes of %d expired rows arrived", f.got[expired].Load(), n)
+			}
+		}
+	}
+	last := time.Now()
+	if last.Before(at.Add(5 * time.Second)) {
+		if err := sleepUntil(ctx, at.Add(5*time.Second)); err != nil {
+			return err
+		}
+	}
+	end()
+	writer.Wait()
+	if werr != nil {
+		return fmt.Errorf("while rows expire: %w", werr)
+	}
+	if late := f.time(false); f.got[expired].Load() > 0 {
+		r["expiry p50"], r["expiry last"] = percentile(late, .5)/1000, percentile(late, 1)/1000
+	}
+	var before, during []time.Duration
+	for _, w := range writes {
+		switch {
+		case w.at.Before(at.Add(-time.Second)):
+			if w.at.After(at.Add(-5 * time.Second)) {
+				before = append(before, w.took)
+			}
+		case w.at.After(at) && w.at.Before(maxTime(last, at.Add(5*time.Second))):
+			during = append(during, w.took)
+		}
+	}
+	r["quiet p99"], r["expiring p99"] = percentile(before, .99), percentile(during, .99)
+	log.Printf("  expiry: %d changes, after %.1f s, the last after %.1f s; other writes' p99 %.1f ms, before %.1f ms", f.got[expired].Load(), r["expiry p50"], r["expiry last"], r["expiring p99"], r["quiet p99"])
+	return nil
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+func sleepUntil(ctx context.Context, t time.Time) error {
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-time.After(time.Until(t)):
+		return nil
+	}
+}
