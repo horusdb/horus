@@ -578,7 +578,7 @@ type follower struct {
 	rows     map[string]string // key -> row, as of the changes
 	at       map[string]int64  // key -> timestamp of its last change or copy
 	seen     map[string]string // key and timestamp -> change
-	before   map[string]bool   // those of seen from before their table was last truncated or dropped
+	before   map[string]string // what seen had when their table was first truncated or dropped
 	last     map[string]int64  // key -> timestamp of its last new change
 	values   map[string]bool   // key=value of every row state received
 	position *changestream.Position
@@ -594,7 +594,7 @@ type follower struct {
 func (c *cdcCluster) follow(start changestream.Start, lag float64, ranges ...*changestream.TokenRange) *follower {
 	ctx, cancel := context.WithCancel(context.Background())
 	f := &follower{c: c, lag: lag, ranges: ranges, rows: map[string]string{}, at: map[string]int64{}, seen: map[string]string{},
-		before: map[string]bool{}, last: map[string]int64{}, values: map[string]bool{}, cancel: cancel}
+		before: map[string]string{}, last: map[string]int64{}, values: map[string]bool{}, cancel: cancel}
 	c.t.Cleanup(func() { cancel(); f.wg.Wait() })
 	started := make(chan struct{})
 	var once sync.Once
@@ -674,9 +674,9 @@ func (f *follower) handle(schemas map[string]*changestream.Schema, r *changestre
 			for _, m := range []map[string]int64{f.at, f.last} {
 				maps.DeleteFunc(m, func(k string, _ int64) bool { return strings.HasPrefix(k, t.Table+" ") })
 			}
-			for id := range f.seen {
-				if strings.HasPrefix(id, t.Table+" ") {
-					f.before[id] = true
+			for id, text := range f.seen {
+				if _, ok := f.before[id]; !ok && strings.HasPrefix(id, t.Table+" ") {
+					f.before[id] = text
 				}
 			}
 		}
@@ -698,12 +698,16 @@ func (f *follower) change(table string, sc *changestream.Schema, c *changestream
 		return
 	}
 	id, text := fmt.Sprintf("%s at %d", key, c.Timestamp), changeText(sc, c)
-	if old, ok := f.seen[id]; ok {
+	old, ok := f.seen[id]
+	before, truncated := f.before[id]
+	if ok && (old == text || !truncated || old != before) {
 		f.repeats++
-		if old != text && !f.before[id] {
+		if old != text && !(truncated && text == before) {
 			f.problem = fmt.Sprintf("the change of %s was %s, is now %s", id, old, text)
 		}
 	} else {
+		// (New, or the first at a timestamp that the row had before its table
+		// was truncated.)
 		f.seen[id] = text
 		if last, ok := f.last[key]; ok && c.Timestamp <= last {
 			f.problem = fmt.Sprintf("%s: timestamp %d came after %d", text, c.Timestamp, last)
@@ -1105,7 +1109,7 @@ func TestCDCReplace(t *testing.T) {
 // has the changes f received, at the same positions.
 func (c *cdcCluster) replay(node int, pos *changestream.Position, f *follower) {
 	c.t.Helper()
-	again := &follower{c: c, rows: map[string]string{}, at: map[string]int64{}, before: map[string]bool{}, seen: map[string]string{}, last: map[string]int64{}, values: map[string]bool{}}
+	again := &follower{c: c, rows: map[string]string{}, at: map[string]int64{}, before: map[string]string{}, seen: map[string]string{}, last: map[string]int64{}, values: map[string]bool{}}
 	s := c.stream(node, &changestream.StreamRequest{Position: pos})
 	timer := time.AfterFunc(30*time.Second, func() { panic(fmt.Sprintf("replay: %d changes of %d", len(again.seen), len(f.seen))) })
 	defer timer.Stop()

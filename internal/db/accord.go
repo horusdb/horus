@@ -1214,6 +1214,10 @@ const accordRangeMarker = 0xAC
 // read: every write acknowledged before it is seen), until the page is
 // full.
 func (p *proxy) accordRangeSelect(s *selectStmt, e *execCtx) (message.Message, error) {
+	limit, _, err := s.limits(e)
+	if err != nil {
+		return nil, err
+	}
 	lo, hi, empty, err := s.where.tokenRange(e)
 	if err != nil {
 		return nil, err
@@ -1233,10 +1237,6 @@ func (p *proxy) accordRangeSelect(s *selectStmt, e *execCtx) (message.Message, e
 			return nil, invalidf("Invalid value for the paging state")
 		}
 		lo = max(lo, resume.Token)
-	}
-	limit, _, err := s.limits(e)
-	if err != nil {
-		return nil, err
 	}
 	hasLimit := limit != math.MaxInt64
 	if hasLimit && resume != nil {

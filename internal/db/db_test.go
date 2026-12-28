@@ -423,7 +423,7 @@ func TestAggregateLimit(t *testing.T) {
 			require.Equal(t, []string{want}, s.rows(q), q)
 		}
 		s.fails("SELECT count(*) FROM "+name+" LIMIT 0", "LIMIT must be strictly positive")
-		for _, where := range []string{"", " WHERE p = 1", " WHERE p IN (0, 1)"} {
+		for _, where := range []string{"", " WHERE p = 1", " WHERE p IN (0, 1)", " WHERE token(p) > 5 AND token(p) < 5"} {
 			for _, limit := range []string{"LIMIT", "PER PARTITION LIMIT"} {
 				s.fails("SELECT c FROM "+name+where+" "+limit+" 0", limit+" must be strictly positive")
 			}
