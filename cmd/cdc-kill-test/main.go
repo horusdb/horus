@@ -499,7 +499,7 @@ type follower struct {
 	at       map[row]int64     // the timestamp of the rows' last change or copy
 	last     map[row]int64     // the timestamp of the rows' last change
 	seen     map[string]string // the changes, by row and timestamp
-	before   map[string]bool   // those of seen from before their table was last truncated or dropped
+	before   map[string]string // what seen had when their table was first truncated or dropped
 	values   map[write]bool    // every state of a row received
 	copied   bool
 	repeats  int
@@ -516,7 +516,7 @@ func newFollower(name string, tables int, addrs []string, start changestream.Sta
 		selects = append(selects, &changestream.TableRequest{Select: fmt.Sprintf("SELECT * FROM cdc.t%d", i)})
 	}
 	return &follower{name: name, tables: selects, addrs: addrs, start: start, started: make(chan struct{}), rows: map[row]int64{}, at: map[row]int64{},
-		last: map[row]int64{}, seen: map[string]string{}, before: map[string]bool{}, values: map[write]bool{}}
+		last: map[row]int64{}, seen: map[string]string{}, before: map[string]string{}, values: map[write]bool{}}
 }
 
 func (f *follower) String() string {
@@ -623,9 +623,9 @@ func (f *follower) handle(r *changestream.StreamResponse) error {
 			for _, m := range []map[row]int64{f.rows, f.at, f.last} {
 				maps.DeleteFunc(m, func(k row, _ int64) bool { return k.table == table })
 			}
-			for id := range f.seen {
-				if strings.HasPrefix(id, fmt.Sprintf("{%d ", table)) {
-					f.before[id] = true
+			for id, text := range f.seen {
+				if _, ok := f.before[id]; !ok && strings.HasPrefix(id, fmt.Sprintf("{%d ", table)) {
+					f.before[id] = text
 				}
 			}
 		}
@@ -652,12 +652,16 @@ func (f *follower) changes(table int, changes []*changestream.Change) error {
 			f.copies++
 		} else {
 			id, text := fmt.Sprintf("%v at %d", k, c.Timestamp), fmt.Sprintf("%s of %v: %d -> %d at %d", c.Operation, k, before, after, c.Timestamp)
-			if old, ok := f.seen[id]; ok {
+			old, ok := f.seen[id]
+			before, truncated := f.before[id]
+			if ok && (old == text || !truncated || old != before) {
 				f.repeats++
-				if old != text && !f.before[id] {
+				if old != text && !(truncated && text == before) {
 					return fmt.Errorf("the change of %s was %q and is now %q", id, old, text)
 				}
 			} else {
+				// (New, or the first at a timestamp that the row had before
+				// its table was truncated.)
 				f.seen[id] = text
 				if last, ok := f.last[k]; ok && c.Timestamp <= last {
 					return fmt.Errorf("%s: timestamp %d came after %d", text, c.Timestamp, last)

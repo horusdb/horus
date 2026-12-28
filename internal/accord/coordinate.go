@@ -49,8 +49,7 @@ func (n *Node) Coordinate(ctx context.Context, txn *Txn) ([]byte, error) {
 			n.metrics.stale.Add(1)
 			// Make sure the stale attempt never executes, then retry in
 			// the newer epoch.
-			_ = n.recover(ctx, id, txn, txn.Keys)
-			res, err = n.awaitOutcome(ctx, id, txn.Keys)
+			res, err = n.recoverOutcome(ctx, id, txn)
 		case errors.Is(err, errPreempted):
 			n.metrics.preempted.Add(1)
 			res, err = n.settle(ctx, id, txn)
@@ -84,8 +83,33 @@ func (n *Node) settle(ctx context.Context, id TxnID, txn *Txn) ([]byte, error) {
 		if !errors.Is(err, ErrTimeout) || !late || ctx.Err() != nil {
 			return res, err
 		}
-		_ = n.recover(ctx, id, txn, txn.Keys)
+		if out, err := n.recoverFrom(ctx, id, txn, txn.Keys, false); err == nil && out != nil {
+			return out.get()
+		}
 	}
+}
+
+// recoverOutcome recovers a transaction and returns its outcome: as this
+// recovery settled it, if it did. The replicas may not know any more: once a
+// sync point has applied everywhere, they forget what was before it.
+func (n *Node) recoverOutcome(ctx context.Context, id TxnID, txn *Txn) ([]byte, error) {
+	if out, err := n.recoverFrom(ctx, id, txn, txn.Keys, false); err == nil && out != nil {
+		return out.get()
+	}
+	return n.awaitOutcome(ctx, id, txn.Keys)
+}
+
+// recovered is how a recovery settled a transaction.
+type recovered struct {
+	result      []byte
+	invalidated bool
+}
+
+func (r *recovered) get() ([]byte, error) {
+	if r.invalidated {
+		return nil, ErrInvalidated
+	}
+	return r.result, nil
 }
 
 // coordinate runs PreAccept, then the fast path or Propose.
@@ -876,13 +900,14 @@ func (n *Node) awaitOutcome(ctx context.Context, id TxnID, keys []Key) ([]byte, 
 // recover completes or invalidates a transaction whose coordinator may
 // have failed (Recover). txn may be nil when only its keys are known.
 func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) error {
-	return n.recoverFrom(ctx, id, txn, keys, false)
+	_, err := n.recoverFrom(ctx, id, txn, keys, false)
+	return err
 }
 
 // recoverFrom recovers a transaction from the answers of a quorum of each
 // shard, or, if wide, of as many replicas as settle one that some refused
-// (see its end).
-func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, wide bool) error {
+// (see its end). It returns the outcome, or nil if it does not know it.
+func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, wide bool) (*recovered, error) {
 	if txn != nil {
 		keys = txn.Keys
 	}
@@ -890,7 +915,7 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 	ballot := Ballot{Epoch: n.epoch(), HLC: n.clock.Next(0), Node: n.cfg.ID}
 	ts := n.phaseTopologies(keys, id.Epoch, n.epoch())
 	if len(ts.Shards) == 0 {
-		return errors.New("accord: no topology")
+		return nil, errors.New("accord: no topology")
 	}
 	req := &recoverReq{ID: id, Ballot: ballot, Txn: txn, Keys: keys}
 	ch := broadcast[recoverReply](ctx, n, ts.nodes(), mRecover, func(NodeID) any { return req })
@@ -910,13 +935,13 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 		select {
 		case r = <-ch:
 		case <-ctx.Done():
-			return ErrTimeout
+			return nil, ErrTimeout
 		}
 		switch {
 		case r.err != nil:
 			tr.failure(r.from)
 		case r.reply.Outcome != ok:
-			return errPreempted
+			return nil, errPreempted
 		default:
 			tr.success(r.from)
 			oks[r.from] = &r.reply
@@ -931,15 +956,16 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 		if !tr.done() && n.onlyGone(ts, answered) {
 			never = neverCommits(oks)
 			if !never && txn == nil && n.onlyGone(ts, oks) && n.s.cameWithData(id) {
-				return nil
+				return nil, nil
 			}
 		}
 	}
 	if !tr.done() && txn == nil {
 		if never {
-			return n.commitInvalidate(ts, id, keys)
+			n.commitInvalidate(ts, id, keys)
+			return &recovered{invalidated: true}, nil
 		}
-		return ErrTimeout
+		return nil, ErrTimeout
 	}
 	if req.Txn == nil && txn != nil && !sameKeys(keys, txn.Keys) {
 		// Started without the definition, on keys that are not exactly the
@@ -950,9 +976,10 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 	}
 	if !tr.done() {
 		if never {
-			return n.commitInvalidate(ts, id, keys)
+			n.commitInvalidate(ts, id, keys)
+			return &recovered{invalidated: true}, nil
 		}
-		return ErrTimeout
+		return nil, ErrTimeout
 	}
 	// The most advanced state found (by phase, then ballot).
 	var best *recoverReply
@@ -971,7 +998,7 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 		}
 	}
 	if best == nil {
-		return nil // below the bound everywhere it was asked
+		return nil, nil // below the bound everywhere it was asked
 	}
 	if truncated && !best.Status.decided() && best.Status != Invalidated {
 		// Undecided, and below a replica's redundancy bound: a universal
@@ -987,17 +1014,21 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 	}
 	switch {
 	case best.Status == Invalidated:
-		return n.commitInvalidate(ts, id, keys)
+		n.commitInvalidate(ts, id, keys)
+		return &recovered{invalidated: true}, nil
 	case best.Status == Applied || best.Status == PreApplied:
 		deps, err := n.decidedDeps(ctx, ballot, id, txn, best.ExecuteAt, recoverParts(oks))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		ats, err := n.applyTopologies(ctx, keys, id, best.ExecuteAt)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		return n.persist(ctx, ats, id, txn, best.ExecuteAt, best.UniqueHLC, deps, best.Writes, best.Result)
+		if err := n.persist(ctx, ats, id, txn, best.ExecuteAt, best.UniqueHLC, deps, best.Writes, best.Result); err != nil {
+			return nil, err
+		}
+		return &recovered{result: best.Result}, nil
 	case best.Status == Stable || best.Status == Committed:
 		// The write HLC accepted at the highest ballot, if any: one an
 		// earlier executor may have had decided (Paxos: a quorum that
@@ -1013,10 +1044,9 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 		// the quorum has them are computed again (LatestDeps.withCommitted).
 		deps, err := n.decidedDeps(ctx, ballot, id, txn, best.ExecuteAt, recoverParts(oks))
 		if err != nil {
-			return err
+			return nil, err
 		}
-		_, err = n.executeWith(ctx, ballot, id, txn, best.ExecuteAt, deps, prior)
-		return err
+		return settledAs(n.executeWith(ctx, ballot, id, txn, best.ExecuteAt, deps, prior))
 	case best.Status == Accepted:
 		// The proposals' dependencies (each replica holds those of its
 		// keys), with what the replicas witnessed (LatestDeps); the Accept
@@ -1028,8 +1058,7 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 			}
 			deps = deps.with(r.LocalDeps)
 		}
-		_, err := n.propose(ctx, ballot, id, txn, best.ExecuteAt, deps, false)
-		return err
+		return settledAs(n.propose(ctx, ballot, id, txn, best.ExecuteAt, deps, false))
 	case best.Status == AcceptedInvalidate || txn == nil:
 		return n.invalidate(ctx, ballot, ts, id, keys, nil)
 	}
@@ -1087,7 +1116,7 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 		// does (at most n-fq of its answers are refusals, or there was no
 		// fast path).
 		if wide {
-			return ErrTimeout
+			return nil, ErrTimeout
 		}
 		return n.recoverFrom(ctx, id, txn, keys, true)
 	}
@@ -1101,19 +1130,26 @@ func (n *Node) recoverFrom(ctx context.Context, id TxnID, txn *Txn, keys []Key, 
 					continue // it is on several of the keys
 				}
 				if err := n.awaitDecided(ctx, w, depKeys(wait, w)); err != nil {
-					return err
+					return nil, err
 				}
 				done[w] = true
 			}
 		}
-		return n.recover(ctx, id, txn, keys)
+		return n.recoverFrom(ctx, id, txn, keys, false)
 	}
 	deps := Deps{}
 	for _, r := range oks {
 		deps = deps.with(r.LocalDeps)
 	}
-	_, err := n.propose(ctx, ballot, id, txn, id.Timestamp, deps, false)
-	return err
+	return settledAs(n.propose(ctx, ballot, id, txn, id.Timestamp, deps, false))
+}
+
+// settledAs is the outcome of a transaction that a recovery completed.
+func settledAs(result []byte, err error) (*recovered, error) {
+	if err != nil {
+		return nil, err
+	}
+	return &recovered{result: result}, nil
 }
 
 // neverCommits reports whether a replica can tell that a transaction never
@@ -1278,7 +1314,7 @@ func phase(r *recoverReply) int {
 // nothing for it any more, which is as good as their acceptance. One that
 // did not, and answers so now, may have forgotten it since, applied: another
 // recovery completed it.
-func (n *Node) invalidate(ctx context.Context, ballot Ballot, ts *Topologies, id TxnID, keys []Key, forgot map[NodeID]bool) error {
+func (n *Node) invalidate(ctx context.Context, ballot Ballot, ts *Topologies, id TxnID, keys []Key, forgot map[NodeID]bool) (*recovered, error) {
 	n.metrics.invalidations.Add(1)
 	req := &acceptReq{ID: id, Ballot: ballot, Keys: keys, Invalidate: true}
 	ch := broadcast[acceptReply](ctx, n, ts.nodes(), mAccept, func(NodeID) any { return req })
@@ -1288,7 +1324,7 @@ func (n *Node) invalidate(ctx context.Context, ballot Ballot, ts *Topologies, id
 		select {
 		case r = <-ch:
 		case <-ctx.Done():
-			return ErrTimeout
+			return nil, ErrTimeout
 		}
 		switch {
 		case r.err != nil:
@@ -1296,26 +1332,26 @@ func (n *Node) invalidate(ctx context.Context, ballot Ballot, ts *Topologies, id
 		case r.reply.Outcome == redundant && forgot[r.from]:
 			tr.success(r.from)
 		case r.reply.Outcome != ok:
-			return errPreempted
+			return nil, errPreempted
 		default:
 			tr.success(r.from)
 		}
 		if tr.impossible() {
-			return ErrTimeout
+			return nil, ErrTimeout
 		}
 	}
 	if !tr.done() {
-		return ErrTimeout
+		return nil, ErrTimeout
 	}
-	return n.commitInvalidate(ts, id, keys)
+	n.commitInvalidate(ts, id, keys)
+	return &recovered{invalidated: true}, nil
 }
 
-func (n *Node) commitInvalidate(ts *Topologies, id TxnID, keys []Key) error {
+func (n *Node) commitInvalidate(ts *Topologies, id TxnID, keys []Key) {
 	req := &commitReq{ID: id, Keys: keys, Invalidate: true}
 	for _, to := range ts.nodes() {
 		n.background(func(ctx context.Context) { _ = n.send(ctx, to, mCommit, req, nil) })
 	}
-	return nil
 }
 
 // awaitDecided waits until a transaction's execution timestamp is decided
