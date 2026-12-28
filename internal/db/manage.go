@@ -239,6 +239,11 @@ func (d *DB) Import(keyspace, table string, files []string) error {
 	if err != nil {
 		return err
 	}
+	imported, err := d.expiry.importing(t, nil, nil)
+	if err != nil {
+		return err
+	}
+	defer imported()
 	return lt.Import(d.fs, files)
 }
 

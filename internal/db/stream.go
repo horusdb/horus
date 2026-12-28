@@ -279,6 +279,11 @@ func (p *proxy) fetchFiles(ctx context.Context, from string, id lsm.TableID, lo,
 		total += sf.Size
 	}
 	if len(paths) > 0 {
+		imported, err := d.expiry.importing(t, lo, hi)
+		if err != nil {
+			return total, err
+		}
+		defer imported()
 		if repair != "" {
 			err = lt.ImportPending(repair, d.fs, paths)
 			// The session may have ended (failed, or idled out) during the

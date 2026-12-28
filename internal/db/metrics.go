@@ -137,6 +137,7 @@ var (
 	hintsBytes    = desc("hints_bytes", "Hints stored on this node for nodes that missed writes.")
 	cdcBytes      = desc("cdc_commitlog_bytes", "Commit log segments kept for the changes in them (change data capture), with everything else they hold.")
 	cdcDroppedM   = desc("cdc_commitlog_dropped_bytes_total", "Commit log segments kept for the changes in them that were deleted before their time, to make room on the disk.")
+	cdcExpiryLag  = desc("cdc_expiry_lag_seconds", "How long ago the oldest value expired whose expiry this node has yet to see recorded as a change.")
 	diskTotal     = desc("disk_total_bytes", "The size of the disk the node's data is on.")
 	diskFree      = desc("disk_available_bytes", "What is free of it.")
 	diskIsFull    = desc("disk_full", "1 while new writes are refused for the disk is nearly full (-min-free-disk).")
@@ -177,6 +178,7 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 		gauge(ch, tableRepair, float64(rs.PendingBytes), t.Keyspace, t.Name, "pending")
 	}
 	em := d.engine.Metrics()
+	gauge(ch, cdcExpiryLag, float64(d.expiry.lag()))
 	gauge(ch, cdcBytes, float64(d.engine.LogBytes()))
 	counter(ch, cdcDroppedM, float64(d.disk.cdcDropped.Load()))
 	if u := d.disk.usage.Load(); u != nil {

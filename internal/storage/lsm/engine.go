@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -512,6 +513,9 @@ func (e *Engine) CreateTable(id TableID) (*Table, error) {
 	e.publishTablesLocked()
 	return t, nil
 }
+
+// Tables returns the ids of the tables there are.
+func (e *Engine) Tables() []TableID { return slices.Collect(maps.Keys(*e.tables.Load())) }
 
 // Table returns the store of an existing table.
 func (e *Engine) Table(id TableID) (*Table, error) {

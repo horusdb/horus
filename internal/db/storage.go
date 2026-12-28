@@ -62,7 +62,8 @@ func (l localStorage) source(t *Table, id lsm.TableID, _ primitive.ConsistencyLe
 func (d *DB) applyLocal(writes []write) error { return d.applyLogged(writes, nil) }
 
 // applyLogged applies writes to this node's tables, and with them, in the
-// same commit log entry and nowhere else, change records (see cdc_log.go).
+// same commit log entry and nowhere else, change records (see cdc_log.go). It
+// notes when rows of tables that capture their changes expire (cdc_expiry.go).
 func (d *DB) applyLogged(writes, records []write) error {
 	if len(writes)+len(records) == 0 {
 		return nil
@@ -75,7 +76,11 @@ func (d *DB) applyLogged(writes, records []write) error {
 		b.Log(r.table, r.key, r.value)
 	}
 	d.tableMu.RLock()
-	err := d.engine.Apply(b, d.wo)
+	done, err := d.expiry.note(b, writes)
+	if err == nil {
+		err = d.engine.Apply(b, d.wo)
+	}
+	done()
 	d.tableMu.RUnlock()
 	if err != nil {
 		if strings.Contains(err.Error(), lsm.ErrUnknownTable.Error()) {

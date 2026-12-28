@@ -211,7 +211,8 @@ func (d *DB) replaced(keys []accord.Key) bool {
 // ---- the rows before a transaction ----
 
 // images are the rows of a partition a transaction may change, as they are
-// before it: live cells, with what could shadow the transaction's own
+// before it: the cells the last change recorded left (recordedCell: some may
+// have expired since), with what could shadow the transaction's own
 // writes (data a client dated in the future, before the table's writes
 // went through Accord).
 type images struct {
@@ -234,13 +235,24 @@ const (
 type footprint struct {
 	whole  bool
 	ranges []keyRange
+	limit  int
 }
+
+// What happens at maxCDCRows and maxCDCBytes.
+const (
+	limitFails = 0
+	limitStops = 1 // the first rows do
+	limitNone  = 2
+)
 
 // footprintOf returns what a transaction may change of a partition of t.
 func (d *DB) footprintOf(sc *Schema, t *Table, txn *accord.Txn, k accord.Key) (*footprint, error) {
 	st, e, u, err := d.accordStatement(sc, txn)
 	if err != nil {
 		return nil, err
+	}
+	if u.Mode == expireMode {
+		return &footprint{ranges: rowRanges(u.Rows), limit: limitStops}, nil
 	}
 	var mods []boundModification
 	if tx, ok := st.(*txnStmt); ok {
@@ -435,16 +447,19 @@ func (d *DB) partitionImages(t *Table, p []byte, f *footprint, at, nowSec int64)
 			if c.Column == deletionColumn && len(suffix) > 0 && suffix[0] == headerSuffix {
 				continue
 			}
-			if c.Timestamp > del && (c.IsLive(nowSec) || c.Timestamp >= at-1) {
+			if c.Timestamp > del && (recordedCell(t, &c) || c.IsLive(nowSec) || c.Timestamp >= at-1) {
 				keep.Cells = append(keep.Cells, c)
 			}
 		}
 		if len(keep.Cells) == 0 && keep.Deletion.IsLive() {
 			return nil
 		}
+		if f.limit == limitStops && size > maxCDCBytes {
+			return nil
+		}
 		enc := row.Append(nil, keep)
 		im.rows[string(suffix)] = enc
-		if size += len(enc) + len(suffix); len(im.rows) > maxCDCRows || size > maxCDCBytes {
+		if size += len(enc) + len(suffix); f.limit == limitFails && (len(im.rows) > maxCDCRows || size > maxCDCBytes) {
 			return errTooManyChanges
 		}
 		return nil
@@ -571,7 +586,10 @@ func splitImages(sc *Schema, txn *accord.Txn, reads map[string][]byte) (map[stri
 // captureChanges adds to a transaction's writes, for each partition of a
 // table that captures its changes, the records of those they make.
 func captureChanges(sc *Schema, txn *accord.Txn, at accord.Timestamp, all map[string]*images, writes accord.Writes) error {
-	var u struct{ NowSec, SchemaEpoch int64 }
+	var u struct {
+		Mode                string
+		NowSec, SchemaEpoch int64
+	}
 	if err := unmarshalUpdate(txn, &u); err != nil {
 		return err
 	}
@@ -589,9 +607,13 @@ func captureChanges(sc *Schema, txn *accord.Txn, at accord.Timestamp, all map[st
 		if err != nil {
 			return err
 		}
-		changes, err := im.changes(t, partitionPrefix(pk), ws, u.NowSec)
+		p := partitionPrefix(pk)
+		changes, expired, err := im.changes(t, p, ws, u.NowSec, u.Mode == expireMode)
 		if err != nil {
 			return err
+		}
+		for _, x := range expired {
+			ws = append(ws, write{table: t.Storage, key: append(slices.Clip(p), x.suffix...), value: row.Append(nil, x.row), token: k.Token})
 		}
 		for i, c := range changes {
 			c.epoch = u.SchemaEpoch
@@ -603,8 +625,11 @@ func captureChanges(sc *Schema, txn *accord.Txn, at accord.Timestamp, all map[st
 }
 
 // changes returns the changes writes make to a partition's rows: the static
-// row's first, then the rows', in clustering order.
-func (im *images) changes(t *Table, p []byte, writes []write, nowSec int64) ([]*cdcChange, error) {
+// row's first, then the rows', in clustering order. They include that cells of
+// these rows expired, unless an earlier one did: expired has the tombstones to
+// write for them, so that no later one does. With expire, the changes are that
+// cells of the rows read expired.
+func (im *images) changes(t *Table, p []byte, writes []write, nowSec int64, expire bool) (changes []*cdcChange, expired []expiredRow, err error) {
 	dels := deletions{partition: im.dels.partition, ranges: slices.Clone(im.dels.ranges)}
 	newDels := deletions{partition: row.NoTimestamp}
 	written := map[string][]byte{}
@@ -616,7 +641,7 @@ func (im *images) changes(t *Table, p []byte, writes []write, nowSec int64) ([]*
 		if len(suffix) > 0 && (suffix[0] == headerSuffix || suffix[0] == tombstoneSuffix) {
 			var static []row.Cell
 			if err := addPartitionEntry(suffix, w.value, &static, &newDels); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if len(static) == 0 {
 				continue
@@ -626,7 +651,7 @@ func (im *images) changes(t *Table, p []byte, writes []write, nowSec int64) ([]*
 		if prev, ok := written[string(suffix)]; ok {
 			var err error
 			if v, err = row.Merge(nil, prev, v); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		written[string(suffix)] = v
@@ -639,6 +664,10 @@ func (im *images) changes(t *Table, p []byte, writes []write, nowSec int64) ([]*
 		touched = append(touched, suffix)
 	}
 	for suffix := range im.rows {
+		if expire {
+			touched = append(touched, suffix)
+			continue
+		}
 		if _, ok := written[suffix]; ok || suffix == "" {
 			continue
 		}
@@ -651,13 +680,15 @@ func (im *images) changes(t *Table, p []byte, writes []write, nowSec int64) ([]*
 		}
 	}
 	sort.Strings(touched) // (headerSuffix is below every row's)
-	state := func(suffix string, value []byte, dels *deletions) (*row.Row, error) {
+	// state is the row after the change, or the row before it, and what
+	// expired of the first.
+	state := func(suffix string, value []byte, dels *deletions, before bool) (*row.Row, []row.Cell, error) {
 		if value == nil {
-			return nil, nil
+			return nil, nil, nil
 		}
 		r, err := row.Decode(value)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		del := r.Deletion.MarkedForDeleteAt
 		switch {
@@ -667,39 +698,57 @@ func (im *images) changes(t *Table, p []byte, writes []write, nowSec int64) ([]*
 		default:
 			del = max(del, dels.deletedAt([]byte(suffix)))
 		}
-		cells := knownCells(t, liveCells(r.Cells, del, nowSec))
+		var cells, gone []row.Cell
+		for _, c := range r.Cells {
+			switch {
+			case c.Timestamp <= del:
+			case c.IsLive(nowSec) || before && recordedCell(t, &c):
+				cells = append(cells, c)
+			case recordedCell(t, &c):
+				gone = append(gone, row.Cell{Column: c.Column, Path: c.Path, Timestamp: c.Timestamp, LocalDeletionTime: nowSec})
+			}
+		}
+		cells = knownCells(t, cells)
 		if suffix != "" && suffix[0] == headerSuffix {
 			cells = slices.DeleteFunc(cells, func(c row.Cell) bool { return c.Column == 0 })
 		}
 		if len(cells) == 0 {
-			return nil, nil
+			return nil, gone, nil
 		}
-		return &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}, Cells: cells}, nil
+		// (Of a value dropped before the table captured its changes, only that
+		// there was one is known.)
+		cells = slices.DeleteFunc(cells, func(c row.Cell) bool { return c.ValueDropped })
+		return &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}, Cells: cells}, gone, nil
 	}
-	var out []*cdcChange
 	for _, suffix := range touched {
 		old := im.rows[suffix]
-		before, err := state(suffix, old, &im.dels)
+		before, _, err := state(suffix, old, &im.dels, true)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		merged := old
 		if w, ok := written[suffix]; ok {
 			if merged = w; old != nil {
 				if merged, err = row.Merge(nil, old, w); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			}
 		}
-		after, err := state(suffix, merged, &dels)
+		after, gone, err := state(suffix, merged, &dels, false)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		if len(gone) > 0 {
+			expired = append(expired, expiredRow{[]byte(suffix), &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}, Cells: gone}})
+		}
+		if expire && (len(gone) == 0 || after != nil && !lostColumn(t, gone)) {
+			continue // as it was, to those who read it
 		}
 		if im.unread || before != nil || after != nil {
-			out = append(out, &cdcChange{suffix: []byte(suffix), unread: im.unread, before: before, after: after})
+			changes = append(changes, &cdcChange{suffix: []byte(suffix), unread: im.unread, before: before, after: after})
 		}
 	}
-	return out, nil
+	return changes, expired, nil
 }
 
 // splitRecords separates the change records among the writes of a key's

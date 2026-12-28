@@ -82,9 +82,12 @@ type stmtSource struct {
 type accordUpdate struct {
 	// Mode is what the statements are: "" conditional statements (CAS),
 	// "txn" a BEGIN TRANSACTION statement, "write" plain modifications,
-	// "read" a plain SELECT.
+	// "read" a plain SELECT, and "expire" none: the change capture of what
+	// expired in Rows (cdc_expiry.go).
 	Mode  string `json:",omitempty"`
 	Stmts []accordStmt
+	// Rows are the rows "expire" looks at, by their key suffixes.
+	Rows [][]byte `json:",omitempty"`
 	// Timestamp, if set, is the cells' timestamp in "write" mode (a logged
 	// batch's client timestamp, which may be 0) instead of the executeAt's.
 	Timestamp *int64 `json:",omitempty"`
@@ -687,7 +690,7 @@ func (a accordData) read(sc *Schema, k accord.Key, txn *accord.Txn) ([]byte, err
 		return nil, err
 	}
 	switch mode.Mode {
-	case "write":
+	case "write", expireMode:
 		return nil, nil
 	case "txn", "read":
 		st, e, _, err := a.d.accordStatement(sc, txn)
@@ -834,6 +837,8 @@ func (a accordAgent) execute(sc *Schema, txn *accord.Txn, executeAt accord.Times
 	switch mode.Mode {
 	case "read":
 		return accord.Writes{}, reads[accordKeyString(txn.Keys[0])], nil
+	case expireMode: // captureChanges finds what it writes
+		return accord.Writes{accordKeyString(txn.Keys[0]): encodeWrites(nil)}, []byte("null"), nil
 	case "write":
 		mods, _, err := a.d.accordMods(sc, txn)
 		if err != nil {

@@ -367,7 +367,8 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 		p.stop()
 		return err
 	}
-	p.wg.Add(4)
+	p.wg.Add(5)
+	go p.expireLoop()
 	go p.freeEndedLoop()
 	go p.background()
 	go p.dropCDCSegmentsLoop()

@@ -641,6 +641,9 @@ differences it found were fixed or are listed.) Cell reconciliation
   compactions compute them exactly; compactions that copy rows undecoded
   combine the inputs' (upper bounds on counts, safe bounds on times). Files
   from before M5 have none and are never dropped or picked for tombstones.
+- **Expired cells kept.** `TableOptions.KeepExpired` holds both back, and the
+  purge of what expired, from a time on: change data capture has yet to record
+  that these cells expired, with their values ([cdc.md](cdc.md)).
 - **Fully expired sstables.** As `getFullyExpiredSSTables`: an sstable whose
   largest local deletion time is before `gcBefore`, and whose newest data
   is older than the smallest timestamp of the overlapping sstables that

@@ -15,7 +15,8 @@
 //   - a write that was acknowledged has no change in the stream,
 //   - a change sent again differs from the first time, or has another
 //     position,
-//   - the changes of a row come out of order,
+//   - the changes of a row come out of order, or one says that the row was
+//     something else than the last one left (some rows expire),
 //   - the consumers' tables, made of the changes, or of a copy and the
 //     changes, are not the table in the end,
 //   - or some node, asked for all of it again, sends other changes.
@@ -299,6 +300,10 @@ func run(ctx context.Context, cfg config, logf func(string, ...any)) error {
 	acked := w.halt()
 	logf("%d kills, %d writes acknowledged, %d failed", kills, len(acked), w.failed)
 
+	// What is still to expire does first.
+	if err := sleep(ctx, (maxTTL+1)*time.Second); err != nil {
+		return err
+	}
 	want := map[row]int64{}
 	for i := range cfg.tables {
 		// (The nodes may not be back in full yet.)
@@ -376,6 +381,9 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// maxTTL is how long the rows written to expire live, at most.
+const maxTTL = 5 // seconds
+
 func createTable(i int) string {
 	return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS cdc.t%d (p int, c int, v bigint, PRIMARY KEY (p, c)) WITH transactional_mode = 'full' AND cdc = true`, i)
 }
@@ -447,7 +455,16 @@ func (w *writers) start(n int) {
 				wr := write{row{rand.IntN(w.tables), rand.Int32N(100), rand.Int32N(5)}, w.value()}
 				var err error
 				insert := false
-				switch rand.IntN(10) {
+				switch rand.IntN(14) {
+				case 10, 11:
+					insert = true
+					err = nd.session.Query(fmt.Sprintf(`INSERT INTO cdc.t%d (p, c, v) VALUES (?, ?, ?) USING TTL ?`, wr.table), wr.p, wr.c, wr.v, 1+rand.IntN(maxTTL)).Exec()
+				case 12:
+					insert = true
+					err = nd.session.Query(fmt.Sprintf(`UPDATE cdc.t%d USING TTL ? SET v = ? WHERE p = ? AND c = ?`, wr.table), 1+rand.IntN(maxTTL), wr.v, wr.p, wr.c).Exec()
+				case 13:
+					insert = true
+					err = nd.session.Query(fmt.Sprintf(`UPDATE cdc.t%d SET v = ? WHERE p = ? AND c = ?`, wr.table), wr.v, wr.p, wr.c).Exec()
 				case 0:
 					err = nd.session.Query(fmt.Sprintf(`DELETE FROM cdc.t%d WHERE p = ? AND c = ?`, wr.table), wr.p, wr.c).Exec()
 				case 1:
@@ -639,7 +656,7 @@ func (f *follower) handle(r *changestream.StreamResponse) error {
 
 func (f *follower) changes(table int, changes []*changestream.Change) error {
 	for _, c := range changes {
-		k, before, err := decode(c.Before)
+		k, prior, err := decode(c.Before)
 		of, after, err2 := decode(c.After)
 		if err := cmp.Or(err, err2); err != nil {
 			return err
@@ -654,7 +671,7 @@ func (f *follower) changes(table int, changes []*changestream.Change) error {
 		if c.Operation == changestream.Operation_COPY {
 			f.copies++
 		} else {
-			id, text := fmt.Sprintf("%v at %d", k, c.Timestamp), fmt.Sprintf("%s of %v: %d -> %d at %d", c.Operation, k, before, after, c.Timestamp)
+			id, text := fmt.Sprintf("%v at %d", k, c.Timestamp), fmt.Sprintf("%s of %v: %d -> %d at %d", c.Operation, k, prior, after, c.Timestamp)
 			old, ok := f.seen[id]
 			before, truncated := f.before[id]
 			if ok && (old == text || !truncated || old != before) {
@@ -670,6 +687,11 @@ func (f *follower) changes(table int, changes []*changestream.Change) error {
 					return fmt.Errorf("%s: timestamp %d came after %d", text, c.Timestamp, last)
 				}
 				f.last[k] = c.Timestamp
+				// What a change says the row was is what the last one left, also
+				// of one that expired. (A copy may be ahead of the changes.)
+				if f.start == changestream.Start_START_LATEST && k.p < 1000 && prior != 0 && prior != f.rows[k] {
+					return fmt.Errorf("%s: the row was %d", text, f.rows[k])
+				}
 			}
 		}
 		// A change received before, or in the row as copied.

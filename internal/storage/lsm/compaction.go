@@ -107,6 +107,11 @@ type TableOptions struct {
 	// minimum age of an sstable compacted for its tombstones. Zero uses the
 	// default, one day; negative means 0.
 	TombstoneCompactionInterval time.Duration
+	// KeepExpired, if set, returns the time (in seconds) from which cells that
+	// expire keep their values and are not purged, though they have expired:
+	// change data capture has yet to record those. It is called with locks of
+	// the engine held.
+	KeepExpired func() int64
 	// ExpiredCheckInterval is expired_sstable_check_frequency_seconds: how
 	// often fully expired sstables are looked for. Zero uses the default,
 	// 10 minutes; negative checks at every opportunity.
@@ -151,7 +156,16 @@ func (o *TableOptions) ensureDefaults() {
 
 // gcBefore returns the local deletion time before which tombstones may be
 // purged.
-func (o *TableOptions) gcBefore(nowSec int64) int64 { return nowSec - max(o.GCGraceSeconds, 0) }
+func (o *TableOptions) gcBefore(nowSec int64) int64 {
+	return min(nowSec-max(o.GCGraceSeconds, 0), o.keepExpired())
+}
+
+func (o *TableOptions) keepExpired() int64 {
+	if o.KeepExpired == nil {
+		return math.MaxInt64
+	}
+	return o.KeepExpired()
+}
 
 // fragmentSize is the fragment size in effect.
 func (o *TableOptions) fragmentSize() int64 { return max(o.FragmentSize, 0) }
@@ -1761,6 +1775,10 @@ func (c *compaction) compactShard(s int) error {
 	if t.o().OnlyPurgeRepairedTombstones && !c.p.repair.repaired() {
 		gcBefore = math.MinInt64 // only_purge_repaired_tombstones
 	}
+	// What has expired: not what KeepExpired keeps. (Asked for now that the
+	// inputs are chosen: it knows of all there is in them.)
+	expiredSec := min(nowSec, t.o().keepExpired()-1)
+	gcBefore = min(gcBefore, expiredSec+1)
 	purger, _ := e.merger.(Purger)
 	purge := false
 	if purger != nil {
@@ -1769,7 +1787,7 @@ func (c *compaction) compactShard(s int) error {
 			// to purge deletions past gcBefore, and to drop the values of
 			// expired cells.
 			if !f.stats.valid || (f.stats.minLDT < gcBefore && f.stats.minLDT <= nowSec) ||
-				(f.stats.minValueExpiry != row.NoDeletionTime && f.stats.minValueExpiry <= nowSec) {
+				(f.stats.minValueExpiry != row.NoDeletionTime && f.stats.minValueExpiry <= expiredSec) {
 				purge = true
 			}
 		}
@@ -1926,7 +1944,7 @@ func (c *compaction) compactShard(s int) error {
 			// One decoding purges the row and yields its statistics.
 			key := mi.key
 			hist = ldtHistogram{}
-			out, changed, purgedSome, empty, st, err := purger.PurgeAndSummarize(purged[:0], value, nowSec, gcBefore, func(minTS, maxTS int64) (int64, error) {
+			out, changed, purgedSome, empty, st, err := purger.PurgeAndSummarize(purged[:0], value, expiredSec, gcBefore, func(minTS, maxTS int64) (int64, error) {
 				return lookup.maxPurgeable(key, minTS, maxTS)
 			}, func(ldt int64) { hist.add(ldt, 1) })
 			if err != nil {
