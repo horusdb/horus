@@ -32,7 +32,7 @@ $ctl AddCellInfo --root /vitess/zone1 --server-address $ETCD zone1
 $ctl CreateKeyspace --durability-policy=none bench
 table='{"column_vindexes": [{"column": "id", "name": "hash"}]}'
 $ctl ApplyVSchema --vschema '{"sharded": true, "vindexes": {"hash": {"type": "xxhash"}}, "tables":
-  {"warm": '"$table"', "warm_plain": '"$table"', "plain": '"$table"', "cdc": '"$table"', "ttl": '"$table"'}}' bench > /dev/null
+  {"warm": '"$table"', "warm_plain": '"$table"', "plain": '"$table"', "cdc": '"$table"', "ttl": '"$table"', "cdc_expiring": '"$table"'}}' bench > /dev/null
 
 i=0
 for shard in $shards; do
