@@ -49,10 +49,13 @@ Cassandra, as Java compiles what runs most only then):
    long each takes.
 3. **With CDC, full speed**: 32 clients insert, update and delete while a consumer
    reads the changes. Every change has to arrive, once.
-4. **With CDC, steady rate**: 200 writes per second, inserts and updates. How long
+4. **With CDC, transactions** that update 4 rows, which are mostly on different
+   nodes or shards: at full speed, with the change of every row arriving, and how
+   long one takes at 50 per second.
+5. **With CDC, steady rate**: 200 writes per second, inserts and updates. How long
    a write takes, and how long after the client began it the consumer has its
    change.
-5. **With CDC, expiry**: 3,000 rows that expire in the same second. How late their changes
+6. **With CDC, expiry**: 3,000 rows that expire in the same second. How late their changes
    are, and how long other writes take meanwhile.
 
 ## What is not alike
@@ -63,6 +66,10 @@ Cassandra, as Java compiles what runs most only then):
   a job in each shard deletes those whose time has come, 1,000 at a time, every
   second, by an index. How late these changes are depends on that interval. The
   binlog has every change, also without CDC.
+- **Transactions of several rows** are all or nothing in Horus and Cassandra
+  (`BEGIN TRANSACTION`), and nobody sees a part of one. Vitess commits in one
+  shard after the other (`transaction_mode` `MULTI`, its default): others see
+  parts, and a failure in between leaves a part. Its `TWOPC` needs replicas.
 - **Cassandra 6** is a test release. Its tables with CDC have `transactional_mode =
   'full'`, like Horus's. But its CDC does not have what transactions write, as
   they are applied without the commit log. So only the writes compare.

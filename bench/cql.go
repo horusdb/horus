@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -85,6 +86,20 @@ func (c *cql) update(ctx context.Context, table string, id int64, note string) e
 
 func (c *cql) remove(ctx context.Context, table string, id int64) error {
 	return c.exec(ctx, `DELETE FROM bench.`+table+` WHERE id = ?`, id)
+}
+
+// transactionCQL updates rows. (The driver only prepares a statement that begins
+// with BEGIN if its last word is "batch".)
+func transactionCQL(table string) string {
+	return "BEGIN TRANSACTION\n" + strings.Repeat(`UPDATE bench.`+table+" SET note = ? WHERE id = ?;\n", transactionRows) + "COMMIT TRANSACTION -- batch"
+}
+
+func (c *cql) transaction(ctx context.Context, table string, ids []int64, note string) error {
+	var args []any
+	for _, id := range ids {
+		args = append(args, note, id)
+	}
+	return c.exec(ctx, transactionCQL(table), args...)
 }
 
 func (c *cql) read(ctx context.Context, table string, id int64) error {

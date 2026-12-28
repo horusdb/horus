@@ -149,6 +149,23 @@ func (v *vitessCluster) remove(ctx context.Context, table string, id int64) erro
 	return v.exec(ctx, `DELETE FROM `+table+` WHERE id = ?`, id)
 }
 
+// transaction commits on one shard after the other, as Vitess does by default
+// (transaction_mode MULTI): a failure in between leaves a part of it. TWOPC
+// does not, but is refused without replicas.
+func (v *vitessCluster) transaction(ctx context.Context, table string, ids []int64, note string) error {
+	tx, err := v.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET note = ? WHERE id = ?`, note, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (v *vitessCluster) read(ctx context.Context, table string, id int64) error {
 	var state, note string
 	var amount int

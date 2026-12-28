@@ -81,6 +81,10 @@ func (r *report) tables() (out []struct {
 		line{"`UPDATE`", "cdc UPDATE", "%.0f", true},
 		line{"`DELETE`", "cdc DELETE", "%.0f", true},
 		line{"Last change after the last write", "catch up", "%.2f s", false})
+	add(fmt.Sprintf("With CDC: transactions that update %d rows", transactionRows),
+		line{"A second, at full speed", "transactions", "%.0f", true},
+		line{fmt.Sprintf("Median, at %d a second", max(1, r.cfg.rate/transactionRows)), "transaction p50", "%.1f ms", false},
+		line{fmt.Sprintf("99%%, at %d a second", max(1, r.cfg.rate/transactionRows)), "transaction p99", "%.1f ms", false})
 	add(fmt.Sprintf("With CDC: at %d writes per second", r.cfg.rate),
 		line{"Write, median", "write p50", "%.1f ms", false},
 		line{"Write, 99%", "write p99", "%.1f ms", false},
@@ -118,7 +122,7 @@ func (r *report) markdown() string {
 - All write to disk before they acknowledge. With 2 replicas, both have to; Vitess writes each row once. The rows read are few enough to be in memory.
 - **Horus**: without CDC it is an ordinary table. One with CDC also has transactions (transactional_mode = 'full'), which is most of what CDC costs. An update and a delete read the old row, and send it.
 - **Cassandra**: the same modes. Its CDC does not have what transactions write, so there are no changes to receive (–): only the writes compare.
-- **Vitess**: each shard has a MySQL of its own (Percona Server with MyRocks). The binlog always has the changes, so "without CDC" only means without a consumer. MySQL has no rows that expire: a job deletes them every second, %d at a time in each shard.
+- **Vitess**: each shard has a MySQL of its own (Percona Server with MyRocks). The binlog always has the changes, so "without CDC" only means without a consumer. A transaction commits in one shard after the other (transaction_mode MULTI): others see parts of it, and a failure leaves a part. In Horus and Cassandra it is all or nothing. MySQL has no rows that expire: a job deletes them every second, %d at a time in each shard.
 </details>
 `, r.rounds, purgeBatch)
 	return b.String()

@@ -50,6 +50,17 @@ func TestPercentile(t *testing.T) {
 	require.Equal(t, 100., percentile(d, 1))
 }
 
+func TestSomeRows(t *testing.T) {
+	for range 100 {
+		ids := someRows(5)
+		require.Len(t, ids, transactionRows)
+		for i, id := range ids {
+			require.Less(t, id, int64(5))
+			require.True(t, i == 0 || ids[i-1] < id, ids)
+		}
+	}
+}
+
 func TestReport(t *testing.T) {
 	r := &report{cfg: config{rate: 500, expire: 5000}, rounds: 2, replicas: 2}
 	pr, main := target{name: "This PR", horus: true}, target{name: "main", horus: true}
@@ -106,6 +117,14 @@ func (f *fake) update(_ context.Context, table string, _ int64, note string) err
 func (f *fake) remove(_ context.Context, table string, _ int64) error {
 	return f.send(table, change{kind: removed})
 }
+func (f *fake) transaction(_ context.Context, table string, ids []int64, note string) error {
+	for range ids {
+		if err := f.send(table, change{kind: updated, note: note}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func (f *fake) read(context.Context, string, int64) error {
 	time.Sleep(time.Millisecond)
 	return nil
@@ -124,7 +143,7 @@ func TestMeasure(t *testing.T) {
 	cfg := config{writers: 1, warm: 20 * time.Millisecond, phase: 50 * time.Millisecond, rate: 100, steady: 100 * time.Millisecond}
 	r, err := measure(t.Context(), &fake{}, cfg)
 	require.NoError(t, err)
-	for _, k := range []string{"plain SELECT", "plain INSERT", "plain UPDATE", "plain DELETE", "plain mixed", "plain read p99", "plain write p99", "cdc INSERT", "cdc UPDATE", "cdc DELETE", "write p99", "late p99"} {
+	for _, k := range []string{"plain SELECT", "plain INSERT", "plain UPDATE", "plain DELETE", "plain mixed", "plain read p99", "plain write p99", "cdc INSERT", "cdc UPDATE", "cdc DELETE", "transactions", "transaction p99", "write p99", "late p99"} {
 		require.Positive(t, r[k], k)
 	}
 	// A stream that breaks is what is reported, not what that interrupted.
