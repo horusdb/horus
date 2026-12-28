@@ -65,22 +65,29 @@ func (r *report) tables() (out []struct {
 			lines []line
 		}{title, lines})
 	}
-	add("Writes per second at full speed, changes not captured",
+	add("Without CDC: statements per second at full speed",
+		line{"`SELECT` by primary key", "plain SELECT", "%.0f", true},
 		line{"`INSERT`", "plain INSERT", "%.0f", true},
 		line{"`UPDATE`", "plain UPDATE", "%.0f", true},
-		line{"`DELETE`", "plain DELETE", "%.0f", true})
-	add("Writes per second at full speed, while a consumer reads the changes",
+		line{"`DELETE`", "plain DELETE", "%.0f", true},
+		line{"Half `SELECT`, half `UPDATE`", "plain mixed", "%.0f", true})
+	add(fmt.Sprintf("Without CDC: at %d statements per second", r.cfg.rate),
+		line{"`SELECT`, median", "plain read p50", "%.1f ms", false},
+		line{"`SELECT`, 99%", "plain read p99", "%.1f ms", false},
+		line{"`UPDATE`, median", "plain write p50", "%.1f ms", false},
+		line{"`UPDATE`, 99%", "plain write p99", "%.1f ms", false})
+	add("With CDC: writes per second at full speed, while a consumer reads the changes",
 		line{"`INSERT`", "cdc INSERT", "%.0f", true},
 		line{"`UPDATE`", "cdc UPDATE", "%.0f", true},
 		line{"`DELETE`", "cdc DELETE", "%.0f", true},
 		line{"Last change after the last write", "catch up", "%.2f s", false})
-	add(fmt.Sprintf("At %d writes per second", r.cfg.rate),
+	add(fmt.Sprintf("With CDC: at %d writes per second", r.cfg.rate),
 		line{"Write, median", "write p50", "%.1f ms", false},
 		line{"Write, 99%", "write p99", "%.1f ms", false},
 		line{"From the write to its change, median", "late p50", "%.0f ms", false},
 		line{"From the write to its change, 99%", "late p99", "%.0f ms", false})
 	if r.cfg.expire > 0 {
-		add(fmt.Sprintf("%d rows expire in the same second", r.cfg.expire),
+		add(fmt.Sprintf("With CDC: %d rows expire in the same second", r.cfg.expire),
 			line{"From the expiry to its change, median", "expiry p50", "%.1f s", false},
 			line{"From the expiry to the last change", "expiry last", "%.1f s", false},
 			line{"Other writes before, 99%", "quiet p99", "%.1f ms", false},
@@ -94,7 +101,7 @@ const marker = "<!-- cdc-bench -->"
 
 func (r *report) markdown() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s\n## Change data capture benchmark\n", marker)
+	fmt.Fprintf(&b, "%s\n## Benchmark, without and with change data capture (CDC)\n", marker)
 	for _, nodes := range []int{1, 3} {
 		var ms []*measured
 		for _, m := range r.rows {
@@ -123,10 +130,10 @@ func (r *report) markdown() string {
 <details><summary>How to read this</summary>
 
 - They run one at a time on the same machine, each started anew without data. The writers and the consumer share its cores. Each Horus is measured %d time(s) and has the mean, the others once. A difference in **bold** is over 10%% and more than the rounds differ by; take the others for noise.
-- All write to disk before they acknowledge.
-- **Vitess**: one MySQL, without replicas. Its binlog always has the changes, so "not captured" is without a consumer. MySQL has no rows that expire: a job deletes them every second, %d at a time.
+- All write to disk before they acknowledge. The rows read are few enough to be in memory.
+- **Vitess**: one MySQL (Percona Server with MyRocks), without replicas. Its binlog always has the changes, so "without CDC" only means without a consumer. MySQL has no rows that expire: a job deletes them every second, %d at a time.
 - **Cassandra** has no stream: the consumer reads its commit log files. It does not decode them, but only looks for the inserts and updates. They do not have the old row, and nothing tells that a row expired. With more replicas, each has its own copy.
-- **Horus**: "not captured" is an ordinary table; one that captures changes also has transactions. An update and a delete read the old row, and send it.
+- **Horus**: without CDC it is an ordinary table. One with CDC also has transactions (transactional_mode = 'full'), which is most of what CDC costs. An update and a delete read the old row, and send it.
 </details>
 `, r.rounds, purgeBatch)
 	return b.String()

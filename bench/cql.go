@@ -87,5 +87,13 @@ func (c *cql) remove(ctx context.Context, table string, id int64) error {
 	return c.exec(ctx, `DELETE FROM bench.`+table+` WHERE id = ?`, id)
 }
 
+func (c *cql) read(ctx context.Context, table string, id int64) error {
+	var state, note string
+	var amount int
+	var exp int64
+	s := c.sessions[c.next.Add(1)%uint64(len(c.sessions))]
+	return s.Query(`SELECT state, amount, note, exp FROM bench.`+table+` WHERE id = ?`, id).ScanContext(ctx, &state, &amount, &note, &exp)
+}
+
 // purge: rows expire by themselves.
 func (c *cql) purge(context.Context, string) error { return nil }
