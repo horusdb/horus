@@ -357,6 +357,8 @@ func (c *simCluster) run(clients, ops int, chaos func(step int)) []*opRecord {
 				if len(u.Appends) == 0 {
 					kind = Read
 				}
+				// Half of them are answered before they are applied.
+				early := r.IntN(2) == 0
 				b, _ := json.Marshal(u)
 				c.net.mu.Lock()
 				var live []*Node
@@ -369,7 +371,7 @@ func (c *simCluster) run(clients, ops int, chaos func(step int)) []*opRecord {
 				coord := live[r.IntN(len(live))]
 				rec := &opRecord{start: time.Now(), coord: coord.ID(), appends: u.Appends, keys: len(keys)}
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				out, err := coord.Coordinate(ctx, &Txn{Kind: kind, Keys: keys, Update: b, Blind: blind})
+				out, err := coord.Coordinate(ctx, &Txn{Kind: kind, Keys: keys, Update: b, Blind: blind, Early: early})
 				cancel()
 				rec.end, rec.err = time.Now(), err
 				if err == nil {
@@ -670,6 +672,11 @@ func testSimNoFaults(t *testing.T) {
 	t.Logf("replica-executed: %d coordinated, %d executions", coordinated, executed)
 	require.Positive(t, coordinated)
 	require.GreaterOrEqual(t, executed, 2*coordinated)
+	early := int64(0)
+	for i := range c.ids {
+		early += c.node(i).Stats().Early
+	}
+	require.Positive(t, early)
 }
 
 func TestSimDrops(t *testing.T) { simTest(t, testSimDrops) }

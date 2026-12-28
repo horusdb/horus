@@ -44,7 +44,7 @@ func (c *cdcCluster) createTables(rf, n int, def string) {
 func tableTime(n int64) accord.Timestamp { return accord.Timestamp{Epoch: 1, HLC: n} }
 
 func (c *cdcCluster) createAgain(i int, def string) {
-	c.ok(0, one, fmt.Sprintf(`CREATE TABLE ks.t%d (%s) WITH transactional_mode = 'full' AND cdc = true`, i, def))
+	c.ok(0, one, fmt.Sprintf(`CREATE TABLE ks.t%d (%s) WITH transactional_mode = 'full' AND cdc = 'order'`, i, def))
 }
 
 // TestCDCTables: a stream of several tables, to which others are added, and
@@ -175,8 +175,8 @@ func TestCDCTruncate(t *testing.T) {
 			}{
 				{[]string{`TRUNCATE ks.t0`}, "TRUNCATED"},
 				{[]string{`TRUNCATE ks.t0`}, "TRUNCATED"},
-				{[]string{`DROP TABLE ks.t0`, `CREATE TABLE ks.t0 (` + cdcTestTable + `) WITH transactional_mode = 'full' AND cdc = true`}, "DROPPED"},
-				{[]string{`ALTER TABLE ks.t0 WITH cdc = false`, `ALTER TABLE ks.t0 WITH cdc = true`}, "CAPTURE_STOPPED"},
+				{[]string{`DROP TABLE ks.t0`, `CREATE TABLE ks.t0 (` + cdcTestTable + `) WITH transactional_mode = 'full' AND cdc = 'order'`}, "DROPPED"},
+				{[]string{`ALTER TABLE ks.t0 WITH cdc = false`, `ALTER TABLE ks.t0 WITH cdc = 'order'`}, "CAPTURE_STOPPED"},
 				{[]string{`TRUNCATE ks.t0`, `TRUNCATE ks.t0`}, "TRUNCATED TRUNCATED"},
 			} {
 				steps = append(steps, insert(5))
@@ -345,7 +345,7 @@ func TestCDCTablesKills(t *testing.T) {
 		again := func() {
 			if round%2 == 0 {
 				ddl(at, `DROP TABLE IF EXISTS ks.t1`)
-				ddl(at, `CREATE TABLE IF NOT EXISTS ks.t1 (`+cdcTestTable+`) WITH transactional_mode = 'full' AND cdc = true`)
+				ddl(at, `CREATE TABLE IF NOT EXISTS ks.t1 (`+cdcTestTable+`) WITH transactional_mode = 'full' AND cdc = 'order'`)
 			} else {
 				ddl(at, `TRUNCATE ks.t2`)
 			}
@@ -430,8 +430,8 @@ func TestCDCTablesAuth(t *testing.T) {
 		}
 	}
 	admin(`CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}`)
-	admin(`CREATE TABLE ks.a (p int PRIMARY KEY, v int, m int MASKED WITH DEFAULT) WITH transactional_mode = 'full' AND cdc = true`)
-	admin(`CREATE TABLE ks.b (p int PRIMARY KEY) WITH transactional_mode = 'full' AND cdc = true`)
+	admin(`CREATE TABLE ks.a (p int PRIMARY KEY, v int, m int MASKED WITH DEFAULT) WITH transactional_mode = 'full' AND cdc = 'order'`)
+	admin(`CREATE TABLE ks.b (p int PRIMARY KEY) WITH transactional_mode = 'full' AND cdc = 'order'`)
 	admin(`CREATE ROLE reader WITH PASSWORD = 'pw' AND LOGIN = true`)
 	admin(`GRANT SELECT ON ks.a TO reader`)
 	open := func(pos *changestream.Position, qs ...string) (*changestream.Position, codes.Code) {
@@ -614,7 +614,7 @@ func TestCDCKeyText(t *testing.T) {
 func TestCDCCopyResumed(t *testing.T) {
 	c := newCDCCluster(t, 3, nil)
 	c.ok(0, one, `CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}`)
-	c.ok(0, one, `CREATE TABLE ks.big (p int, c text, v text, PRIMARY KEY (p, c)) WITH transactional_mode = 'full' AND cdc = true`)
+	c.ok(0, one, `CREATE TABLE ks.big (p int, c text, v text, PRIMARY KEY (p, c)) WITH transactional_mode = 'full' AND cdc = 'order'`)
 	big := strings.Repeat("x", 100_000)
 	const rows = 60
 	for i := range rows {
@@ -731,7 +731,7 @@ func TestCDCSince(t *testing.T) {
 	require.Equal(t, codes.OutOfRange, code(since(1), "t0"))
 	c.ok(0, one, `CREATE TABLE ks.late (p int PRIMARY KEY) WITH transactional_mode = 'full'`)
 	require.Equal(t, codes.FailedPrecondition, code(since(at[0]), "late"))
-	c.ok(0, one, `ALTER TABLE ks.late WITH cdc = true`)
+	c.ok(0, one, `ALTER TABLE ks.late WITH cdc = 'order'`)
 	require.Equal(t, codes.OutOfRange, code(since(at[0]), "late"))
 	require.Equal(t, codes.NotFound, code(since(at[0]), "none"))
 	require.Equal(t, codes.InvalidArgument, code(since(time.Now().Add(time.Hour).UnixMicro()), "t0"))

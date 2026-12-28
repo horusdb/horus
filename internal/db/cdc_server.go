@@ -229,7 +229,7 @@ func (s *cdcStream) open(t *streamTable, tok *cdcToken, sc *Schema, clip bool) e
 			return err
 		}
 		if def.CDCLog == 0 {
-			return status.Errorf(codes.FailedPrecondition, "table %s does not capture its changes: set cdc = true", tableName(t.keyspace, t.name))
+			return status.Errorf(codes.FailedPrecondition, "table %s does not capture its changes: set cdc = 'order'", tableName(t.keyspace, t.name))
 		}
 		if err := t.check(def, nil); err != nil {
 			return err
@@ -295,7 +295,7 @@ func (s *cdcStream) beginAt(t *streamTable, sc *Schema) (columns []string, err e
 	def := sc.logAt(t.keyspace, t.name, hlc)
 	if def == nil {
 		if last.CDCLog == 0 {
-			return nil, status.Errorf(codes.FailedPrecondition, "table %s does not capture its changes: set cdc = true", tableName(t.keyspace, t.name))
+			return nil, status.Errorf(codes.FailedPrecondition, "table %s does not capture its changes: set cdc = 'order'", tableName(t.keyspace, t.name))
 		}
 		return nil, t.tooOld()
 	}

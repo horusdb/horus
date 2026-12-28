@@ -80,7 +80,7 @@ func (h *horus) stop() {
 func (h *horus) create(ctx context.Context, table string, cdc, _ bool) error {
 	q := `CREATE TABLE bench.` + table + ` (` + columns + `)`
 	if cdc {
-		q += ` WITH transactional_mode = 'full' AND cdc = true`
+		q += ` WITH transactional_mode = 'full' AND cdc = 'order'`
 	}
 	return h.exec(ctx, q)
 }

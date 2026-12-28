@@ -313,7 +313,7 @@ func TestCDCExpiryFromBefore(t *testing.T) {
 	}
 	time.Sleep(1100 * time.Millisecond)
 	c.ok(0, one, `INSERT INTO ks.t (p, v) VALUES (0, 0) USING TTL 6`)
-	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = true`)
+	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = 'order'`)
 	s := c.latest(1)
 	require.Equal(t, []string{`DELETE {p=0}: {p=0 v=0} -> {-}`}, s.next(1))
 	c.noNotes()

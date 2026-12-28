@@ -201,6 +201,9 @@ type Node struct {
 	// persisting bounds the transactions whose outcome is being retried
 	// to replicas that missed it.
 	persisting chan struct{}
+	// finishing bounds the transactions answered before a quorum applied them
+	// (Txn.Early).
+	finishing chan struct{}
 
 	stop    chan struct{}
 	stopped atomic.Bool
@@ -219,6 +222,10 @@ type Node struct {
 
 // maxPersisting bounds the background apply retries of a node.
 const maxPersisting = 1024
+
+// maxFinishing bounds the transactions of a node that were answered and are
+// not applied by a quorum yet.
+const maxFinishing = 256
 
 // NewNode creates a node and replays its journal.
 func NewNode(cfg Config) (*Node, error) {
@@ -247,7 +254,7 @@ func NewNode(cfg Config) (*Node, error) {
 		cfg.Journal = &MemJournal{}
 	}
 	n := &Node{cfg: cfg, started: cfg.Now(), clock: NewClock(cfg.Now), topos: map[int64]*Topology{}, stop: make(chan struct{}),
-		persisting: make(chan struct{}, maxPersisting)}
+		persisting: make(chan struct{}, maxPersisting), finishing: make(chan struct{}, maxFinishing)}
 	n.ctx, n.cancel = context.WithCancel(context.Background())
 	if err := n.loadJournal(); err != nil {
 		return nil, err
@@ -1011,6 +1018,8 @@ type metrics struct {
 	// replicaExecuted counts the transactions this node coordinated whose
 	// replicas executed them; executedHere those this replica executed.
 	replicaExecuted, executedHere atomic.Int64
+	// early counts those answered before a quorum applied them.
+	early atomic.Int64
 	// watermarks counts those this node took (watermark.go).
 	watermarks atomic.Int64
 	// lateOwned counts transactions applied here without a key this node
@@ -1030,7 +1039,9 @@ type Stats struct {
 	// ReplicaExecuted counts the transactions this node coordinated that
 	// its replicas executed (blind writes); ExecutedHere those this node
 	// executed as a replica.
-	ReplicaExecuted, ExecutedHere       int64
+	ReplicaExecuted, ExecutedHere int64
+	// Early counts those answered before a quorum applied them (Txn.Early).
+	Early                               int64
 	Commands, Keys, Barriers, Redundant int
 	// Bootstrapped is the number of ranges with a bootstrap point.
 	Bootstrapped int
@@ -1060,7 +1071,7 @@ func (n *Node) Stats() Stats {
 		Recoveries: m.recoveries.Load(), Invalidations: m.invalidations.Load(), EphemeralReads: m.ephemeralReads.Load(),
 		RangeReads: m.rangeReads.Load(), SyncPoints: m.syncPoints.Load(), DurabilityRounds: m.durableRounds.Load(), MajorityRounds: m.majorityRounds.Load(), PersistShed: m.persistShed.Load(),
 		Preempted: m.preempted.Load(), Stale: m.stale.Load(), Timeouts: m.timeouts.Load(), EpochSyncs: m.epochSyncs.Load(), JournalErrors: m.journalErrors.Load(), LateOwned: m.lateOwned.Load(),
-		ReplicaExecuted: m.replicaExecuted.Load(), ExecutedHere: m.executedHere.Load(), Shrunk: m.shrunk.Load(), Reloaded: m.reloaded.Load(),
+		ReplicaExecuted: m.replicaExecuted.Load(), Early: m.early.Load(), ExecutedHere: m.executedHere.Load(), Shrunk: m.shrunk.Load(), Reloaded: m.reloaded.Load(),
 		Watermarks: m.watermarks.Load(), Epoch: n.epoch(), SyncedEpoch: n.synced.Load()}
 	// Commands are counted once; bounds are kept by every store (the
 	// largest count).

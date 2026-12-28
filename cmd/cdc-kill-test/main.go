@@ -385,7 +385,7 @@ func sleep(ctx context.Context, d time.Duration) error {
 const maxTTL = 5 // seconds
 
 func createTable(i int) string {
-	return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS cdc.t%d (p int, c int, v bigint, PRIMARY KEY (p, c)) WITH transactional_mode = 'full' AND cdc = true`, i)
+	return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS cdc.t%d (p int, c int, v bigint, PRIMARY KEY (p, c)) WITH transactional_mode = 'full' AND cdc = 'order'`, i)
 }
 
 // retry runs a definition statement until it is done: a node may be too new

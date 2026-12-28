@@ -272,7 +272,7 @@ func tableCQL(t *Table) string {
 		"allow_auto_snapshot = true",
 		"bloom_filter_fp_chance = "+strconv.FormatFloat(p.BloomFilterFPChance, 'f', -1, 64),
 		"caching = "+cqlMap(p.Caching),
-		"cdc = "+strconv.FormatBool(t.CDCLog != 0),
+		"cdc = "+t.cdcOption(),
 		"comment = "+cqlString(p.Comment),
 		"compaction = "+cqlMap(p.Compaction),
 		"compression = "+cqlMap(p.Compression),

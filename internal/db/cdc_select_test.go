@@ -98,7 +98,7 @@ func TestCDCMatch(t *testing.T) {
 	c := newCDCCluster(t, 3, nil)
 	c.createTables(3, 2, cdcTestTable)
 	create := func(name string) {
-		c.ok(0, one, `CREATE TABLE ks.`+name+` (`+cdcTestTable+`) WITH transactional_mode = 'full' AND cdc = true`)
+		c.ok(0, one, `CREATE TABLE ks.`+name+` (`+cdcTestTable+`) WITH transactional_mode = 'full' AND cdc = 'order'`)
 	}
 	insert := func(name string, v int) string {
 		c.ok(rand.IntN(3), quorum, fmt.Sprintf(`INSERT INTO ks.%s (p, c, v) VALUES (%d, 1, %d)`, name, v, v))

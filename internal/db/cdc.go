@@ -20,7 +20,7 @@ import (
 	"github.com/horusdb/horus/internal/types"
 )
 
-// Change data capture (docs/cdc.md). A table with cdc = true (and
+// Change data capture (docs/cdc.md). A table with cdc = 'order' (and
 // transactional_mode = 'full') keeps a log of its changes: each row a
 // transaction inserts, updates or deletes, as it was before and as it is
 // after.
@@ -54,6 +54,23 @@ const (
 	cdcRetryDelay = 10 * time.Millisecond
 )
 
+// The values of cdc.
+const (
+	cdcOff = ""
+	// cdcOn is for changes without one order, which is not supported yet.
+	cdcOn = "true"
+	// cdcOrder: the rows before and after each change, in one order.
+	cdcOrder = "order"
+)
+
+// cdcOption is the table's cdc, as CQL.
+func (t *Table) cdcOption() string {
+	if t.CDCLog == 0 {
+		return "false"
+	}
+	return cqlString(t.Params.CDC)
+}
+
 var (
 	// accordCDCChanged is the result of a transaction that wrote nothing
 	// because the table started another CDC log after it was made.
@@ -82,12 +99,15 @@ func cdcOutcome(out []byte, err error) ([]byte, error) {
 // planCDC starts or stops a table's CDC log as its definition changes
 // from old (nil if created) to nt.
 func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
-	if !nt.Params.CDC {
+	if nt.Params.CDC == cdcOff {
 		if old != nil {
 			next.endLog(old, logStopped, d.opts.Now())
 		}
 		nt.CDCLog, nt.CDCRetention, nt.CDCStart = 0, 0, cdcStart{}
 		return nil
+	}
+	if nt.Params.CDC == cdcOn {
+		return invalidf("cdc = true is not supported yet: use cdc = 'order', which gives the changes one order")
 	}
 	full := nt.Params.TransactionalMode == txnModeFull
 	if nt.CDCLog != 0 {
@@ -103,11 +123,11 @@ func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
 	}
 	switch {
 	case d.proxy == nil:
-		return invalidf("cdc = true needs a node of a cluster (-listen-address): a single node runs no Accord transactions")
+		return invalidf("cdc = 'order' needs a node of a cluster (-listen-address): a single node runs no Accord transactions")
 	case !full:
-		return invalidf("cdc = true needs transactional_mode 'full': only Accord gives the changes one order on every replica")
+		return invalidf("cdc = 'order' needs transactional_mode 'full': only Accord gives the changes one order on every replica")
 	case nt.IsCounter():
-		return invalidf("cdc = true is not supported on counter tables")
+		return invalidf("cdc = 'order' is not supported on counter tables")
 	}
 	nt.CDCLog = next.newStorageID()
 	nt.CDCRetention = max(1, int64(d.proxy.opts.CDCRetention/time.Second))
@@ -122,7 +142,7 @@ func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
 func cdcReplicationConflict(k *Keyspace) error {
 	for _, t := range k.Tables {
 		if t.CDCLog != 0 {
-			return invalidf("Table %s.%s has cdc enabled: set cdc = false, change the replication, repair the keyspace, set cdc = true again and restart its change streams from a new copy", k.Name, t.Name)
+			return invalidf("Table %s.%s has cdc enabled: set cdc = false, change the replication, repair the keyspace, set cdc = 'order' again and restart its change streams from a new copy", k.Name, t.Name)
 		}
 	}
 	return nil

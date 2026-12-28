@@ -64,7 +64,7 @@ type Table struct {
 	Params         TableParams
 	HasStatic      bool
 	// CDCLog identifies the table's change records in the commit log, while
-	// it captures its changes (cdc = true): a new id each time it starts to,
+	// it captures its changes (cdc = 'order'): a new id each time it starts to,
 	// and when the table is truncated. CDCRetention is how many seconds a
 	// change is kept (see cdc.go). CDCStart is where the log starts.
 	CDCLog       lsm.TableID
@@ -118,7 +118,8 @@ type TableParams struct {
 	SpeculativeRetry    string
 	AdditionalWrite     string
 	ReadRepair          string
-	CDC                 bool
+	// CDC is cdc: whether, and how, the table captures its changes.
+	CDC string
 	// TransactionalMode is transactional_mode: off, or full (conditional
 	// statements run as Accord transactions).
 	TransactionalMode string `json:",omitempty"`
@@ -590,7 +591,14 @@ func applyTableProperties(p *TableParams, props []cql.Property) error {
 			if err != nil {
 				return err
 			}
-			p.CDC = strings.EqualFold(s, "true")
+			switch s = strings.ToLower(s); s {
+			case "false":
+				p.CDC = cdcOff
+			case cdcOn, cdcOrder:
+				p.CDC = s
+			default:
+				return invalidf("Invalid cdc %q: true, false or 'order'", s)
+			}
 		case "compaction":
 			m, err := mapProperty(prop)
 			if err != nil {
