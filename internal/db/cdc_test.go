@@ -324,6 +324,10 @@ func TestCDCChanges(t *testing.T) {
 		{`UPDATE ks.t SET v = null WHERE p = 1 AND c = 6`, []string{`DELETE {p=1 c=6}: {p=1 c=6 v=31} -> {-}`}},
 		{`DELETE FROM ks.t WHERE p = 1`, []string{`DELETE STATIC {p=1}: {p=1 s=st} -> {-}`, `DELETE {p=1 c=1}: {p=1 c=1 v=11} -> {-}`, `DELETE {p=1 c=11}: {p=1 c=11 v=7} -> {-}`}},
 		{`INSERT INTO ks.t (p, c, v) VALUES (1, 1, 12)`, []string{`INSERT {p=1 c=1}: {-} -> {p=1 c=1 v=12}`}},
+		{`INSERT INTO ks.t (p, s) VALUES (1, 'a') IF NOT EXISTS`, []string{`INSERT STATIC {p=1}: {-} -> {p=1 s=a}`}},
+		{`INSERT INTO ks.t (p, s) VALUES (1, 'b') IF NOT EXISTS`, nil},
+		{`INSERT INTO ks.t (p, s) VALUES (1, 'c')`, []string{`UPDATE STATIC {p=1}: {p=1 s=a} -> {p=1 s=c}`}},
+		{`BEGIN TRANSACTION INSERT INTO ks.t (p, s) VALUES (1, 'd'); COMMIT TRANSACTION`, []string{`UPDATE STATIC {p=1}: {p=1 s=c} -> {p=1 s=d}`}},
 	} {
 		res := c.exec(rand.IntN(3), one, step.q)
 		if e, bad := res.(message.Error); bad {
