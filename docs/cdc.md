@@ -346,7 +346,11 @@ both or neither. The memtables and sstables never get them.
 A commit log segment is normally deleted, or reused, once its rows are
 flushed. One with changes is first hard-linked into `cdc_raw` in the data
 directory, and stays there until all its changes are older than their tables
-keep them (`-cdc-retention`, and an hour more).
+keep them (`-cdc-retention`, and an hour more), or until the disk needs the
+room. In that case the node first writes down, in `cdc_raw/floors`, the last
+change of each table that went (the log's floor): it answers a stream that is
+not past it with an error, after a restart too. A node that takes a range over
+takes the floor with the changes.
 
 Replicas write the same changes in different orders, and some twice, after a
 crash or when a range moves. A stream needs them in the order of their keys
@@ -433,9 +437,14 @@ and a node applies them again before it starts (docs/accord.md).
 - Disk: segments are kept whole, with the writes of every other table in them.
   A node that writes 10 MB/s to its commit log, a little of it to a table with
   `cdc`, keeps up to about 900 GB for a retention of 24 hours. The metric
-  `horus_cdc_commitlog_bytes` has what is kept now. There is no limit
-  by size (Cassandra has `cdc_total_space`): choose the retention to fit the
-  disk.
+  `horus_cdc_commitlog_bytes` has what is kept now. Choose the retention to fit
+  the disk: a node with little of it free (`-min-free-disk`, 10% by default)
+  deletes the oldest segments before their time, but none younger than 5
+  minutes (`horus_cdc_commitlog_dropped_bytes_total`). A stream that still
+  needs them reads another replica. If none has them, it ends with
+  `OUT_OF_RANGE`, as with a position older than the retention: it does not go
+  on without them. (Cassandra refuses writes to tables with `cdc` past
+  `cdc_total_space`.)
 - Resuming from an old position reads those segments again. Beginning at a time
   reads all that is kept once: changes are ordered by the metadata's epoch
   first, and a time does not tell it.

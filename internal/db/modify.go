@@ -411,6 +411,11 @@ type boundModification struct {
 
 // applyModifications applies statements' mutations in one atomic batch.
 func (d *DB) applyModifications(mods []boundModification, batchCtx *execCtx) error {
+	for _, bm := range mods {
+		if err := bm.m.checkRoomFor(bm.e); err != nil {
+			return err
+		}
+	}
 	if d.proxy != nil && slices.ContainsFunc(mods, func(bm boundModification) bool { return bm.m.t.accordManaged() }) {
 		if slices.ContainsFunc(mods, func(bm boundModification) bool { return !bm.m.t.accordManaged() }) {
 			return invalidf("A batch cannot mix tables with and without transactional_mode 'full'")

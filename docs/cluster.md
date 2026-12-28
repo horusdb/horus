@@ -302,6 +302,29 @@ come back. `-flags-file` reads further flags
 from a file, one per line (the command line overrides them), for an init
 container to set per-pod flags.
 
+## Disk space
+
+A node whose disk is full cannot flush, compact or even delete. So it looks
+every 2 seconds at how much of the data directory's disk is free
+(`internal/db/disk.go`), and keeps `-min-free-disk` percent of it (10 by
+default, at most 100 GiB; 0 turns this off):
+
+- with less than that free, it deletes the oldest changes kept for change
+  streams, before `-cdc-retention` ([docs/cdc.md](cdc.md#what-it-costs));
+- with less than half of that free, new writes are refused, with an
+  `Invalid` error, to every partition the node has a replica of. It gossips
+  that its disk is full, and the coordinators refuse them: a replica cannot,
+  as one that lacks what the others committed is wrong. `DELETE`, `TRUNCATE`,
+  `DROP` and reads go on. So do writes to partitions it has no replica of. It
+  refuses `import` and `commitlog/replay` itself. Writes are accepted again
+  with a fifth more free than where they stopped.
+
+`TRUNCATE` and `DROP` make room at once; what `DELETE` deletes goes with a
+compaction, after `gc_grace_seconds`. Repairs, and ranges a node takes over,
+are not refused, and still fill the disk. `/api/v1/nodes` has `diskFull`, and
+the metrics are `horus_disk_total_bytes`, `horus_disk_available_bytes` and
+`horus_disk_full`.
+
 ## Topology (admin endpoint)
 
 - **Streaming** (`internal/db/stream.go`) moves ranges as sstable files,

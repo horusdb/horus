@@ -59,6 +59,9 @@ type EndpointState struct {
 	// native port (Cassandra's RPC_READY): clients are told of a node
 	// that joined, or came back up, only once it does.
 	Serving bool `json:",omitempty"`
+	// DiskFull reports that the node's disk is nearly full: others refuse
+	// new writes to its data.
+	DiskFull bool `json:",omitempty"`
 	// AccordHostIDs reports that the node knows Accord nodes by host id
 	// (older versions knew them by address).
 	AccordHostIDs bool `json:",omitempty"`
@@ -572,7 +575,7 @@ func (g *Gossiper) alive(msg message) {
 	// state is applied first, and must not hide that it is a new life.
 	prevGen, prevInc := m.State.Generation, m.Incarnation
 	if msg.State != nil && msg.State.newer(&m.State) {
-		changed = msg.State.Epoch != m.State.Epoch || msg.State.Serving != m.State.Serving
+		changed = msg.State.Epoch != m.State.Epoch || msg.State.Serving != m.State.Serving || msg.State.DiskFull != m.State.DiskFull
 		if msg.State.Generation > m.State.Generation {
 			m.Incarnation = 0 // a new life
 		}

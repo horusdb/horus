@@ -55,13 +55,16 @@ func newCDCCluster(t *testing.T, n int, tweak func(*ClusterOptions)) *cdcCluster
 }
 
 // newCDCClusterOn is newCDCCluster with the nodes' file systems.
-func newCDCClusterOn(t *testing.T, n int, fs func() vfs.FS, tweak func(*ClusterOptions)) *cdcCluster {
+func newCDCClusterOn(t *testing.T, n int, fs func() vfs.FS, tweak func(*ClusterOptions), options ...func(*Options)) *cdcCluster {
 	c := &cdcCluster{testCluster: &testCluster{t: t}, conns: map[*DB]*cdcConn{}}
 	c.tweak = func(o *ClusterOptions) {
 		o.CDCHeartbeat = 500 * time.Millisecond
 		if tweak != nil {
 			tweak(o)
 		}
+	}
+	for _, f := range options {
+		c.options = f
 	}
 	for i := range n {
 		c.add()

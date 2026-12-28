@@ -563,6 +563,13 @@ func (tx *txnStmt) execute(e *execCtx) (message.Message, error) {
 	if err := tx.checkMasked(d, e.user); err != nil {
 		return nil, err
 	}
+	for _, mods := range tx.allMods() {
+		for _, m := range mods {
+			if err := m.checkRoomFor(e); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if d.proxy == nil {
 		txnLock.Lock()
 		defer txnLock.Unlock()

@@ -53,6 +53,9 @@ type Options struct {
 	// DynamicDataMasking enables column masks (MASKED WITH), as
 	// dynamic_data_masking_enabled does.
 	DynamicDataMasking bool
+	// MinFreeDisk is the percentage of the disk to keep free (disk.go), at
+	// most 100 GiB; 0: do not look at it.
+	MinFreeDisk float64
 	// Now overrides the clock (tests).
 	Now func() time.Time
 	// StreamHook, in tests, runs before each range a resumable streaming
@@ -68,7 +71,10 @@ type DB struct {
 	metrics *dbMetrics
 	dir     string
 	engine  *lsm.Engine
-	wo      *lsm.WriteOptions
+	disk    disk
+	// stopDisk stops watching it, without a cluster.
+	stopDisk func()
+	wo       *lsm.WriteOptions
 
 	// ddlMu serializes schema changes; tableMu is held shared by every
 	// statement touching storage and exclusively by DROP and TRUNCATE,
@@ -239,6 +245,17 @@ func Open(dir string, opts Options) (*DB, error) {
 			return nil, err
 		}
 	}
+	if d.proxy == nil {
+		stop, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			d.watchDisk(stop)
+		}()
+		d.stopDisk = sync.OnceFunc(func() {
+			close(stop)
+			<-done
+		})
+	}
 	return d, nil
 }
 
@@ -246,6 +263,9 @@ func Open(dir string, opts Options) (*DB, error) {
 func (d *DB) Close() error {
 	if d.proxy != nil {
 		d.proxy.stop()
+	}
+	if d.stopDisk != nil {
+		d.stopDisk()
 	}
 	d.tableMu.Lock()
 	defer d.tableMu.Unlock()

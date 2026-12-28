@@ -171,7 +171,8 @@ schema tables for these objects (`system_schema.indexes`, `functions`,
   throughput settings and `tablestats`/`tpstats`-style commands have no
   equivalent (metrics are in Prometheus format at `/metrics`).
 - `cassandra.yaml`: configuration is command-line flags
-- Guardrails
+- Guardrails, but for the disk's (`-min-free-disk`, see
+  [docs/cluster.md](docs/cluster.md#disk-space))
 - Audit logging and full query logging (`fqltool`)
 - Native transport rate limiting
 - Partition denylisting
