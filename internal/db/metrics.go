@@ -136,6 +136,10 @@ var (
 	writeAmp      = desc("write_amplification", "(flushed + compacted) / flushed bytes.")
 	hintsBytes    = desc("hints_bytes", "Hints stored on this node for nodes that missed writes.")
 	cdcBytes      = desc("cdc_commitlog_bytes", "Commit log segments kept for the changes in them (change data capture), with everything else they hold.")
+	cdcDroppedM   = desc("cdc_commitlog_dropped_bytes_total", "Commit log segments kept for the changes in them that were deleted before their time, to make room on the disk.")
+	diskTotal     = desc("disk_total_bytes", "The size of the disk the node's data is on.")
+	diskFree      = desc("disk_available_bytes", "What is free of it.")
+	diskIsFull    = desc("disk_full", "1 while new writes are refused for the disk is nearly full (-min-free-disk).")
 	nodes         = desc("cluster_nodes", "Nodes of the cluster by data center, status and liveness, as this node sees them.", "datacenter", "status", "up")
 	epoch         = desc("cluster_metadata_epoch", "The cluster metadata's epoch on this node.")
 	dropped       = desc("messages_dropped_total", "Internode requests dropped because they expired, by verb.", "verb")
@@ -174,6 +178,16 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 	}
 	em := d.engine.Metrics()
 	gauge(ch, cdcBytes, float64(d.engine.LogBytes()))
+	counter(ch, cdcDroppedM, float64(d.disk.cdcDropped.Load()))
+	if u := d.disk.usage.Load(); u != nil {
+		gauge(ch, diskTotal, float64(u.TotalBytes))
+		gauge(ch, diskFree, float64(u.AvailBytes))
+		var full float64
+		if d.disk.full.Load() {
+			full = 1
+		}
+		gauge(ch, diskIsFull, full)
+	}
 	counter(ch, flushes, float64(em.Flushes))
 	counter(ch, compactions, float64(em.Compactions))
 	counter(ch, anticompacted, float64(em.Anticompactions))

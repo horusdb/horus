@@ -109,6 +109,9 @@ func (d *DB) executeCAS(mods []boundModification, batchCtx *execCtx) (message.Me
 			return nil, invalidf("Batch with conditions cannot span multiple partitions")
 		}
 		pk = p
+		if err := bm.m.checkRoomFor(bm.e); err != nil {
+			return nil, err
+		}
 	}
 	t := mods[0].m.t
 	if k := d.schema.Load().Keyspaces[t.Keyspace]; d.proxy != nil && k != nil && !k.virtual {

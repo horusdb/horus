@@ -100,6 +100,8 @@ type ClusterOptions struct {
 // by timestamp, so the merge is reconciliation) and repair the replicas
 // that were behind.
 type proxy struct {
+	// fullMu orders findFullNodes.
+	fullMu sync.Mutex
 	// testRefuseMutations makes the node refuse MUTATION messages (tests).
 	testRefuseMutations atomic.Pointer[bool]
 	// testMutationDelay delays answering MUTATION messages (tests).
@@ -316,6 +318,7 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	// Nodes going up or down, or starting or stopping to serve clients.
 	d.initNodeEvents()
 	p.g.OnChange(d.refreshNodeStatus)
+	p.g.OnChange(p.findFullNodes)
 	p.g.OnLiveness(func(addr string, up bool) {
 		if up {
 			p.downSince.Delete(addr)
@@ -354,6 +357,12 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 			break
 		}
 	}
+	p.findFullNodes()
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		d.watchDisk(p.stopCh)
+	}()
 	if err := p.join(); err != nil {
 		p.stop()
 		return err

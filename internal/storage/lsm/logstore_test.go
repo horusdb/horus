@@ -373,3 +373,67 @@ func TestLogRepeated(t *testing.T) {
 	defer e.Close()
 	require.Equal(t, want, readLog(t, e, testLog, nil, nil))
 }
+
+// TestLogDropOldest checks that segments deleted to make room are the oldest
+// that may be, that rows not flushed are not lost with them, and that what
+// is missing is known, also after a restart.
+func TestLogDropOldest(t *testing.T) {
+	fs := vfs.NewMem()
+	e := openLogEngine(t, fs)
+	mustTable(t, e)
+	write := func(from, to int) {
+		for k := from; k < to; k++ {
+			b := NewBatch()
+			b.Put(1, []byte(fmt.Sprint("k", k)), cellRow(1, "v", false))
+			b.Log(testLog, logKey(k), logValue(k))
+			if k < 100 {
+				b.Log(otherLog, logKey(k), logValue(k))
+			}
+			require.NoError(t, e.Apply(b, nil))
+		}
+	}
+	any := func(TableID, []byte) bool { return true }
+	always := func() bool { return true }
+	write(0, 2000)
+	freed, err := e.DropOldestLogs(always, any)
+	require.NoError(t, err)
+	require.Zero(t, freed, "the commit log has them all")
+	require.Nil(t, e.LogFloor(testLog))
+
+	require.NoError(t, e.Flush())
+	write(2000, 2010) // to a segment of its own
+	e.logs.wg.Wait()
+	before, _ := keptSegments(t, fs)
+	require.Greater(t, before, 4)
+	left := 3
+	_, err = e.DropOldestLogs(func() bool { left--; return left >= 0 }, any)
+	require.NoError(t, err)
+	wals, indexes := keptSegments(t, fs)
+	require.Equal(t, before-3, wals)
+	require.Equal(t, wals, indexes)
+	check := func() {
+		t.Helper()
+		floor := int(binary.BigEndian.Uint64(e.LogFloor(testLog)))
+		require.Greater(t, floor, 99)
+		require.Equal(t, logKey(99), e.LogFloor(otherLog))
+		kept := readLog(t, e, testLog, nil, nil)
+		require.Equal(t, floor+1, kept[0])
+		require.Len(t, kept, 2010-floor-1)
+	}
+	check()
+	// Only those that may be.
+	limit := binary.BigEndian.Uint64(e.LogFloor(testLog)) + 1
+	freed, err = e.DropOldestLogs(always, func(_ TableID, last []byte) bool { return binary.BigEndian.Uint64(last) < limit })
+	require.NoError(t, err)
+	require.Zero(t, freed)
+	require.NoError(t, e.Close())
+	e = openLogEngine(t, fs)
+	check()
+	require.NoError(t, e.RaiseLogFloor(testLog, logKey(1)))
+	check()
+	require.NoError(t, e.RaiseLogFloor(testLog, logKey(5000)))
+	require.NoError(t, e.Close())
+	e = openLogEngine(t, fs)
+	require.Equal(t, logKey(5000), e.LogFloor(testLog))
+	require.NoError(t, e.Close())
+}

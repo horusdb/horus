@@ -147,7 +147,7 @@ func (c *ChangeStreamServer) Stream(req *changestream.StreamRequest, srv changes
 	if p == nil {
 		return status.Error(codes.FailedPrecondition, "change streams need a node of a cluster")
 	}
-	s := &cdcStream{p: p, srv: srv, avoid: map[string]time.Time{}, ranges: []tokens{{math.MinInt64, math.MaxInt64}}}
+	s := &cdcStream{p: p, srv: srv, avoid: map[string]time.Time{}, floors: map[nodeLog][]byte{}, ranges: []tokens{{math.MinInt64, math.MaxInt64}}}
 	var err error
 	if s.user, err = c.login(srv.Context()); err != nil {
 		return err
@@ -356,7 +356,22 @@ type cdcStream struct {
 	checked *Schema
 	// avoid holds until when nodes that failed are passed over.
 	avoid map[string]time.Time
+	// floors hold up to where nodes said that they deleted changes.
+	floors map[nodeLog][]byte
 }
+
+type nodeLog struct {
+	node string
+	log  lsm.TableID
+}
+
+// errCDCDropped is a node's failure with cdcDropped.
+type errCDCDropped struct {
+	log   lsm.TableID
+	floor []byte
+}
+
+func (e *errCDCDropped) Error() string { return "db: the node deleted changes to make room" }
 
 // streamTable is a table of a stream, and how far it is read (its pieces in
 // token order).
@@ -538,7 +553,14 @@ func (s *cdcStream) serve(parent context.Context) (time.Duration, error) {
 			if starting && (pc.copying || len(pc.cursor) > 0) {
 				continue
 			}
-			if n := s.pick(ring.Replicas(repl, pc.Hi)); n != "" {
+			all := ring.Replicas(repl, pc.Hi)
+			reps := slices.DeleteFunc(slices.Clone(all), func(n *cluster.Node) bool {
+				return cdcLost(pc.cursor, pc.since, s.floors[nodeLog{n.Addr, t.log}])
+			})
+			if len(reps) == 0 && len(all) > 0 {
+				return 0, t.tooOld()
+			}
+			if n := s.pick(reps); n != "" {
 				byNode[n] = append(byNode[n], cdcPieceRef{t, t.log, i})
 			} else {
 				unserved = true
@@ -620,6 +642,12 @@ func (s *cdcStream) serve(parent context.Context) (time.Duration, error) {
 				if errors.Is(r.err, errLogEnded) {
 					// Not the node's failure: this one learns of it too.
 					return 0, s.await(parent, r.node, r.epoch)
+				}
+				var dropped *errCDCDropped
+				if errors.As(r.err, &dropped) {
+					// Another node may have them: that one is asked next.
+					s.floors[nodeLog{r.node, dropped.log}] = dropped.floor
+					return time.Millisecond, nil
 				}
 				s.avoid[r.node] = time.Now().Add(cdcAvoid)
 				return 10 * time.Millisecond, nil
@@ -983,6 +1011,8 @@ func (r *cdcReader) ask(ctx context.Context, req *cdcRequest) *cdcReply {
 			return rep
 		case cdcEnded:
 			res.err = errLogEnded
+		case cdcDropped:
+			res.err = &errCDCDropped{rep.Log, rep.Floor}
 		case cdcGone, cdcTooOld:
 			res.err = errors.New("db: " + rep.Failure)
 			for _, t := range r.tables {

@@ -37,6 +37,8 @@ type NodeInfo struct {
 	Ordinal      int    `json:"ordinal,omitempty"`
 	CMS          bool   `json:"cms,omitempty"` // a member of the metadata service
 	Self         bool   `json:"self,omitempty"`
+	// DiskFull: it refuses new writes (-min-free-disk).
+	DiskFull bool `json:"diskFull,omitempty"`
 }
 
 // CMSInfo describes the cluster metadata service: its members, and the
@@ -64,15 +66,19 @@ func (d *DB) Nodes() []NodeInfo {
 	if p == nil {
 		return []NodeInfo{{HostID: d.local.HostID, Address: d.opts.Address.String(), NativeAddr: d.opts.Address.String(),
 			NativePort: d.opts.Port, DataCenter: d.opts.DataCenter, Rack: d.opts.Rack, Status: cluster.StatusNormal,
-			Up: true, Tokens: 1, Self: true}}
+			Up: true, Tokens: 1, Self: true, DiskFull: d.disk.full.Load()}}
 	}
 	s := d.schema.Load()
 	var out []NodeInfo
+	var full map[string]bool
+	if m := d.disk.fullNodes.Load(); m != nil {
+		full = *m
+	}
 	for _, n := range nodeList(s) {
 		out = append(out, NodeInfo{HostID: n.HostID, Address: n.Addr, InternalAddr: n.InternalAddr, NativeAddr: n.NativeAddr,
 			NativePort: n.NativePort, DataCenter: n.DataCenter, Rack: n.Rack, Status: n.Status,
 			Up: n.Addr == p.self || p.g.IsAlive(n.Addr), Tokens: len(n.Tokens), Ordinal: n.Ordinal,
-			CMS: slices.Contains(p.cmsMembers(), n.Addr), Self: n.HostID == d.local.HostID})
+			CMS: slices.Contains(p.cmsMembers(), n.Addr), Self: n.HostID == d.local.HostID, DiskFull: full[n.Addr]})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Address < out[j].Address })
 	return out
@@ -226,6 +232,9 @@ func (d *DB) Import(keyspace, table string, files []string) error {
 	if t.virtual != nil {
 		return fmt.Errorf("db: cannot import into virtual table %s.%s", keyspace, table)
 	}
+	if d.disk.full.Load() {
+		return errDiskFull("this node")
+	}
 	lt, err := d.engine.Table(t.Storage)
 	if err != nil {
 		return err
@@ -278,6 +287,9 @@ func (d *DB) Load(keyspace, table string, files []string, cl primitive.Consisten
 			}
 			if _, err := row.Decode(v); err != nil {
 				return fmt.Errorf("db: %s: %w", f, err)
+			}
+			if err := d.checkRoom(t.Storage, tokenOf(k)); err != nil {
+				return err
 			}
 			m.put(t.Storage, slices.Clone(k), v, tokenOf(k))
 			res.Entries++
@@ -359,6 +371,9 @@ type ReplayResult struct {
 // harmless.
 func (d *DB) Replay(req ReplayRequest) (ReplayResult, error) {
 	var res ReplayResult
+	if d.disk.full.Load() {
+		return res, errDiskFull("this node")
+	}
 	s := d.schema.Load()
 	to := map[lsm.TableID]lsm.TableID{}
 	for from, name := range req.Tables {

@@ -423,6 +423,9 @@ type cdcReply struct {
 	First int
 	// Next is where the next page starts, empty after the last.
 	Next []byte
+	// Floor is the node's of the table's log, if a page is asked for, or
+	// the request failed with cdcDropped.
+	Floor []byte
 }
 
 type cdcTableReply struct {
@@ -441,6 +444,9 @@ const (
 	cdcEnded = "ended"
 	// cdcTooOld: changes after a cursor may have expired.
 	cdcTooOld = "too old"
+	// cdcDropped: this node deleted changes after a cursor to make room on
+	// its disk; another may have them.
+	cdcDropped = "dropped"
 )
 
 func encodeGob(v any) ([]byte, error) {
@@ -631,6 +637,7 @@ func (p *proxy) cdcPoll(ctx context.Context, r *cdcRequest) (*cdcReply, error) {
 			} else if old {
 				return &cdcReply{Failure: cdcTooOld, Log: t.Log}, nil
 			}
+			before := slices.Clone(out.Cursors)
 			if left <= 0 {
 				continue
 			}
@@ -645,6 +652,10 @@ func (p *proxy) cdcPoll(ctx context.Context, r *cdcRequest) (*cdcReply, error) {
 				}
 			}
 			size, err := p.readLog(t, safe[i], out, left)
+			// (After it was read: segments may be deleted meanwhile.)
+			if rep := p.cdcDropped(t, before); rep != nil {
+				return rep, nil
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -694,6 +705,33 @@ func (p *proxy) cdcExpired(r *cdcTableRequest, cursors [][]byte) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// cdcDropped is the answer if changes above one of the cursors of the
+// request's segments may have been deleted here to make room; nil if not.
+func (p *proxy) cdcDropped(r *cdcTableRequest, cursors [][]byte) *cdcReply {
+	floor := p.d.engine.LogFloor(r.Log)
+	for i, c := range cursors {
+		if cdcLost(c, r.Segments[i].Since, floor) {
+			return &cdcReply{Failure: cdcDropped, Log: r.Log, Floor: floor}
+		}
+	}
+	return nil
+}
+
+// cdcLost reports whether changes above a cursor, and since a time, may be
+// among those up to floor.
+func cdcLost(cursor []byte, since int64, floor []byte) bool {
+	if len(cursor) == 0 || bytes.Compare(cursor, floor) >= 0 {
+		return false
+	}
+	if since == 0 {
+		return true
+	}
+	// (Some below the floor may be later than it, of an earlier epoch: by
+	// as much as the nodes' clocks differ.)
+	hlc, err := cdcPositionHLC(floor)
+	return err != nil || hlc+time.Minute.Microseconds() >= since
 }
 
 // readLog adds to rep the changes of each segment above its cursor and
@@ -819,6 +857,9 @@ func (p *proxy) cdcCopy(ctx context.Context, r *cdcRequest) (*cdcReply, error) {
 	} else if old {
 		return &cdcReply{Failure: cdcTooOld, Log: t.Log}, nil
 	}
+	if rep := p.cdcDropped(&t, cursors); rep != nil {
+		return rep, nil
+	}
 	d := p.d
 	lo, hi := appendToken(nil, seg.Range.Lo), []byte(nil)
 	if seg.Range.Hi != math.MaxInt64 {
@@ -934,6 +975,7 @@ func (p *proxy) cdcPage(r *cdcRequest) (*cdcReply, error) {
 		return true
 	})
 	rep.Tables = []cdcTableReply{{Records: records}}
+	rep.Floor = p.d.engine.LogFloor(r.Tables[0].Log) // (once read)
 	return rep, cmp.Or(err, bad)
 }
 
@@ -980,6 +1022,12 @@ func (p *proxy) copyCDCLog(ctx context.Context, from string, log lsm.TableID, ra
 			return nil
 		} else if rep.Failure != "" {
 			return errors.New("db: copying changes: " + rep.Failure)
+		}
+		if rep.Floor != nil {
+			// What it lacks this node lacks too.
+			if err := p.d.engine.RaiseLogFloor(log, rep.Floor); err != nil {
+				return err
+			}
 		}
 		var ws []write
 		for _, rec := range rep.Tables[0].Records {

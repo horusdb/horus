@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -29,7 +30,9 @@ import (
 // holds. One with log records is also hard-linked into the cdc_raw directory
 // when the engine moves on from it, as Cassandra does with cdc = true, and
 // stays there, with everything else written meanwhile, until DropLogs finds
-// all its records expired.
+// all its records expired, or DropOldestLogs deletes it to make room. The
+// latter leaves, for each log, the last key it deleted (LogFloor): what is
+// below it may be missing.
 //
 // A log's records are read in the order of their keys, which is not the
 // order they were written in: ReadLog merges the segments, each sorted in
@@ -40,6 +43,8 @@ import (
 
 const (
 	logDirName = "cdc_raw"
+	// logFloorsName is the file in it that holds the logs' floors.
+	logFloorsName = "floors"
 	// logBlockSize is how many bytes of sorted records an index entry
 	// covers.
 	logBlockSize = 64 << 10
@@ -95,6 +100,8 @@ type logStore struct {
 	currentMem *atomic.Int64
 	segs       []*logSegment // by number
 	clock      uint64
+	// floors are, by log, the last keys DropOldestLogs deleted.
+	floors map[TableID][]byte
 
 	closed atomic.Bool
 	wg     sync.WaitGroup // indexing
@@ -113,6 +120,11 @@ func openLogStore(fs vfs.FS, dir string) (*logStore, error) {
 	names, err := fs.List(dir)
 	if err != nil {
 		return nil, err
+	}
+	if slices.Contains(names, logFloorsName) {
+		if s.floors, err = s.readFloors(); err != nil {
+			return nil, err
+		}
 	}
 	for _, name := range names {
 		if kind, num, ok := parseFileName(name); ok && kind == "wal" {
@@ -562,17 +574,187 @@ func (e *Engine) DropLogs(expired func(log TableID, last []byte) bool) error {
 				return false
 			}
 		}
-		// The segment first: without it the index is garbage, which the
-		// next start removes.
-		if err := s.fs.Remove(s.path(walFileName(g.num))); err != nil {
+		if err := s.remove(g); err != nil {
 			errs = append(errs, err)
 			return false
 		}
-		_ = s.fs.Remove(s.path(logIndexName(g.num)))
-		g.dropped, g.records = true, nil
 		return true
 	})
 	return errors.Join(errs...)
+}
+
+// remove deletes a segment's files. mu is held.
+func (s *logStore) remove(g *logSegment) error {
+	// The segment first: without it the index is garbage, which the next
+	// start removes.
+	if err := s.fs.Remove(s.path(walFileName(g.num))); err != nil {
+		return err
+	}
+	_ = s.fs.Remove(s.path(logIndexName(g.num)))
+	g.dropped, g.records = true, nil
+	return nil
+}
+
+// DropOldestLogs deletes kept segments, the oldest first, for as long as more
+// returns true, but only those of which may returns true for every log they
+// hold records of, given the last key of each. It returns their size. The
+// logs' floors rise first, durably.
+func (e *Engine) DropOldestLogs(more func() bool, may func(log TableID, last []byte) bool) (freed int64, err error) {
+	// Deleting a segment whose rows are not flushed frees nothing: the
+	// commit log has it too.
+	live := map[uint64]bool{}
+	e.mu.Lock()
+	for _, w := range e.mu.walSegs {
+		live[w.num] = true
+	}
+	e.mu.Unlock()
+	s := e.logs
+	s.mu.Lock()
+	segs := slices.Clone(s.segs)
+	s.mu.Unlock()
+	for _, g := range segs {
+		x := g.index.Load()
+		if x == nil || live[g.num] {
+			continue
+		}
+		last := map[TableID][]byte{}
+		for id, blocks := range *x {
+			if k := blocks[len(blocks)-1].last; may(id, k) {
+				last[id] = k
+			}
+		}
+		if len(last) < len(*x) {
+			continue
+		}
+		if !more() {
+			break
+		}
+		if err := s.dropAt(g, last); err != nil {
+			return freed, err
+		}
+		freed += g.size
+	}
+	return freed, nil
+}
+
+// dropAt deletes a segment, given the last keys of its logs.
+func (s *logStore) dropAt(g *logSegment, last map[TableID][]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if g.dropped {
+		return nil
+	}
+	if err := s.raise(last); err != nil {
+		return err
+	}
+	if err := s.remove(g); err != nil {
+		return err
+	}
+	s.segs = slices.DeleteFunc(s.segs, func(o *logSegment) bool { return o == g })
+	return nil
+}
+
+// LogFloor returns the key up to which records of a log may be missing,
+// deleted to make room; nil if none are. To know that a read missed none,
+// look after it.
+func (e *Engine) LogFloor(log TableID) []byte {
+	e.logs.mu.Lock()
+	defer e.logs.mu.Unlock()
+	return e.logs.floors[log]
+}
+
+// RaiseLogFloor records, durably, that records of a log up to key may be
+// missing.
+func (e *Engine) RaiseLogFloor(log TableID, key []byte) error {
+	e.logs.mu.Lock()
+	defer e.logs.mu.Unlock()
+	return e.logs.raise(map[TableID][]byte{log: key})
+}
+
+// raise raises floors to keys, if they are lower. mu is held.
+func (s *logStore) raise(keys map[TableID][]byte) error {
+	floors := map[TableID][]byte{}
+	maps.Copy(floors, s.floors)
+	changed := false
+	for id, k := range keys {
+		if bytes.Compare(k, floors[id]) > 0 {
+			floors[id], changed = slices.Clone(k), true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if err := s.writeFloors(floors); err != nil {
+		return err
+	}
+	s.floors = floors
+	return nil
+}
+
+// The floors' file is, for each log, its id and its floor, then a CRC-32C of
+// all that. It is replaced whole.
+func (s *logStore) writeFloors(floors map[TableID][]byte) error {
+	var b []byte
+	for id, k := range floors {
+		b = binary.AppendUvarint(b, uint64(id))
+		b = append(binary.AppendUvarint(b, uint64(len(k))), k...)
+	}
+	b = binary.LittleEndian.AppendUint32(b, crc32.Checksum(b, crc32.MakeTable(crc32.Castagnoli)))
+	if err := s.fs.MkdirAll(s.dir, 0o755); err != nil {
+		return err
+	}
+	tmp := s.path(logFloorsName + ".tmp")
+	f, err := s.fs.Create(tmp, vfs.WriteCategoryUnspecified)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err := s.fs.Rename(tmp, s.path(logFloorsName)); err != nil {
+		return err
+	}
+	return syncDir(s.fs, s.dir)
+}
+
+func (s *logStore) readFloors() (map[TableID][]byte, error) {
+	f, err := s.fs.Open(s.path(logFloorsName))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	bad := fmt.Errorf("lsm: bad file %s", s.path(logFloorsName))
+	if len(b) < 4 {
+		return nil, bad
+	}
+	sum := binary.LittleEndian.Uint32(b[len(b)-4:])
+	b = b[:len(b)-4]
+	if crc32.Checksum(b, crc32.MakeTable(crc32.Castagnoli)) != sum {
+		return nil, bad
+	}
+	floors := map[TableID][]byte{}
+	for len(b) > 0 {
+		id, n := binary.Uvarint(b)
+		if n <= 0 {
+			return nil, bad
+		}
+		size, m := binary.Uvarint(b[n:])
+		if m <= 0 || uint64(len(b)-n-m) < size {
+			return nil, bad
+		}
+		b = b[n+m:]
+		floors[TableID(id)] = slices.Clone(b[:size])
+		b = b[size:]
+	}
+	return floors, nil
 }
 
 // LogBytes is the size of the commit log segments kept for their log
