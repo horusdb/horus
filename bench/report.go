@@ -133,6 +133,7 @@ func (r *report) markdown() string {
 - All write to disk before they acknowledge. The rows read are few enough to be in memory.
 - **Vitess**: one MySQL (Percona Server with MyRocks), without replicas. Its binlog always has the changes, so "without CDC" only means without a consumer. MySQL has no rows that expire: a job deletes them every second, %d at a time.
 - **Cassandra** has no stream: the consumer reads its commit log files. It does not decode them, but only looks for the inserts and updates. They do not have the old row, and nothing tells that a row expired. With more replicas, each has its own copy.
+- **Cassandra with transactions**: a test release. Its tables with CDC have transactional_mode = 'full', like Horus's, but its CDC does not have what transactions write, so there are no changes to receive (–). Without CDC its tables are ordinary ones.
 - **Horus**: without CDC it is an ordinary table. One with CDC also has transactions (transactional_mode = 'full'), which is most of what CDC costs. An update and a delete read the old row, and send it.
 </details>
 `, r.rounds, purgeBatch)

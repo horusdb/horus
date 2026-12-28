@@ -332,6 +332,9 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 			return r, err
 		}
 	}
+	if n := f.got[inserted].Load() + f.got[updated].Load(); n > 0 && !s.tells(inserted) {
+		return r, fmt.Errorf("%d changes arrived, though the system is said to have none", n)
+	}
 	return r, nil
 }
 
@@ -454,6 +457,11 @@ func steady(ctx context.Context, s system, r result, cfg config, f *follower, ro
 	if err != nil {
 		return fmt.Errorf("at a steady rate: %w", err)
 	}
+	r["write p50"], r["write p99"] = percentile(took(writes), .5), percentile(took(writes), .99)
+	log.Printf("  steady: a write takes %.1f ms (p99 %.1f)", r["write p50"], r["write p99"])
+	if !s.tells(inserted) {
+		return nil
+	}
 	all, err := waitFor(ctx, changeWait, func() bool {
 		return f.got[inserted].Load()+f.got[updated].Load()-before >= int64(len(writes))
 	})
@@ -464,9 +472,8 @@ func steady(ctx context.Context, s system, r result, cfg config, f *follower, ro
 		return errors.New("at a steady rate: changes are missing")
 	}
 	late := f.time(false)
-	r["write p50"], r["write p99"] = percentile(took(writes), .5), percentile(took(writes), .99)
 	r["late p50"], r["late p99"] = percentile(late, .5), percentile(late, .99)
-	log.Printf("  steady: a write takes %.1f ms (p99 %.1f), its change comes after %.1f ms (p99 %.1f)", r["write p50"], r["write p99"], r["late p50"], r["late p99"])
+	log.Printf("  its change comes after %.1f ms (p99 %.1f)", r["late p50"], r["late p99"])
 	return nil
 }
 
