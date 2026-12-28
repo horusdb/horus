@@ -725,7 +725,7 @@ func (p *proxy) expirePartition(t *Table, prefix []byte, notes []expiryNote, now
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) == 0 || turn < 0 || now-oldest < int64(turn)*expiryTurn {
+	if len(rows) == 0 || !t.unordered() && (turn < 0 || now-oldest < int64(turn)*expiryTurn) {
 		return over, nil
 	}
 	select {
@@ -734,6 +734,9 @@ func (p *proxy) expirePartition(t *Table, prefix []byte, notes []expiryNote, now
 	default:
 	}
 	// (The next pass finds the rows as it leaves them, or tries again.)
+	if t.unordered() {
+		return over, p.expireLocal(t, prefix, rows) // each replica has its own changes
+	}
 	u := &accordUpdate{Mode: expireMode, Rows: rows, NowSec: now}
 	_, _ = p.accordCoordinate(u, []accord.Key{accordKey(t.Storage, pk)}, accord.Write)
 	return over, nil

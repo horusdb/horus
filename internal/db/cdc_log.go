@@ -96,9 +96,11 @@ func cdcKeyToken(key []byte) (int64, error) {
 // did not exist. If unread, what was before is not known (images.unread).
 type cdcChange struct {
 	// epoch is the metadata's the change was made with (its columns').
-	epoch         int64
-	suffix        []byte
-	unread        bool
+	epoch  int64
+	suffix []byte
+	unread bool
+	// reread: the row is to be read when the change is sent (rereadRecord).
+	reread        bool
 	before, after *row.Row
 }
 
@@ -109,6 +111,7 @@ const (
 	cdcNoRow  = 0 // there was none
 	cdcUnread = 1 // not known
 	cdcKept   = 2 // the cells the change removed, and those after it that it kept
+	cdcReread = 3 // nor is the row after it
 )
 
 // encode records the row after the change whole, and of the row before it only
@@ -124,6 +127,8 @@ func (c *cdcChange) encode() []byte {
 		b = appendBytes(b, row.Append(nil, c.after))
 	}
 	switch {
+	case c.reread:
+		return append(b, cdcReread)
 	case c.unread:
 		return append(b, cdcUnread)
 	case c.before == nil:
@@ -161,6 +166,8 @@ func decodeCDCChange(b []byte) (*cdcChange, error) {
 	case cdcNoRow:
 	case cdcUnread:
 		c.unread = true
+	case cdcReread:
+		c.reread = true
 	case cdcKept:
 		kept := make([]byte, (len(after)+7)/8)
 		for i := range kept {

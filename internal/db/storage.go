@@ -61,10 +61,25 @@ func (l localStorage) source(t *Table, id lsm.TableID, _ primitive.ConsistencyLe
 // applyLocal applies writes to this node's engine in one batch.
 func (d *DB) applyLocal(writes []write) error { return d.applyLogged(writes, nil) }
 
-// applyLogged applies writes to this node's tables, and with them, in the
+// applyLogged applies writes to this node's tables, with the records of the
+// changes they make to those that have each replica record them
+// (cdc_unordered.go), and the change records it is given.
+func (d *DB) applyLogged(writes, records []write) error {
+	c, done, err := d.captureLocal(writes, false)
+	if err == nil {
+		err = d.applyBatch(append(slices.Clip(writes), c.rows...), append(slices.Clip(records), c.records...))
+	}
+	done()
+	if err == nil && len(c.records) > 0 {
+		d.proxy.cdc.appliedAll(c.keys)
+	}
+	return err
+}
+
+// applyBatch applies writes to this node's tables, and with them, in the
 // same commit log entry and nowhere else, change records (see cdc_log.go). It
 // notes when rows of tables that capture their changes expire (cdc_expiry.go).
-func (d *DB) applyLogged(writes, records []write) error {
+func (d *DB) applyBatch(writes, records []write) error {
 	if len(writes)+len(records) == 0 {
 		return nil
 	}

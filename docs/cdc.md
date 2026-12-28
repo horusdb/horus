@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Change data capture
 
-A table with `cdc = 'order'` has its changes recorded in the commit log, and any
+A table with `cdc = true` or `cdc = 'order'` has its changes recorded in the commit log, and any
 node streams them to clients as they happen: every row inserted, updated or deleted, as it
 was before and as it is after. One stream can have many tables, and begin with
 a copy of them.
@@ -20,6 +20,20 @@ a copy of them.
   order they were made.
 - **Nothing is skipped.** What was changed before a table was truncated or
   dropped is sent, then that it was, then what came after.
+
+The last three are of `cdc = 'order'`.
+
+| | `cdc = true` | `cdc = 'order'` |
+| --- | --- | --- |
+| `transactional_mode` | `off` (the default) | `full` |
+| A write costs | A plain write, and a read of the old row on each replica | A transaction |
+| Changes of a row | In the order one replica got the writes | In the order they were made, the same everywhere |
+| `before` | The row as that replica had it | The row before the change |
+| `BEGIN TRANSACTION`, `transactions: true` | No | Yes |
+| Another replica takes over a stream | Up to 3 hours of changes are sent again | Goes on where it was |
+
+What follows is of `cdc = 'order'`, unless it says otherwise.
+[`cdc = true`](#cdc--true) has a section of its own.
 
 The model is Vitess's VStream, which reads MySQL's binlog. Cassandra's CDC
 also keeps commit log segments (`cdc_raw`), but leaves reading them to the
@@ -293,9 +307,52 @@ whose rows have no clustering columns.
 A change can be larger than gRPC's default limit of 4 MiB for a message
 received: raise it, as `Consumer` does.
 
+## `cdc = true`
+
+```sql
+CREATE TABLE shop.clicks (id uuid PRIMARY KEY, page text) WITH cdc = true;
+```
+
+Its writes are plain ones, which replicas may get in different orders, late (as a hint,
+once they are back), or by a repair. Each replica records, in the same commit log
+entry as the write, what it changed in the rows it has: the row after it, and what
+was different before. A stream reads each token range from one replica
+(`internal/db/cdc_unordered.go`).
+
+**To keep a copy of the table, apply the changes in the order they come**, whatever
+their timestamps: the last one of a row is the row that the replica has. (The rule of
+`cdc = 'order'` that a change with a lower timestamp is ignored is wrong here.)
+
+- `timestamp` is when that replica got the write, by its clock, not the
+  `WRITETIME`.
+- A write that changes nothing on the replica is not sent: an update that comes after a
+  newer one of the same columns, or a write that comes again.
+- An `INSERT` of all the columns has `before` too, and is an `INSERT` or an `UPDATE`:
+  each replica looks at the old row, as the write may be older than that. (`WRITE`
+  is only sent for rows written while their range moved to the node.)
+- Of two writes of a row at once, `before` and what is between them may not be what another
+  replica had.
+- A write that failed at its consistency level may still be sent, as it may still be read.
+- What expires is recorded by each replica when it does there.
+
+**When the replica is gone.** The position names the node it is of (`node`). If
+that one does not answer for 30 seconds, the stream goes on with another replica, whose
+records are its own: one that the first had not got yet may be hours old there. So
+it goes back by as long as nodes keep hints (3 hours, or as long as changes are
+kept if that is less), and sends the changes since then again. A replica that a
+range was moved from is replaced at once, in the same way. A write that the first replica
+missed for longer than that, and that only a repair would have brought it, may be
+missed by the stream: repair a node that was down for more than 3 hours.
+
+**Repairs** write the rows that differ one by one to these tables, rather than add files,
+so that they are recorded. That is slower.
+
+A clock that is set back while a node restarts can hide its next changes from streams, until it is
+past where it was.
+
 ## Design
 
-### Why only `transactional_mode = 'full'`
+### Why `cdc = 'order'` needs `transactional_mode = 'full'`
 
 With `full`, every write is an Accord transaction: the replicas execute the
 same ones in the same order for each key, and hold the same rows when they do.
@@ -309,7 +366,7 @@ same ones in the same order for each key, and hold the same rows when they do.
   "the row before" could then be wrong. It could be supported, with care for
   that, but is not.
 
-`cdc = 'order'` is refused on both. (`cdc = true` is not supported yet.)
+`cdc = 'order'` is refused on both. `cdc = true` is for `off`, without that order.
 
 ### Capture
 
@@ -512,8 +569,9 @@ and a node applies them again before it starts (docs/accord.md).
   imported or restored from snapshots (that they expire is).
 - When the replication of a keyspace changes, the changes from before `cdc`
   was turned off in it are no longer read.
-- A statement or transaction may touch 10,000 rows or 16 MiB of a partition.
-- Repairs do not copy changes. A node whose data was lost or restored from a
+- A statement or transaction may touch 10,000 rows or 16 MiB of a partition (with
+  `cdc = 'order'`; with `true` each replica holds what a deletion removes in memory).
+- Repairs do not copy changes (with `cdc = true`, they make some). A node whose data was lost or restored from a
   snapshot must be replaced, not restarted.
 - A range without a quorum stops, and goes on when it has one.
 - Only on clusters, whose nodes all run the same version of it.
@@ -526,6 +584,8 @@ and a node applies them again before it starts (docs/accord.md).
 
 - `internal/accord/watermark_test.go`: no write below a watermark applies
   after it, with messages lost and nodes crashing.
+- `internal/db/cdc_unordered_test.go`: `cdc = true`, with clients that keep a copy
+  while nodes are killed, repaired and moving.
 - `internal/db/cdc_tables_test.go`: several tables in a stream, their columns,
   tables truncated and dropped under writes with nodes killed and moving.
 - `internal/db/cdc_select_test.go`: rows selected by `WHERE`, tables found by

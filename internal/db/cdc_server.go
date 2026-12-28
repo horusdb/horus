@@ -67,10 +67,13 @@ type cdcPiece struct {
 	// floor is the last change sent, or the cursor the range began at: the
 	// client may go on from anywhere between it and cursor just as well.
 	floor []byte
+	// node is the host id of the replica whose position cursor is, if the
+	// table's changes are recorded by each on its own (Table.unordered).
+	node string
 }
 
 func (a *cdcPiece) sameState(b *cdcPiece) bool {
-	return a.copying == b.copying && a.since == b.since && len(a.after) == 0 && len(b.after) == 0 && bytes.Equal(a.cursor, b.cursor)
+	return a.copying == b.copying && a.since == b.since && a.node == b.node && len(a.after) == 0 && len(b.after) == 0 && bytes.Equal(a.cursor, b.cursor)
 }
 
 // mergePieces joins neighbours at the same position.
@@ -147,7 +150,7 @@ func (c *ChangeStreamServer) Stream(req *changestream.StreamRequest, srv changes
 	if p == nil {
 		return status.Error(codes.FailedPrecondition, "change streams need a node of a cluster")
 	}
-	s := &cdcStream{p: p, srv: srv, avoid: map[string]time.Time{}, floors: map[nodeLog][]byte{}, ranges: []tokens{{math.MinInt64, math.MaxInt64}}}
+	s := &cdcStream{p: p, srv: srv, avoid: map[string]time.Time{}, lost: map[string]time.Time{}, floors: map[nodeLog][]byte{}, ranges: []tokens{{math.MinInt64, math.MaxInt64}}}
 	var err error
 	if s.user, err = c.login(srv.Context()); err != nil {
 		return err
@@ -229,7 +232,7 @@ func (s *cdcStream) open(t *streamTable, tok *cdcToken, sc *Schema, clip bool) e
 			return err
 		}
 		if def.CDCLog == 0 {
-			return status.Errorf(codes.FailedPrecondition, "table %s does not capture its changes: set cdc = 'order'", tableName(t.keyspace, t.name))
+			return status.Errorf(codes.FailedPrecondition, "table %s does not capture its changes: set cdc = true or cdc = 'order'", tableName(t.keyspace, t.name))
 		}
 		if err := t.check(def, nil); err != nil {
 			return err
@@ -295,7 +298,7 @@ func (s *cdcStream) beginAt(t *streamTable, sc *Schema) (columns []string, err e
 	def := sc.logAt(t.keyspace, t.name, hlc)
 	if def == nil {
 		if last.CDCLog == 0 {
-			return nil, status.Errorf(codes.FailedPrecondition, "table %s does not capture its changes: set cdc = 'order'", tableName(t.keyspace, t.name))
+			return nil, status.Errorf(codes.FailedPrecondition, "table %s does not capture its changes: set cdc = true or cdc = 'order'", tableName(t.keyspace, t.name))
 		}
 		return nil, t.tooOld()
 	}
@@ -356,6 +359,9 @@ type cdcStream struct {
 	checked *Schema
 	// avoid holds until when nodes that failed are passed over.
 	avoid map[string]time.Time
+	// lost is since when replicas (by host id) do not answer that ranges are to
+	// be read from (pickLocal).
+	lost map[string]time.Time
 	// floors hold up to where nodes said that they deleted changes.
 	floors map[nodeLog][]byte
 }
@@ -560,7 +566,14 @@ func (s *cdcStream) serve(parent context.Context) (time.Duration, error) {
 			if len(reps) == 0 && len(all) > 0 {
 				return 0, t.tooOld()
 			}
-			if n := s.pick(reps); n != "" {
+			def := sc.byCDC[t.log]
+			n := ""
+			if def.unordered() {
+				n = s.pickLocal(pc, def.CDCRetention, reps)
+			} else {
+				n = s.pick(reps)
+			}
+			if n != "" {
 				byNode[n] = append(byNode[n], cdcPieceRef{t, t.log, i})
 			} else {
 				unserved = true
@@ -651,6 +664,9 @@ func (s *cdcStream) serve(parent context.Context) (time.Duration, error) {
 				}
 				s.avoid[r.node] = time.Now().Add(cdcAvoid)
 				return 10 * time.Millisecond, nil
+			}
+			if n := nodeAt(ring, r.node); n != nil {
+				delete(s.lost, n.HostID)
 			}
 			finished, err := s.send(parent, r)
 			if err != nil {
@@ -761,6 +777,16 @@ func (s *cdcStream) next(t *streamTable, sc *Schema) {
 	}
 }
 
+// nodeAt is the ring's node of an address.
+func nodeAt(ring *cluster.Ring, addr string) *cluster.Node {
+	for _, n := range ring.Nodes() {
+		if n.Addr == addr {
+			return n
+		}
+	}
+	return nil
+}
+
 // sameRing reports whether two rings have the same tokens and owners (a new
 // one is made at every change of the metadata).
 func sameRing(a, b *cluster.Ring) bool {
@@ -830,6 +856,9 @@ func (s *cdcStream) check() error {
 		}
 		if err := t.checkWhere(s.p.d, sc, def); err != nil {
 			return err
+		}
+		if s.transactions && def.unordered() {
+			return status.Errorf(codes.InvalidArgument, "table %s has cdc = true, whose changes have no order: transactions needs cdc = 'order'", tableName(t.keyspace, t.name))
 		}
 	}
 	return nil

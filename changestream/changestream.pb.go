@@ -705,6 +705,8 @@ type Change struct {
 	// cells' WRITETIME. Of a copied row, the newest of its cells'.
 	// With the table and the primary key, it identifies the change, also only until
 	// then: it is the same every time the change is sent, by any node.
+	// With cdc = true, it is when the replica that is read got the write, by its
+	// clock: apply such changes in the order they come, whatever it is.
 	Timestamp     int64 `protobuf:"varint,4,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1091,7 +1093,10 @@ type Position_Range struct {
 	// Empty: none yet.
 	Copied string `protobuf:"bytes,5,opt,name=copied,proto3" json:"copied,omitempty"`
 	// Set while the changes since a time a client chose are looked for.
-	Since         int64 `protobuf:"varint,6,opt,name=since,proto3" json:"since,omitempty"`
+	Since int64 `protobuf:"varint,6,opt,name=since,proto3" json:"since,omitempty"`
+	// Of a table with cdc = true: the node whose changes are read, and whose
+	// clock timestamp is of.
+	Node          string `protobuf:"bytes,7,opt,name=node,proto3" json:"node,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1168,6 +1173,13 @@ func (x *Position_Range) GetSince() int64 {
 	return 0
 }
 
+func (x *Position_Range) GetNode() string {
+	if x != nil {
+		return x.Node
+	}
+	return ""
+}
+
 type UserType_Field struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
@@ -1237,7 +1249,7 @@ const file_changestream_proto_rawDesc = "" +
 	"\n" +
 	"TokenRange\x12\x14\n" +
 	"\x05first\x18\x01 \x01(\x12R\x05first\x12\x12\n" +
-	"\x04last\x18\x02 \x01(\x12R\x04last\"\xb4\x04\n" +
+	"\x04last\x18\x02 \x01(\x12R\x04last\"\xc8\x04\n" +
 	"\bPosition\x12:\n" +
 	"\x05parts\x18\x01 \x03(\v2$.horus.changestream.v1.Position.PartR\x05parts\x12\x1f\n" +
 	"\vmatch_epoch\x18\x02 \x01(\x03R\n" +
@@ -1250,14 +1262,15 @@ const file_changestream_proto_rawDesc = "" +
 	"\x05table\x18\x02 \x01(\tR\x05table\x12\x10\n" +
 	"\x03log\x18\x03 \x01(\x04R\x03log\x12\x18\n" +
 	"\acolumns\x18\x04 \x03(\tR\acolumns\x12\x1b\n" +
-	"\tend_epoch\x18\x05 \x01(\x03R\bendEpoch\x1a\xbe\x01\n" +
+	"\tend_epoch\x18\x05 \x01(\x03R\bendEpoch\x1a\xd2\x01\n" +
 	"\x05Range\x129\n" +
 	"\x06tokens\x18\x01 \x01(\v2!.horus.changestream.v1.TokenRangeR\x06tokens\x12\x1c\n" +
 	"\ttimestamp\x18\x02 \x01(\x03R\ttimestamp\x12\x14\n" +
 	"\x05epoch\x18\x03 \x01(\x03R\x05epoch\x12\x18\n" +
 	"\acopying\x18\x04 \x01(\bR\acopying\x12\x16\n" +
 	"\x06copied\x18\x05 \x01(\tR\x06copied\x12\x14\n" +
-	"\x05since\x18\x06 \x01(\x03R\x05since\"\xad\x01\n" +
+	"\x05since\x18\x06 \x01(\x03R\x05since\x12\x12\n" +
+	"\x04node\x18\a \x01(\tR\x04node\"\xad\x01\n" +
 	"\x0eStreamResponse\x12;\n" +
 	"\x06tables\x18\x01 \x03(\v2#.horus.changestream.v1.TableChangesR\x06tables\x12;\n" +
 	"\bposition\x18\x02 \x01(\v2\x1f.horus.changestream.v1.PositionR\bposition\x12!\n" +
