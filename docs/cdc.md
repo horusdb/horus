@@ -137,6 +137,19 @@ an `UPDATE`, an `INSERT` that leaves columns out, a deletion of a range or of
 a whole partition with clustering columns, a condition (`IF`), and
 `BEGIN TRANSACTION`.
 
+Values that expire (`USING TTL`, `default_time_to_live`) are changes like any
+other, sent some seconds after:
+
+| What expires | `operation` | `before` | `after` |
+| --- | --- | --- | --- |
+| some of the row's columns | `UPDATE` | the row with them | the row without |
+| the last of the row | `DELETE` | the row as it was | empty |
+
+A value written again, or deleted, before it expires is not sent as expired. A
+write to the row after a value expired, and before that is sent, tells both: the
+value is in its `before`, not in its `after`. (So an `INSERT ... IF NOT EXISTS`
+that found no row may be sent as an `UPDATE`.)
+
 Rows are JSON, with the values as `SELECT JSON` writes them, but exact: `NaN`
 and the infinities are strings. Columns that are null are left out. Read numbers with all
 their digits: a `bigint` or `decimal` may not fit in a double. The definition
@@ -325,6 +338,29 @@ new definition (`cdcSuperseded`). So is a statement whose table was truncated
 before its transaction was made (`pin`). So a log has every change from the epoch of
 the metadata that started it to the one that ended it, and no other.
 
+### Rows that expire
+
+No statement deletes a value that expires, so the nodes record it
+(`internal/db/cdc_expiry.go`):
+
+- Each replica keeps notes: for each row with values that expire, when they do.
+  A note is written with the row, in the same commit log entry. Rows that come
+  as files, when a node joins or by a repair, and those from before `cdc` was
+  turned on, are read once to note theirs.
+- A note that is due is looked up in the replica's own data. If nothing there
+  expired without a record (it was written again, deleted, or recorded), the
+  note is deleted. Otherwise the first replica of the partition that is up runs
+  a transaction; the next one does if that has not happened 5 minutes later.
+- The transaction reads the rows, writes tombstones for the cells that expired
+  and records the change, like any other. Rows of a partition that expire
+  together share one. A second one finds the tombstones, and does nothing.
+
+So a cell without a tombstone is one whose end was not recorded, and `before`
+has it, whatever the clock says. For that, compactions keep the values that
+expired until they are recorded, after `gc_grace_seconds` too. The metric
+`horus_cdc_expiry_lag_seconds` tells how long ago the oldest of them expired: 1
+or 2 seconds normally, and more while a range has no quorum.
+
 ### When a log ends
 
 `TRUNCATE`, `DROP` and `cdc = false` end a table's log. Its rows are freed
@@ -434,6 +470,12 @@ and a node applies them again before it starts (docs/accord.md).
   all the columns and a `DELETE` by primary key do not.
 - Each changed row is in the commit log as it is after the change, with the
   values it had before of what changed, besides the write itself.
+- A value with a TTL costs a note on each replica, about the size of the row's
+  key, and a transaction when it expires (one for all the rows of a partition
+  that expire in the same second). That one costs about as much as an `UPDATE`,
+  and its tombstones stay for `gc_grace_seconds`. Without a TTL there is none of
+  it. A node runs up to 32 of these at a time: if more expires than the cluster
+  can write, it is sent later.
 - Disk: segments are kept whole, with the writes of every other table in them.
   A node that writes 10 MB/s to its commit log, a little of it to a table with
   `cdc`, keeps up to about 900 GB for a retention of 24 hours. The metric
@@ -467,9 +509,9 @@ and a node applies them again before it starts (docs/accord.md).
 
 - Changes are ordered for each row only, and a transaction may come in parts,
   unless the stream asks for `transactions`.
-- Not captured: rows that expire by their TTL, the rows a `TRUNCATE` or `DROP`
-  removes (there is one event for them all), and rows imported or restored
-  from snapshots.
+- Not captured: the rows a `TRUNCATE` or `DROP` removes (there is one event for
+  them all, also for values that had expired and were not sent yet), and rows
+  imported or restored from snapshots (that they expire is).
 - When the replication of a keyspace changes, the changes from before `cdc`
   was turned off in it are no longer read.
 - A statement or transaction may touch 10,000 rows or 16 MiB of a partition.
@@ -492,15 +534,19 @@ and a node applies them again before it starts (docs/accord.md).
   their names, and whole transactions with nodes killed and clients resumed.
 - `internal/db/cdc_unread_test.go`: the writes that do not read the rows they
   replace, and what a record keeps of the row before.
+- `internal/db/cdc_expiry_test.go`: values that expire, those written again
+  before that is recorded, those from before `cdc`, kept through compactions and
+  restarts, and recorded with nodes down and joining.
 - `internal/db/cdc_test.go`: what each statement records, copies under
   writes, nodes killed, losing power, joining, leaving and replaced; streams
   resumed at the same positions, and replicas' changes compared.
 - `internal/storage/lsm/logstore_test.go`: the records of the commit log are
   read in order and once, across segments, restarts, crashes and lost indexes.
 - `cmd/cdc-kill-test` does it with real processes: it writes to several
-  tables, truncates and drops one, kills nodes
+  tables, some of it to expire, truncates and drops one, kills nodes
   with SIGKILL, crashes the consumers, and checks that every acknowledged
-  write has its change, that repeats are the same, and
+  write has its change, that repeats are the same, that the row before a change
+  is what the last one left, and
   that every node sends the same changes again.
 
 ```bash

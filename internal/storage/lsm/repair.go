@@ -97,7 +97,8 @@ func (t *Table) merkleTree(it *Iterator, r TokenRange, depth int, purge bool, pa
 	m := &MerkleTree{Range: r, Depth: depth, Leaves: make([]Hash, n)}
 	purger, _ := t.e.merger.(Purger)
 	nowSec := t.e.opts.Now().Unix()
-	gcBefore := t.o().gcBefore(nowSec)
+	// (Whatever KeepExpired says: it differs between replicas.)
+	gcBefore := nowSec - max(t.o().GCGraceSeconds, 0)
 	if !purge {
 		gcBefore = math.MinInt64
 	}

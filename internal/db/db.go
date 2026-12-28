@@ -72,6 +72,7 @@ type DB struct {
 	dir     string
 	engine  *lsm.Engine
 	disk    disk
+	expiry  *cdcExpiry
 	// stopDisk stops watching it, without a cluster.
 	stopDisk func()
 	wo       *lsm.WriteOptions
@@ -185,6 +186,7 @@ func Open(dir string, opts Options) (*DB, error) {
 		opts.Port = 9042
 	}
 	d := &DB{opts: opts, fs: opts.FS, dir: dir, wo: lsm.NoSync, streamHook: opts.StreamHook}
+	d.expiry = newCDCExpiry(d)
 	d.metrics = newMetrics(d)
 	d.store = localStorage{d}
 	if opts.SyncWrites {
@@ -276,6 +278,10 @@ func (d *DB) Close() error {
 func (d *DB) Engine() *lsm.Engine { return d.engine }
 
 func (d *DB) engineTableOptions(id lsm.TableID) lsm.TableOptions {
+	if id >= expiryTables {
+		// (Notes are soon deleted, and never come back.)
+		return lsm.TableOptions{GCGraceSeconds: -1, TombstoneCompactionInterval: 10 * time.Minute}
+	}
 	for _, s := range []*Schema{d.installing.Load(), d.schema.Load()} {
 		if s == nil {
 			continue
@@ -286,6 +292,9 @@ func (d *DB) engineTableOptions(id lsm.TableID) lsm.TableOptions {
 				o.Compression, _ = compressionOption(t.Params.Compression)
 				if len(t.Clustering) > 0 {
 					o.RowFilter = newDeletionFilter
+				}
+				if d.opts.Cluster != nil {
+					o.KeepExpired = func() int64 { return d.expiry.keptFrom(id) }
 				}
 				return o
 			}

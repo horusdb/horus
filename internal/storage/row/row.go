@@ -775,6 +775,18 @@ func statsOf(r *Row, ldt func(int64)) Stats {
 	return s
 }
 
+// Expiries calls fn with the time each expiring cell of row v expires.
+func Expiries(v []byte, fn func(expiry int64)) error {
+	d := newDecoder(v)
+	var c Cell
+	for d.next(&c) {
+		if c.IsExpiring() {
+			fn(c.LocalDeletionTime)
+		}
+	}
+	return d.err
+}
+
 // DropExpiredValues drops the values of the cells of row v that are expired
 // at nowSec (see Cell.ValueDropped), as a replica does to a row it returns
 // for a read, so that replicas that compacted it and replicas that did not
