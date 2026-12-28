@@ -309,8 +309,9 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 		}
 	}
 	// Each kind of statement, on both kinds of tables, so that what compiles as
-	// it runs has.
-	for _, table := range []string{warmPlainTable, warmTable} {
+	// it runs has. The ordinary one is last, as it is measured first: Horus is
+	// slower for some seconds after many transactions.
+	for _, table := range []string{warmTable, warmPlainTable} {
 		if _, _, err := flood(ctx, cfg, cfg.warm/2, func(i int64) (bool, error) {
 			id := i / 4
 			switch i % 4 {
@@ -331,12 +332,15 @@ func measure(ctx context.Context, s system, cfg config) (r result, err error) {
 		}); err != nil {
 			return r, fmt.Errorf("warming up: %w", err)
 		}
-	}
-	// (Rows that nothing removes: what is there does not matter.)
-	if _, _, err := flood(ctx, cfg, cfg.warm/4, func(int64) (bool, error) {
-		return true, s.transaction(ctx, warmTable, someRows(10000), note(time.Now()))
-	}); err != nil {
-		return r, fmt.Errorf("warming up: transactions: %w", err)
+		if table != warmTable {
+			continue
+		}
+		// (Rows that nothing removes: what is there does not matter.)
+		if _, _, err := flood(ctx, cfg, cfg.warm/4, func(int64) (bool, error) {
+			return true, s.transaction(ctx, warmTable, someRows(10000), note(time.Now()))
+		}); err != nil {
+			return r, fmt.Errorf("warming up: transactions: %w", err)
+		}
 	}
 	if err := plain(ctx, s, r, cfg); err != nil {
 		return r, err

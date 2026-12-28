@@ -53,7 +53,7 @@ func main() {
 	out := flag.String("out", "", "Where to write the results (Markdown); empty: to standard output")
 	flag.IntVar(&cfg.writers, "writers", 32, "Concurrent writers at full speed")
 	flag.DurationVar(&cfg.phase, "phase", 6*time.Second, "How long each kind of write is measured at full speed")
-	flag.DurationVar(&cfg.warm, "warm", 10*time.Second, "How long to warm up before measuring; Cassandra has 18 times as long, as Java compiles it meanwhile")
+	flag.DurationVar(&cfg.warm, "warm", 20*time.Second, "How long to warm up before measuring; Cassandra has 9 times as long, as Java compiles it meanwhile")
 	flag.IntVar(&cfg.rate, "rate", 200, "Writes per second at a steady rate")
 	flag.DurationVar(&cfg.steady, "steady", 15*time.Second, "How long to write at a steady rate")
 	flag.IntVar(&cfg.load, "load", 100000, "Rows inserted to measure what they take on the disk, and a 20th of them with CDC (0: do not measure it)")
@@ -93,7 +93,7 @@ func main() {
 		log.Print(t.name)
 		cfg := cfg
 		if t.java {
-			cfg.warm *= 18
+			cfg.warm *= 9
 		}
 		r, err := measure(ctx, t.make(), cfg)
 		if ctx.Err() != nil {
