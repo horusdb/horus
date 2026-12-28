@@ -1,3 +1,6 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
 // Package manage is a node's management API (Cassandra's Management API
 // for Apache Cassandra, and the nodetool commands an operator needs), over
 // HTTP with JSON bodies:

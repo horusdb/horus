@@ -1,3 +1,6 @@
+# Copyright 2026 horusdb
+# SPDX-License-Identifier: Apache-2.0
+
 # horus server image: the horus binary on a minimal base.
 FROM golang:1.27 AS build
 WORKDIR /src

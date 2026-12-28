@@ -1,3 +1,6 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
 // Package accord implements the Accord transaction protocol (CEP-15), after
 // Apache Cassandra's accord library (cassandra-accord: accord.primitives,
 // accord.local, accord.messages, accord.coordinate) and its integration in

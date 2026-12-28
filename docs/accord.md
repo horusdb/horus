@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 horusdb
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Accord
 
 `internal/accord` implements the Accord protocol (CEP-15), following the

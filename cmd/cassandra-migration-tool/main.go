@@ -1,3 +1,6 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
 // cassandra-migration-tool copies keyspaces from one cluster to another, such as from Apache Cassandra to
 // horus: the tables, as the source's system_schema has them, then every row, each cell with its write
 // timestamp and the TTL it has left, so last-write-wins and expiry go on as before. The elements of a set keep their

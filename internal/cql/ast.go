@@ -1,3 +1,6 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
 // Package cql parses CQL statements into raw (unprepared) statements, as
 // Cassandra's Parser.g does into CQLStatement.Raw. Statements are later
 // prepared against the schema by the execution layer.

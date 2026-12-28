@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 horusdb
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Clusters
 
 Nodes form a cluster as Cassandra nodes do, with the same consistency

@@ -1,3 +1,6 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
 package lsm
 
 // Benchmarks comparing the engine with Pebble (pinned in go.mod) on the same

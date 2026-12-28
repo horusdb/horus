@@ -1,3 +1,6 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
 // Command cdc-kill-test checks change streams (docs/cdc.md) against a real
 // cluster that keeps failing: it starts nodes on this machine, writes to
 // tables, kills nodes (SIGKILL) and starts them again, truncates a table or

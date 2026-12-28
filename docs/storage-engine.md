@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 horusdb
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Storage engine design (`internal/storage/lsm`)
 
 This document describes horus's own LSM storage engine.

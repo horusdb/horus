@@ -1,3 +1,6 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
 package accord
 
 // st returns the command store of a key (tests reach into one store).

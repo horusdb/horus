@@ -1,3 +1,6 @@
+// Copyright 2026 horusdb
+// SPDX-License-Identifier: Apache-2.0
+
 // Package types is the CQL type system: type names, the native protocol
 // serialization of values, conversion of CQL literals, and an order-preserving
 // byte encoding of values used in storage keys. It follows Cassandra's

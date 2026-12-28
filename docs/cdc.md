@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 horusdb
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Change data capture
 
 A table with `cdc = true` has its changes recorded in the commit log, and any
