@@ -2,8 +2,10 @@ package accord
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -177,4 +179,48 @@ func TestRefusedByStores(t *testing.T) {
 	require.Equal(t, stale, r.Outcome)
 	require.True(t, r.Refused)
 	require.Equal(t, last, r.ExecuteAt.HLC)
+}
+
+// TestRefusedThenForgotten: one replica refuses a transaction, so its
+// coordinator recovers it, which invalidates it. The sync point that it was
+// refused for has then applied everywhere, and the replicas have forgotten the
+// transaction before the coordinator could ask them what became of it: it is
+// made again, as the recovery knew. (That ended in a timeout, at once.)
+func TestRefusedThenForgotten(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	all, key := Range{Lo: math.MinInt64, Hi: math.MaxInt64}, c.keys[:1]
+	for range 20 {
+		at := Timestamp{Epoch: 1, HLC: time.Now().Add(20 * time.Millisecond).UnixMicro(), Node: "n2"}
+		for _, s := range c.node(2).s.all {
+			s.mu.Lock()
+			s.barriers.add(all, at)
+			s.mu.Unlock()
+		}
+		forget := sync.OnceFunc(func() {
+			for i := range c.ids {
+				for _, s := range c.node(i).s.all {
+					s.mu.Lock()
+					s.barriers.add(all, at)
+					s.redundant = addBound(s.redundant, all, at)
+					s.forgetLocked() // invalidates it, if that is not known here yet
+					s.forgetLocked()
+					s.mu.Unlock()
+				}
+			}
+		})
+		c.net.mu.Lock()
+		c.net.observe = func(_, _ NodeID, payload []byte) {
+			var env envelope
+			var r commitReq
+			if json.Unmarshal(payload, &env) == nil && env.T == mCommit && json.Unmarshal(env.B, &r) == nil && r.Invalidate {
+				go forget()
+			}
+		}
+		c.net.mu.Unlock()
+		_, err := c.node(0).Coordinate(ctx, &Txn{Kind: Write, Keys: key, Update: []byte(`{}`)})
+		require.NoError(t, err)
+	}
+	require.Positive(t, c.node(0).metrics.stale.Load())
 }
