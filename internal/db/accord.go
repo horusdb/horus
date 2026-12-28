@@ -770,8 +770,7 @@ func (a accordAgent) ExecuteAtReplica(txn *accord.Txn, executeAt accord.Timestam
 	if err != nil || changed {
 		return nil, nil, false, err
 	}
-	// Capturing the changes takes the rows before them, which it reads.
-	if slices.ContainsFunc(txn.Keys, func(k accord.Key) bool { return capturing(sc, txn, k) != nil }) || a.d.cdcSuperseded(sc, txn, executeAt.Epoch) {
+	if a.d.cdcSuperseded(sc, txn, executeAt.Epoch) {
 		return nil, nil, false, nil
 	}
 	// Not one each replica would compute differently (as prepared here: the
@@ -1016,10 +1015,7 @@ func (p *proxy) accordCoordinate(u *accordUpdate, keys []accord.Key, kind accord
 		if err != nil {
 			return nil, err
 		}
-		if slices.ContainsFunc(keys, func(k accord.Key) bool { return cdcTableOf(sc, k) != nil }) {
-			u.blind = false // capturing its changes reads
-		}
-		out, err := p.accordCoordinateOnce(u, keys, kind)
+		out, err := p.accordCoordinateOnce(sc, u, keys, kind)
 		changed := bytes.Equal(out, accordCDCChanged)
 		if (changed || errors.Is(err, errAccordSchemaChanged)) && p.d.replaced(keys) {
 			return nil, errTableReplaced
@@ -1031,7 +1027,7 @@ func (p *proxy) accordCoordinate(u *accordUpdate, keys []accord.Key, kind accord
 	}
 }
 
-func (p *proxy) accordCoordinateOnce(u *accordUpdate, keys []accord.Key, kind accord.Kind) ([]byte, error) {
+func (p *proxy) accordCoordinateOnce(sc *Schema, u *accordUpdate, keys []accord.Key, kind accord.Kind) ([]byte, error) {
 	b, err := json.Marshal(u)
 	if err != nil {
 		return nil, err
@@ -1039,8 +1035,17 @@ func (p *proxy) accordCoordinateOnce(u *accordUpdate, keys []accord.Key, kind ac
 	ctx, cancel := context.WithTimeout(context.Background(), 3*p.opts.WriteTimeout)
 	defer cancel()
 	// Plain writes that read nothing and compute the same mutations on any
-	// node: their replicas may execute them.
-	out, err := p.accord.Coordinate(ctx, &accord.Txn{Kind: kind, Keys: keys, Update: b, Blind: u.Mode == "write" && u.blind})
+	// node: their replicas may execute them. Capturing a table's changes
+	// reads its rows, unless they are only replaced.
+	txn := &accord.Txn{Kind: kind, Keys: keys, Update: b, Blind: u.Mode == "write" && u.blind}
+	for _, k := range keys {
+		if t := capturing(sc, txn, k); t != nil && txn.Blind {
+			if txn.Blind, err = p.d.replacesRows(sc, t, txn, k); err != nil {
+				return nil, err
+			}
+		}
+	}
+	out, err := p.accord.Coordinate(ctx, txn)
 	switch {
 	case errors.Is(err, accord.ErrTimeout), errors.Is(err, accord.ErrInvalidated):
 		if kind == accord.Read {

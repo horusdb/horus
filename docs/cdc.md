@@ -119,6 +119,19 @@ primary key, and a timestamp, which tells the changes of a row apart: one
 received again has the same. `current_time` is the clock of the node, so that
 how late a change is does not depend on the client's.
 
+Two kinds of plain writes do not read the row that they replace, so what it was
+is not told:
+
+| Statement | `operation` | `before` | `after` |
+| --- | --- | --- | --- |
+| `INSERT` of all the columns that are not static, nulls included, and of no static one | `WRITE`: the row may be new or not | empty | the row |
+| `DELETE` of a row by its whole primary key | `DELETE`, also if there was no such row | its primary key only | empty |
+
+A batch does so if all it does to a partition is of these. All others read:
+an `UPDATE`, an `INSERT` that leaves columns out, a deletion of a range or of
+a whole partition with clustering columns, a condition (`IF`), and
+`BEGIN TRANSACTION`.
+
 Rows are JSON, with the values as `SELECT JSON` writes them, but exact: `NaN`
 and the infinities are strings. Columns that are null are left out. Read numbers with all
 their digits: a `bigint` or `decimal` may not fit in a double. The definition
@@ -178,6 +191,10 @@ others:
 | yes | yes | `UPDATE` |
 | yes | no | `DELETE` |
 | no | no | nothing |
+
+After a write that did not read the row, it is not known whether it was
+selected: a row that is selected then is a `WRITE`, and one that is not is a
+`DELETE`, unless the conditions on its primary key tell that it never was.
 
 Conditions are `=`, `IN`, `<`, `<=`, `>`, `>=`, `!=`, `CONTAINS`,
 `CONTAINS KEY` and `m[key] = value`, joined by `AND`, on any column but the
@@ -288,8 +305,13 @@ the statement itself reads, computes the writes, and from both the changes
   atomic batch as the rows, whichever node executed or recovered the
   transaction;
 - a range or partition deletion becomes a deletion of each row there was;
-- a write that leaves a row as it was is still an update; a deletion of a row
-  that is not there is nothing.
+- a write that leaves a row as it was is still an update; a deletion of a
+  range with no rows is nothing.
+
+A transaction that only replaces whole rows (`replacesRows`) reads nothing. If
+it is of one partition, each replica computes the rows and the records by
+itself, as it does for tables without `cdc`: that saves the rounds of
+the read and of sending the writes.
 
 Each table has a CDC log, an id that labels its changes. When `cdc` is turned
 on or off, or the table truncated or dropped, transactions made just before
@@ -340,7 +362,7 @@ epoch (8) | HLC (8) | node | 0 | token (8) | partition key | n
 
 The first part is the transaction's write timestamp, which Accord makes
 strictly increasing for each key: that is the order and the position. A
-record holds the row before and after, and the epoch of the definition they
+record holds the row after the change, what it changed of the row before, and the epoch of the definition they
 were written with, which a server waits for before decoding them.
 
 ### What is safe to send
@@ -399,9 +421,10 @@ and a node applies them again before it starts (docs/accord.md).
 ## What it costs
 
 - A write needs a read of the rows it changes, at one replica, before it is
-  computed: one more phase than a plain write to a `full` table.
-- Each changed row is in the commit log twice, as it was and as it is, besides
-  the write itself.
+  computed: one more phase than a plain write to a `full` table. An `INSERT` of
+  all the columns and a `DELETE` by primary key do not.
+- Each changed row is in the commit log as it is after the change, with the
+  values it had before of what changed, besides the write itself.
 - Disk: segments are kept whole, with the writes of every other table in them.
   A node that writes 10 MB/s to its commit log, a little of it to a table with
   `cdc`, keeps up to about 900 GB for a retention of 24 hours. The metric
@@ -440,8 +463,10 @@ and a node applies them again before it starts (docs/accord.md).
   snapshot must be replaced, not restarted.
 - A range without a quorum stops, and goes on when it has one.
 - Only on clusters, whose nodes all run the same version of it.
-- Kafka, Debezium and Flink connectors do not exist yet. They would be clients
-  of this protocol.
+- A write that does not read the row does not see a value that was written with
+  a later timestamp than now, before the table had `transactional_mode = 'full'`:
+  the table keeps that value, and the stream has the new one.
+- The connector for Debezium is `horusdb/debezium-connector-horus`. There is none for Flink.
 
 ## Tests
 
@@ -451,6 +476,8 @@ and a node applies them again before it starts (docs/accord.md).
   tables truncated and dropped under writes with nodes killed and moving.
 - `internal/db/cdc_select_test.go`: rows selected by `WHERE`, tables found by
   their names, and whole transactions with nodes killed and clients resumed.
+- `internal/db/cdc_unread_test.go`: the writes that do not read the rows they
+  replace, and what a record keeps of the row before.
 - `internal/db/cdc_test.go`: what each statement records, copies under
   writes, nodes killed, losing power, joining, leaving and replaced; streams
   resumed at the same positions, and replicas' changes compared.

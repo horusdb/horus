@@ -50,7 +50,7 @@ func TestCDCTables(t *testing.T) {
 	c := newCDCCluster(t, 3, nil)
 	c.createTables(3, 4, cdcTestTable)
 	insert := func(table, v int) {
-		c.ok(rand.IntN(3), quorum, fmt.Sprintf(`INSERT INTO ks.t%d (p, c, v) VALUES (1, 1, %d)`, table, v))
+		c.ok(rand.IntN(3), quorum, fmt.Sprintf(`UPDATE ks.t%d SET v = %d WHERE p = 1 AND c = 1`, table, v))
 	}
 	text := func(table, before, after int) string {
 		if before == 0 {
@@ -161,7 +161,7 @@ func TestCDCTruncate(t *testing.T) {
 				for range n {
 					v++
 					c.ok(rand.IntN(3), quorum, fmt.Sprintf(`INSERT INTO ks.t0 (p, c, v) VALUES (%d, 1, %d)`, v, v))
-					want = append(want, fmt.Sprintf("t0: INSERT {p=%d c=1}: {-} -> {p=%d c=1 v=%d}", v, v, v))
+					want = append(want, fmt.Sprintf("t0: WRITE {p=%d c=1}: {-} -> {p=%d c=1 v=%d}", v, v, v))
 				}
 				return want
 			}
@@ -308,7 +308,7 @@ func TestCDCCopyTruncated(t *testing.T) {
 				require.True(t, strings.HasPrefix(next, "COPY"), "%.60s", next)
 			}
 		}
-		require.Equal(t, []string{"INSERT {p=1 c=1}: {-} -> {p=1 c=1 v=y}"}, s.next(1))
+		require.Equal(t, []string{"WRITE {p=1 c=1}: {-} -> {p=1 c=1 v=y}"}, s.next(1))
 		require.True(t, s.copied)
 	}
 }
@@ -685,7 +685,13 @@ func TestCDCSince(t *testing.T) {
 	insert(3)
 	c.ok(0, one, `TRUNCATE ks.t0`)
 	insert(4)
-	change := func(tb, n int) string { return fmt.Sprintf("t%d: INSERT {p=%d c=1}: {-} -> {p=%d c=1 v=1}", tb, n, n) }
+	change := func(tb, n int) string {
+		op := "WRITE"
+		if tb == 0 && n > 2 {
+			op = "INSERT" // (without w, a part of the row)
+		}
+		return fmt.Sprintf("t%d: %s {p=%d c=1}: {-} -> {p=%d c=1 v=1}", tb, op, n, n)
+	}
 	marks := 100
 	read := func(node int, at int64) (out []string) {
 		s := c.stream(node, &changestream.StreamRequest{Position: since(at)})
@@ -702,19 +708,18 @@ func TestCDCSince(t *testing.T) {
 				out = append(out, x)
 			}
 		}
-		slices.Sort(out)
 		return out
 	}
 	truncated := "t0: TRUNCATED"
-	require.Equal(t, []string{change(0, 1), change(0, 2), change(0, 3), change(0, 4), truncated,
+	require.ElementsMatch(t, []string{change(0, 1), change(0, 2), change(0, 3), change(0, 4), truncated,
 		change(1, 1), change(1, 2), change(1, 3), change(1, 4)}, read(0, at[0]))
 	// The time itself is included, one after it is not.
-	require.Equal(t, []string{change(0, 2), change(0, 3), change(0, 4), truncated,
+	require.ElementsMatch(t, []string{change(0, 2), change(0, 3), change(0, 4), truncated,
 		change(1, 2), change(1, 3), change(1, 4)}, read(1, at[2]))
-	require.Equal(t, []string{change(0, 3), change(0, 4), truncated,
+	require.ElementsMatch(t, []string{change(0, 3), change(0, 4), truncated,
 		change(1, 2), change(1, 3), change(1, 4)}, read(2, at[2]+1))
 	// After the TRUNCATE.
-	require.Equal(t, []string{change(0, 4), change(1, 4)}, read(0, at[6]))
+	require.ElementsMatch(t, []string{change(0, 4), change(1, 4)}, read(0, at[6]))
 
 	code := func(pos *changestream.Position, tables ...string) codes.Code {
 		return status.Code(c.stream(0, &changestream.StreamRequest{Tables: selects(tables...), Position: pos}).err())

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/horusdb/horus/internal/accord"
@@ -89,38 +90,94 @@ func cdcKeyToken(key []byte) (int64, error) {
 
 // cdcChange is a change of a row (or of a partition's static row, whose
 // suffix is headerSuffix): its live cells before and after it, nil if it
-// did not exist.
+// did not exist. If unread, what was before is not known (images.unread).
 type cdcChange struct {
 	// epoch is the metadata's the change was made with (its columns').
 	epoch         int64
 	suffix        []byte
+	unread        bool
 	before, after *row.Row
 }
 
 func (c *cdcChange) static() bool { return len(c.suffix) == 1 && c.suffix[0] == headerSuffix }
 
+// How the row before a change is recorded.
+const (
+	cdcNoRow  = 0 // there was none
+	cdcUnread = 1 // not known
+	cdcKept   = 2 // the cells the change removed, and those after it that it kept
+)
+
+// encode records the row after the change whole, and of the row before it only
+// what differs. The time of a cell that was written again with its value is not
+// kept: clients are sent values only.
 func (c *cdcChange) encode() []byte {
 	b := appendBytes(binary.AppendVarint(nil, c.epoch), c.suffix)
-	for _, r := range []*row.Row{c.before, c.after} {
-		if r == nil {
-			b = appendBytes(b, nil)
-			continue
-		}
-		b = appendBytes(b, row.Append(nil, r))
+	var after []row.Cell
+	if c.after == nil {
+		b = appendBytes(b, nil)
+	} else {
+		after = c.after.Cells
+		b = appendBytes(b, row.Append(nil, c.after))
 	}
-	return b
+	switch {
+	case c.unread:
+		return append(b, cdcUnread)
+	case c.before == nil:
+		return append(b, cdcNoRow)
+	}
+	b = append(b, cdcKept)
+	kept := make([]byte, (len(after)+7)/8) // a bit for each cell after
+	removed := &row.Row{Deletion: c.before.Deletion}
+	i := 0
+	for _, old := range c.before.Cells {
+		for i < len(after) && row.Compare(&after[i], &old) < 0 {
+			i++
+		}
+		if i < len(after) && row.Compare(&after[i], &old) == 0 && bytes.Equal(after[i].Value, old.Value) {
+			kept[i/8] |= 1 << (i % 8)
+		} else {
+			removed.Cells = append(removed.Cells, old)
+		}
+	}
+	return appendBytes(append(b, kept...), row.Append(nil, removed))
 }
 
 func decodeCDCChange(b []byte) (*cdcChange, error) {
 	r := &recordReader{b: b}
 	c := &cdcChange{epoch: r.varint(), suffix: r.bytes()}
-	for _, dst := range []**row.Row{&c.before, &c.after} {
-		if v := r.bytes(); len(v) > 0 {
-			var err error
-			if *dst, err = row.Decode(v); err != nil {
-				return nil, err
+	var err error
+	var after []row.Cell
+	if v := r.bytes(); len(v) > 0 {
+		if c.after, err = row.Decode(v); err != nil {
+			return nil, err
+		}
+		after = c.after.Cells
+	}
+	switch r.byte() {
+	case cdcNoRow:
+	case cdcUnread:
+		c.unread = true
+	case cdcKept:
+		kept := make([]byte, (len(after)+7)/8)
+		for i := range kept {
+			kept[i] = r.byte()
+		}
+		v := r.bytes()
+		if r.err != nil {
+			break
+		}
+		if c.before, err = row.Decode(v); err != nil {
+			return nil, err
+		}
+		for i, cell := range after {
+			if kept[i/8]&(1<<(i%8)) != 0 {
+				c.before.Cells = append(c.before.Cells, cell)
 			}
 		}
+		slices.SortFunc(c.before.Cells, func(a, b row.Cell) int { return row.Compare(&a, &b) })
+	default:
+		r.fail()
 	}
 	return c, r.err
 }

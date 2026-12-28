@@ -40,7 +40,7 @@ func TestCDCWhere(t *testing.T) {
 		`UPDATE ks.t SET state = 'paid' WHERE p = 1 AND c = 1`,       // now it is
 		`UPDATE ks.t SET n = 2 WHERE p = 1 AND c = 1`,                // still
 		`UPDATE ks.t SET state = 'done' WHERE p = 1 AND c = 1`,       // no more
-		`DELETE FROM ks.t WHERE p = 1 AND c = 1`,                     // of a row it does not know
+		`DELETE FROM ks.t WHERE p = 1 AND c = 1`,                     // (of a row it may have known)
 		`INSERT INTO ks.t (p, c, state, n) VALUES (2, 1, 'paid', 1)`, // another partition
 		`UPDATE ks.t SET s = 2 WHERE p = 2`,
 		`UPDATE ks.t SET s = 3 WHERE p = 1`,
@@ -54,9 +54,10 @@ func TestCDCWhere(t *testing.T) {
 		"INSERT {p=1 c=1}: {-} -> {p=1 c=1 n=1}",
 		"UPDATE {p=1 c=1}: {p=1 c=1 n=1} -> {p=1 c=1 n=2}",
 		"DELETE {p=1 c=1}: {p=1 c=1 n=2} -> {-}",
+		"DELETE {p=1 c=1}: {p=1 c=1} -> {-}",
 		"INSERT STATIC {p=1}: {-} -> {p=1}",
 		"INSERT {p=1 c=3}: {-} -> {p=1 c=3 n=3}",
-	}, s.next(5))
+	}, s.next(6))
 	require.Empty(t, s.queue)
 	// (Static rows of every partition: any may have rows it selects.)
 	require.Equal(t, []string{"UPDATE STATIC", "INSERT STATIC", "INSERT {p=7 c"}[1:], func() (out []string) {
@@ -99,7 +100,7 @@ func TestCDCMatch(t *testing.T) {
 	}
 	insert := func(name string, v int) string {
 		c.ok(rand.IntN(3), quorum, fmt.Sprintf(`INSERT INTO ks.%s (p, c, v) VALUES (%d, 1, %d)`, name, v, v))
-		return fmt.Sprintf("%s: INSERT {p=%d c=1}: {-} -> {p=%d c=1 v=%d}", name, v, v, v)
+		return fmt.Sprintf("%s: WRITE {p=%d c=1}: {-} -> {p=%d c=1 v=%d}", name, v, v, v)
 	}
 	create("other")
 	c.ok(0, one, `CREATE TABLE ks.t8 (`+cdcTestTable+`)`) // without cdc
@@ -328,7 +329,7 @@ func TestCDCTransactionsEnded(t *testing.T) {
 	var want []string
 	insert := func(table string, v int) {
 		c.ok(rand.IntN(3), quorum, fmt.Sprintf(`INSERT INTO ks.%s (p, c, v) VALUES (%d, 1, %d)`, table, v, v))
-		want = append(want, fmt.Sprintf("%s: INSERT {p=%d c=1}: {-} -> {p=%d c=1 v=%d}", table, v, v, v))
+		want = append(want, fmt.Sprintf("%s: WRITE {p=%d c=1}: {-} -> {p=%d c=1 v=%d}", table, v, v, v))
 	}
 	ddl := func(q, event string) {
 		c.ok(rand.IntN(3), one, q)

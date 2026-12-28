@@ -168,7 +168,7 @@ func TestCDCForgetMatched(t *testing.T) {
 			s.recv()
 			want := []string{}
 			for _, name := range []string{"t0", "t1", "t2"} {
-				want = append(want, name+": INSERT {p=9 c=1}: "+insert(name, 9))
+				want = append(want, name+": WRITE {p=9 c=1}: "+insert(name, 9))
 			}
 			require.ElementsMatch(t, want, s.next(3))
 		}
@@ -189,7 +189,7 @@ func TestCDCForgetSince(t *testing.T) {
 	s := c.stream(0, &changestream.StreamRequest{Position: pos, Tables: selects("t0", "t1")})
 	require.Equal(t, []string{"t0: COPY {p=1 c=1}: {-} -> {p=1 c=1 v=1}"}, s.next(1))
 	c.ok(0, quorum, `INSERT INTO ks.t1 (p, c, v) VALUES (2, 1, 1)`)
-	require.Equal(t, []string{"t1: INSERT {p=2 c=1}: {-} -> {p=2 c=1 v=1}"}, s.next(1))
+	require.Equal(t, []string{"t1: WRITE {p=2 c=1}: {-} -> {p=2 c=1 v=1}"}, s.next(1))
 }
 
 // TestCDCSinceLater: a stream from a time a little in the future has no
