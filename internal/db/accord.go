@@ -679,6 +679,9 @@ func (a accordData) Read(k accord.Key, at accord.Timestamp, txn *accord.Txn) ([]
 			return accordSchemaChanged, nil
 		}
 	}
+	if r := refusal(err); r != nil {
+		return r, nil
+	}
 	return out, err
 }
 
@@ -805,6 +808,11 @@ func (a accordAgent) Execute(txn *accord.Txn, executeAt accord.Timestamp, reads 
 			return accord.Writes{}, accordSchemaChanged, nil
 		}
 	}
+	for _, k := range txn.Keys { // (in order: the same one everywhere)
+		if r := reads[accordKeyString(k)]; bytes.HasPrefix(r, accordRefusedPrefix) {
+			return accord.Writes{}, r, nil
+		}
+	}
 	sc, changed, err := a.d.pinnedSchema(txn)
 	if err != nil {
 		return nil, nil, err
@@ -816,17 +824,40 @@ func (a accordAgent) Execute(txn *accord.Txn, executeAt accord.Timestamp, reads 
 		return accord.Writes{}, accordCDCChanged, nil
 	}
 	reads, images, err := splitImages(sc, txn, reads)
-	switch {
-	case errors.Is(err, errTooManyChanges):
-		return accord.Writes{}, accordTooManyChanges, nil
-	case err != nil:
-		return nil, nil, err
+	var writes accord.Writes
+	var result []byte
+	if err == nil {
+		writes, result, err = a.execute(sc, txn, executeAt, reads)
 	}
-	writes, result, err := a.execute(sc, txn, executeAt, reads)
 	if err == nil && len(images) > 0 {
 		err = captureChanges(sc, txn, executeAt, images, writes)
 	}
+	if r := refusal(err); r != nil {
+		return accord.Writes{}, r, nil
+	}
 	return writes, result, err
+}
+
+// accordRefusal is the result of a transaction that cannot be executed because
+// of what it asks for (a division by zero, an index that a list does not have).
+// By then it has its place in the order, and what comes after waits for it: so
+// it is executed, and writes nothing. Every node comes to the same, from the
+// statement and the rows read.
+type accordRefusal struct {
+	Refused string
+	Kind    errKind
+}
+
+var accordRefusedPrefix = []byte(`{"Refused":`)
+
+// refusal returns the result for an error, nil if that may be this node's own.
+func refusal(err error) []byte {
+	var re *requestError
+	if !errors.As(err, &re) || re.kind != errInvalid && re.kind != errArithmetic {
+		return nil
+	}
+	b, _ := json.Marshal(accordRefusal{Refused: re.msg, Kind: re.kind})
+	return b
 }
 
 func (a accordAgent) execute(sc *Schema, txn *accord.Txn, executeAt accord.Timestamp, reads map[string][]byte) (accord.Writes, []byte, error) {
@@ -1045,7 +1076,7 @@ func (p *proxy) accordCoordinate(u *accordUpdate, keys []accord.Key, kind accord
 			return nil, errTableReplaced
 		}
 		if err != nil || try == cdcTries || !changed {
-			return cdcOutcome(out, err)
+			return accordOutcome(out, err)
 		}
 		time.Sleep(cdcRetryDelay << try)
 	}
@@ -1195,7 +1226,7 @@ func (p *proxy) accordCAS(mods []boundModification, t *Table, pk []byte) (messag
 		}
 		time.Sleep(cdcRetryDelay << try)
 	}
-	if _, err := cdcOutcome(out, nil); err != nil {
+	if _, err := accordOutcome(out, nil); err != nil {
 		return nil, err
 	}
 	var res accordResult
@@ -1235,7 +1266,11 @@ func (a accordData) ReadRange(r accord.Range, txn *accord.Txn) ([]byte, error) {
 	var u struct{ AggPartial bool }
 	_ = json.Unmarshal(txn.Update, &u)
 	e.aggPartial = u.AggPartial
-	return selectRows(sel, e)
+	out, err := selectRows(sel, e)
+	if r := refusal(err); r != nil {
+		return r, nil
+	}
+	return out, err
 }
 
 // accordRangePaging is the paging state of an Accord range read: the
@@ -1331,6 +1366,9 @@ func (p *proxy) accordRangeSelect(s *selectStmt, e *execCtx) (message.Message, e
 		for _, sub := range subs {
 			if bytes.Equal(reads[sub.Range.String()], accordSchemaChanged) {
 				return nil, errAccordSchemaChanged
+			}
+			if _, err := accordOutcome(reads[sub.Range.String()], nil); err != nil {
+				return nil, err
 			}
 			var rows accordRows
 			if err := json.Unmarshal(reads[sub.Range.String()], &rows); err != nil {

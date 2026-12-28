@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -79,21 +80,22 @@ var (
 	// accordCDCChanged is the result of a transaction that wrote nothing
 	// because the table started another CDC log after it was made.
 	accordCDCChanged = []byte(`{"CDCChanged":true}`)
-	// accordTooManyChanges is the result of one that would change more than
-	// maxCDCRows rows of a partition.
-	accordTooManyChanges = []byte(`{"TooManyChanges":true}`)
 )
 
 var errTooManyChanges = invalidf("A statement or transaction may touch at most %d rows (or %d MiB) of a partition of a table with cdc enabled, as each change is recorded: delete a part of the rows at a time", maxCDCRows, maxCDCBytes>>20)
 
-// cdcOutcome turns the results of transactions that wrote nothing because
-// of change data capture into errors.
-func cdcOutcome(out []byte, err error) ([]byte, error) {
+// accordOutcome turns the results of transactions that wrote nothing into
+// errors.
+func accordOutcome(out []byte, err error) ([]byte, error) {
 	switch {
 	case err != nil:
 		return nil, err
-	case bytes.Equal(out, accordTooManyChanges):
-		return nil, errTooManyChanges
+	case bytes.HasPrefix(out, accordRefusedPrefix):
+		var r accordRefusal
+		if err := json.Unmarshal(out, &r); err != nil {
+			return nil, err
+		}
+		return nil, &requestError{kind: r.Kind, msg: r.Refused}
 	case bytes.Equal(out, accordCDCChanged):
 		return nil, errAccordSchemaChanged
 	}

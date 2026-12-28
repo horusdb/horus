@@ -962,6 +962,15 @@ journal when needed (`AccordCommandStore.loadCommand`).
     and batches mixing transactional and other tables, are refused);
   - single-partition reads at any consistency, as read transactions,
     paged: each page is one transaction carrying the select's paging state;
+  - `BEGIN TRANSACTION`, whose statements may have `USING TTL`, which
+    Cassandra refuses. What expires does so that long after the coordinator
+    got the statement: it sends the time with the transaction, so every
+    replica, and a recovery, writes the same expiry. `USING TIMESTAMP` is
+    refused: the transaction's place in the order is the timestamp;
+  - what cannot be executed because of its values or of the rows it finds (a
+    division by zero, an index that a list does not have) already has its
+    place in the order, which later transactions wait for: it is executed,
+    writes nothing, and its result is the error (`accordRefusal`);
   - reads of several partitions, which first run a read-only transaction
     on each;
   - range reads (`TxnRangeRead`, read ephemerally):

@@ -101,6 +101,9 @@ func TestCDCExpiry(t *testing.T) {
 			`INSERT {p=1 c=2}: {-} -> {p=1 c=2 v=1}`,
 			`UPDATE {p=1 c=2}: {p=1 c=2 v=1} -> {p=1 c=2 v=1 w=x}`,
 			`UPDATE {p=1 c=2}: {p=1 c=2 v=1 w=x} -> {p=1 c=2 v=1}`}},
+		{[]string{`BEGIN TRANSACTION INSERT INTO ks.t (p, c, v) VALUES (1, 9, 1) USING TTL 1; COMMIT TRANSACTION`}, []string{
+			`INSERT {p=1 c=9}: {-} -> {p=1 c=9 v=1}`,
+			`DELETE {p=1 c=9}: {p=1 c=9 v=1} -> {-}`}},
 		// A row without a marker goes with its last column.
 		{[]string{`UPDATE ks.t USING TTL 1 SET v = 1, w = 'x' WHERE p = 1 AND c = 3`}, []string{
 			`INSERT {p=1 c=3}: {-} -> {p=1 c=3 v=1 w=x}`,
