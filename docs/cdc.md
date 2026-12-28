@@ -124,18 +124,15 @@ primary key, and a timestamp, which tells the changes of a row apart: one
 received again has the same. `current_time` is the clock of the node, so that
 how late a change is does not depend on the client's.
 
-Two kinds of plain writes do not read the row that they replace, so what it was
-is not told:
+One kind of write does not read the row that it replaces, so what it was is not
+told: a plain `INSERT` of all the columns that are not static, nulls included,
+and of no static one. Its `operation` is `WRITE`, as the row may be new or not,
+its `before` is empty, and its `after` is the row. A batch does so if all it does
+to a partition is of these. All others read: an `UPDATE`, an `INSERT` that leaves
+columns out, a `DELETE`, a condition (`IF`), and `BEGIN TRANSACTION`.
 
-| Statement | `operation` | `before` | `after` |
-| --- | --- | --- | --- |
-| `INSERT` of all the columns that are not static, nulls included, and of no static one | `WRITE`: the row may be new or not | empty | the row |
-| `DELETE` of a row by its whole primary key | `DELETE`, also if there was no such row | its primary key only | empty |
-
-A batch does so if all it does to a partition is of these. All others read:
-an `UPDATE`, an `INSERT` that leaves columns out, a deletion of a range or of
-a whole partition with clustering columns, a condition (`IF`), and
-`BEGIN TRANSACTION`.
+A `DELETE` has the whole row in its `before`, one for each row there was. Of a row
+that was not there, nothing is sent.
 
 Values that expire (`USING TTL`, `default_time_to_live`) are changes like any
 other, sent some seconds after:
@@ -212,7 +209,8 @@ others:
 
 After a write that did not read the row, it is not known whether it was
 selected: a row that is selected then is a `WRITE`, and one that is not is a
-`DELETE`, unless the conditions on its primary key tell that it never was.
+`DELETE`, with its primary key only, unless the conditions on its primary key
+tell that it never was.
 
 Conditions are `=`, `IN`, `<`, `<=`, `>`, `>=`, `!=`, `CONTAINS`,
 `CONTAINS KEY` and `m[key] = value`, joined by `AND`, on any column but the
@@ -326,7 +324,7 @@ the statement itself reads, computes the writes, and from both the changes
 - a write that leaves a row as it was is still an update; a deletion of a
   range with no rows is nothing.
 
-A transaction that only replaces whole rows (`replacesRows`) reads nothing. If
+A transaction that only inserts whole rows (`replacesRows`) reads nothing. If
 it is of one partition, each replica computes the rows and the records by
 itself, as it does for tables without `cdc`: that saves the rounds of
 the read and of sending the writes.
@@ -352,7 +350,7 @@ No statement deletes a value that expires, so the nodes record it
   note is deleted. Otherwise the first replica of the partition that is up runs
   a transaction; the next one does if that has not happened 5 minutes later.
 - The transaction reads the rows, writes tombstones for the cells that expired
-  and records the change, like any other. Rows of a partition that expire
+  (one for the row, if it has no other) and records the change, like any other. Rows of a partition that expire
   together share one. A second one finds the tombstones, and does nothing.
 
 So a cell without a tombstone is one whose end was not recorded, and `before`
@@ -467,7 +465,7 @@ and a node applies them again before it starts (docs/accord.md).
 
 - A write needs a read of the rows it changes, at one replica, before it is
   computed: one more phase than a plain write to a `full` table. An `INSERT` of
-  all the columns and a `DELETE` by primary key do not.
+  all the columns does not.
 - Each changed row is in the commit log as it is after the change, with the
   values it had before of what changed, besides the write itself.
 - A value with a TTL costs a note on each replica, about the size of the row's

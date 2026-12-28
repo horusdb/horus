@@ -14,10 +14,10 @@ import (
 	"github.com/horusdb/horus/internal/storage/row"
 )
 
-// TestCDCUnread: an INSERT of all the columns, and a DELETE by primary key, do
-// not read the rows that they replace, and are executed by each replica; other
-// writes read them. The streams of every node, and the replicas' records, are
-// the same.
+// TestCDCUnread: an INSERT of all the columns does not read the row that it
+// replaces, and is executed by each replica; other writes read them, also a
+// DELETE by primary key. The streams of every node, and the replicas' records,
+// are the same.
 func TestCDCUnread(t *testing.T) {
 	c := newCDCCluster(t, 3, nil)
 	c.createTable(3, `p int, c int, v int, m map<text, int>, s int STATIC, PRIMARY KEY (p, c)`)
@@ -42,8 +42,12 @@ func TestCDCUnread(t *testing.T) {
 		{`UPDATE ks.t SET v = 4, m = {'d': 4} WHERE p = 1 AND c = 1`, false, []string{`UPDATE {p=1 c=1}: {p=1 c=1 m={"b": 2, "c": 3} v=3} -> {p=1 c=1 m={"d": 4} v=4}`}},
 		{`INSERT INTO ks.t (p, c, v, m) VALUES (1, 1, null, null)`, true, []string{`WRITE {p=1 c=1}: {-} -> {p=1 c=1}`}},
 		{`INSERT INTO ks.t (p, c, v, m, s) VALUES (1, 1, 5, null, 5)`, false, []string{`INSERT STATIC {p=1}: {-} -> {p=1 s=5}`, `UPDATE {p=1 c=1}: {p=1 c=1} -> {p=1 c=1 v=5}`}},
-		{`BEGIN BATCH INSERT INTO ks.t (p, c, v, m) VALUES (1, 2, 2, null); DELETE FROM ks.t WHERE p = 1 AND c IN (1, 3); APPLY BATCH`, true, []string{
-			`DELETE {p=1 c=1}: {p=1 c=1} -> {-}`, `WRITE {p=1 c=2}: {-} -> {p=1 c=2 v=2}`, `DELETE {p=1 c=3}: {p=1 c=3} -> {-}`}},
+		{`BEGIN BATCH INSERT INTO ks.t (p, c, v, m) VALUES (1, 2, 2, null); DELETE FROM ks.t WHERE p = 1 AND c IN (1, 3); APPLY BATCH`, false, []string{
+			`DELETE {p=1 c=1}: {p=1 c=1 v=5} -> {-}`, `INSERT {p=1 c=2}: {-} -> {p=1 c=2 v=2}`}}, // (there was no 3)
+		{`BEGIN BATCH INSERT INTO ks.t (p, c, v, m) VALUES (1, 7, 7, {'a': 1}); INSERT INTO ks.t (p, c, v, m) VALUES (1, 8, 8, null); APPLY BATCH`, true, []string{
+			`WRITE {p=1 c=7}: {-} -> {p=1 c=7 m={"a": 1} v=7}`, `WRITE {p=1 c=8}: {-} -> {p=1 c=8 v=8}`}},
+		{`DELETE FROM ks.t WHERE p = 1 AND c = 7`, false, []string{`DELETE {p=1 c=7}: {p=1 c=7 m={"a": 1} v=7} -> {-}`}},
+		{`DELETE FROM ks.t WHERE p = 1 AND c IN (7, 8, 9)`, false, []string{`DELETE {p=1 c=8}: {p=1 c=8 v=8} -> {-}`}},
 		// One of them reads: so do all.
 		{`BEGIN BATCH INSERT INTO ks.t (p, c, v, m) VALUES (1, 3, 3, null); UPDATE ks.t SET v = 6 WHERE p = 1 AND c = 2; APPLY BATCH`, false, []string{
 			`UPDATE {p=1 c=2}: {p=1 c=2 v=2} -> {p=1 c=2 v=6}`, `INSERT {p=1 c=3}: {-} -> {p=1 c=3 v=3}`}},
@@ -75,6 +79,8 @@ func TestCDCUnreadWhere(t *testing.T) {
 		`INSERT INTO ks.t (p, c, v) VALUES (1, 1, 1)`, // no more
 		`INSERT INTO ks.t (p, c, v) VALUES (1, 3, 9)`, // never
 		`DELETE FROM ks.t WHERE p = 1 AND c = 3`,
+		`DELETE FROM ks.t WHERE p = 1 AND c = 1`, // it was not selected
+		`INSERT INTO ks.t (p, c, v) VALUES (1, 2, 8)`,
 		`DELETE FROM ks.t WHERE p = 1 AND c = 2`,
 	} {
 		c.ok(0, one, q)
@@ -82,8 +88,9 @@ func TestCDCUnreadWhere(t *testing.T) {
 	require.Equal(t, []string{
 		`WRITE {p=1 c=1}: {-} -> {p=1 c=1 v=9}`,
 		`DELETE {p=1 c=1}: {p=1 c=1} -> {-}`,
-		`DELETE {p=1 c=2}: {p=1 c=2} -> {-}`,
-	}, s.next(3))
+		`WRITE {p=1 c=2}: {-} -> {p=1 c=2 v=8}`,
+		`DELETE {p=1 c=2}: {p=1 c=2 v=8} -> {-}`,
+	}, s.next(4))
 	require.Empty(t, s.queue)
 }
 

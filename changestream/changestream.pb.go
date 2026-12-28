@@ -696,8 +696,8 @@ type Change struct {
 	// The changes of a partition's static columns are changes of their own,
 	// without the clustering columns.
 	// before is empty if the row did not exist (or is copied), after if it
-	// does not any more. A DELETE of a row by its primary key does not read it:
-	// before is its primary key only, and it may not have existed.
+	// does not any more. If a WRITE left a row that the WHERE does not select, it
+	// is a DELETE, whose before is the primary key only: it may have been before.
 	Before string `protobuf:"bytes,2,opt,name=before,proto3" json:"before,omitempty"`
 	After  string `protobuf:"bytes,3,opt,name=after,proto3" json:"after,omitempty"`
 	// When the change was made (microseconds since 1970): it grows with every
