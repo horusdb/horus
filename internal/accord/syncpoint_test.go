@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -324,17 +325,15 @@ func TestForgottenSyncPointStatus(t *testing.T) {
 	id, err := c.node(1).SyncPoint(ctx, Range{Lo: math.MinInt64, Hi: math.MaxInt64}, false)
 	require.NoError(t, err)
 	n := c.node(0)
+	var rep *checkStatusReply
 	require.Eventually(t, func() bool {
 		n.s.lockAll()
-		defer n.s.unlockAll()
-		for _, s := range n.s.all {
-			if s.cmds[id] != nil {
-				return false
-			}
-		}
-		return true
+		known := slices.ContainsFunc(n.s.all, func(s *store) bool { return s.cmds[id] != nil })
+		n.s.unlockAll()
+		// (Not known may also be: not here yet.)
+		rep = n.s.checkStatus(id, c.keys)
+		return !known && rep.Status != NotDefined
 	}, 20*time.Second, 20*time.Millisecond, "the sync point forgotten")
-	rep := n.s.checkStatus(id, c.keys)
 	require.Equal(t, Truncated, rep.Status)
 	require.NotEmpty(t, rep.Redundant)
 	for _, b := range rep.Redundant {
