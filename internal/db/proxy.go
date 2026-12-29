@@ -91,6 +91,10 @@ type ClusterOptions struct {
 	// changes of a table with cdc = true from, before it goes on with another
 	// (30 s by default).
 	CDCSwitchAfter time.Duration
+	// CDCClockSkew is by how much the clocks of the nodes may differ (1 min by
+	// default): a stream that goes on with another replica goes back further by
+	// this.
+	CDCClockSkew time.Duration
 	// Messaging configures internode encryption and compression.
 	Messaging cluster.MessagingOptions
 	// Membership tunes failure detection and gossip (memberlist's LAN
@@ -128,10 +132,12 @@ type proxy struct {
 	// part in, persisted (see increpair.go).
 	repairMu       sync.Mutex
 	repairSessions map[string]*repairSession
-	d              *DB
-	m              *cluster.Messaging
-	g              *cluster.Gossiper
-	cms            *cluster.CMS
+	// repairs are those that streams of tables with cdc = true go back to.
+	repairs cdcRepairs
+	d       *DB
+	m       *cluster.Messaging
+	g       *cluster.Gossiper
+	cms     *cluster.CMS
 	// accord runs Accord transactions (transactional_mode tables).
 	accord *accord.Node
 	// accordJournal is closed after the node stops.
@@ -239,6 +245,9 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	if o.CDCSwitchAfter <= 0 {
 		o.CDCSwitchAfter = cdcSwitchAfter
 	}
+	if o.CDCClockSkew <= 0 {
+		o.CDCClockSkew = cdcClockSkew
+	}
 	if o.CDCDelay <= 0 {
 		o.CDCDelay = 10 * time.Millisecond
 	}
@@ -276,6 +285,9 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	}
 	if o.PreferLocal {
 		m.SetDialAddress(p.dialAddress)
+	}
+	if err := p.loadCDCRepairs(); err != nil {
+		return err
 	}
 	if err := p.loadRepairSessions(); err != nil {
 		m.Close()

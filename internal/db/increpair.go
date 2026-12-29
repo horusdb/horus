@@ -377,10 +377,18 @@ type repairStepResult struct {
 	Bytes      int64  `json:",omitempty"`
 	State      string `json:",omitempty"`
 	RepairedAt int64  `json:",omitempty"`
+	Since      int64  `json:",omitempty"` // of a since: cdcRepairedSince
 }
 
-// handleRepairStep runs a step of an incremental session on this node.
+// handleRepairStep runs a step of an incremental session on this node, or tells
+// it of repairs, or what it knows of them.
 func (p *proxy) handleRepairStep(r *treeRequest) ([]byte, error) {
+	switch r.Op {
+	case "repaired":
+		return []byte("{}"), p.addCDCRepairs(r.Repaired)
+	case "since":
+		return json.Marshal(repairStepResult{Since: p.cdcRepairedSince(r.Table, lsm.TokenRange{First: r.First, Last: r.Last}, r.At)})
+	}
 	if r.Session == "" || !isHex(r.Session) {
 		return nil, errors.New("db: bad repair session")
 	}
@@ -470,7 +478,7 @@ func (p *proxy) repairStep(addr string, r treeRequest) (repairStepResult, error)
 	} else {
 		req, _ := json.Marshal(r)
 		timeout := time.Hour // a prepare anticompacts
-		if r.Op == "status" {
+		if r.Op == "status" || r.Op == "repaired" || r.Op == "since" {
 			timeout = p.opts.ReadTimeout
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -478,7 +486,7 @@ func (p *proxy) repairStep(addr string, r treeRequest) (repairStepResult, error)
 		cancel()
 	}
 	if err != nil {
-		return res, fmt.Errorf("db: incremental repair %s on %s: %w", r.Op, addr, err)
+		return res, fmt.Errorf("db: repair step %s on %s: %w", r.Op, addr, err)
 	}
 	_ = json.Unmarshal(b, &res)
 	return res, nil
@@ -686,6 +694,7 @@ func (d *DB) incrementalRepair(o RepairOptions, segment []lsm.TokenRange) (Repai
 	session := hex.EncodeToString(sid[:])
 	st.Session = session
 	started := time.Now().Unix()
+	start, repaired := d.opts.Now(), map[string][]repairedRange{}
 	participants := make([]string, 0, len(plan))
 	for a := range plan {
 		participants = append(participants, a)
@@ -735,7 +744,7 @@ func (d *DB) incrementalRepair(o RepairOptions, segment []lsm.TokenRange) (Repai
 			return fail(err)
 		}
 		theirs := map[string]*lsm.MerkleTree{}
-		pulled := false
+		pulled := map[string][]lsm.TokenRange{}
 		for _, a := range j.replicas {
 			if a == p.self {
 				continue
@@ -757,17 +766,39 @@ func (d *DB) incrementalRepair(o RepairOptions, segment []lsm.TokenRange) (Repai
 					return fail(err)
 				}
 				st.Streamed += n
-				pulled = true
+				pulled[a] = append(pulled[a], dr)
 			}
 		}
-		if pulled {
+		if len(pulled) > 0 {
 			if mine, err = p.tree(p.self, session, "", j.id, j.tr); err != nil {
 				return fail(err)
 			}
 		}
+		t := d.schema.Load().byStorage[j.id]
+		unordered := t != nil && t.unordered()
 		for _, a := range j.replicas {
+			if unordered {
+				repaired[a] = append(repaired[a], repairedRange{Table: uint64(j.id), Range: j.tr})
+			}
 			if a == p.self {
 				continue
+			}
+			if unordered {
+				// What came from the others was written like any write
+				// (repairRows): it is not in the pending set.
+				for b, ranges := range pulled {
+					for _, r := range ranges {
+						if b == a {
+							continue
+						}
+						lo, hi := r.Bounds()
+						n, err := p.streamBetween(p.self, a, j.id, lo, hi)
+						if err != nil {
+							return fail(err)
+						}
+						st.Streamed += n
+					}
+				}
 			}
 			diff, err := mine.Diff(theirs[a])
 			if err != nil {
@@ -823,6 +854,7 @@ func (d *DB) incrementalRepair(o RepairOptions, segment []lsm.TokenRange) (Repai
 		}
 	}
 	st.Repaired = true
+	p.tellRepaired(repaired, start)
 	return st, nil
 }
 

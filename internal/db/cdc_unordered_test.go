@@ -6,6 +6,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"sort"
@@ -20,6 +21,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/horusdb/horus/changestream"
+	"github.com/horusdb/horus/internal/storage/lsm"
 )
 
 func (c *cdcCluster) createUnordered(rf int, def string) {
@@ -306,6 +308,157 @@ func TestCDCUnorderedRepair(t *testing.T) {
 			sort.Strings(got)
 			require.Equal(t, []string{`INSERT {p=1 c=1}: {-} -> {p=1 c=1 v=1}`, `INSERT {p=2 c=2}: {-} -> {p=2 c=2 v=2}`}, got)
 		})
+	}
+}
+
+// TestCDCUnorderedSwitchAfterRepair: a stream that goes on with another replica
+// has what the first one missed and only a repair gave it, or would have: it goes
+// back to the start of the last repair it is past.
+func TestCDCUnorderedSwitchAfterRepair(t *testing.T) {
+	for _, x := range []struct {
+		name        string
+		incremental bool
+		repair      bool
+	}{{"full", false, true}, {"incremental", true, true}, {"none", false, false}} {
+		t.Run(x.name, func(t *testing.T) {
+			t.Parallel()
+			const skew = 300 * time.Millisecond
+			c := newCDCCluster(t, 3, func(o *ClusterOptions) {
+				o.CDCSwitchAfter, o.DisableHints, o.MaxHintWindow, o.CDCClockSkew = 200*time.Millisecond, true, time.Millisecond, skew
+			})
+			c.createUnordered(3, `p int, c int, v int, PRIMARY KEY (p, c)`)
+			f := c.keepCopy(changestream.Start_START_LATEST)
+			require.True(t, assertEventually(10*time.Second, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return !f.moved.IsZero() }))
+			has := func(want ...string) {
+				t.Helper()
+				require.True(t, assertEventually(20*time.Second, func() bool {
+					got := f.copy()
+					return !slices.ContainsFunc(want, func(w string) bool { return !slices.Contains(got, w) })
+				}), "%v lacks one of %v", f.copy(), want)
+			}
+			// Each replica has rows that no other has.
+			refuse := true
+			for only := range 3 {
+				for i := range c.nodes {
+					if i != only {
+						c.nodes[i].proxy.testRefuseMutations.Store(&refuse)
+					}
+				}
+				for p := range 30 {
+					c.ok(only, one, fmt.Sprintf(`INSERT INTO ks.t (p, c, v) VALUES (%d, %d, 1)`, 100*only+p, only))
+				}
+				time.Sleep(100 * time.Millisecond)
+				for i := range c.nodes {
+					c.nodes[i].proxy.testRefuseMutations.Store(nil)
+				}
+			}
+			before := time.Now()
+			if x.repair {
+				time.Sleep(2 * skew)
+				var err error
+				if x.incremental {
+					_, err = c.nodes[1].RepairIncremental("ks")
+				} else {
+					_, err = c.nodes[1].Repair("ks")
+				}
+				require.NoError(t, err)
+				time.Sleep(2 * skew)
+				tbl, err := c.nodes[0].schema.Load().table("ks", "t")
+				require.NoError(t, err)
+				whole := lsm.TokenRange{Last: math.MaxUint64}
+				for _, d := range c.nodes {
+					// (All three are the same: one repair is enough.)
+					require.Equal(t, 90, c.stored(d))
+					since := d.proxy.cdcRepairedSince(uint64(tbl.Storage), whole, time.Now().UnixMicro())
+					require.Greater(t, since, before.UnixMicro())
+					require.Zero(t, d.proxy.cdcRepairedSince(uint64(tbl.Storage), whole, since), "a stream that is not past the repair")
+				}
+			}
+			var all []string
+			for p := range 30 {
+				all = append(all, fmt.Sprintf("%d 0 1", p), fmt.Sprintf("%d 1 1", 100+p), fmt.Sprintf("%d 2 1", 200+p))
+			}
+			// read are the nodes the stream reads, and other one that it does not.
+			var read []int
+			other := -1
+			f.mu.Lock()
+			for i, d := range c.nodes {
+				if f.nodes[d.local.HostID] {
+					read = append(read, i)
+				} else {
+					other = i
+				}
+			}
+			f.mu.Unlock()
+			require.NotEmpty(t, read)
+			if x.repair {
+				has(all...)
+				f.mu.Lock()
+				n := f.n
+				f.mu.Unlock()
+				c.kill(read[0])
+				up := (read[0] + 1) % 3
+				c.ok(up, quorum, `INSERT INTO ks.t (p, c, v) VALUES (999, 9, 9)`)
+				time.Sleep(time.Second)
+				c.ok(up, quorum, `INSERT INTO ks.t (p, c, v) VALUES (998, 9, 9)`)
+				has("999 9 9", "998 9 9")
+				f.mu.Lock()
+				again := f.n - n
+				f.mu.Unlock()
+				// (Those the repair itself made of node 1's or 2's, at most.)
+				require.LessOrEqual(t, again, 2*60+4)
+				return
+			}
+			// Never repaired: all that the next replica has is sent, though it is
+			// older than what hints would have been.
+			time.Sleep(1500 * time.Millisecond) // (the stream is past them)
+			require.GreaterOrEqual(t, other, 0, "the stream reads every node")
+			require.False(t, slices.ContainsFunc(f.copy(), func(r string) bool { return strings.HasSuffix(r, fmt.Sprintf(" %d 1", other)) }))
+			for i := range c.nodes {
+				if i != other {
+					c.kill(i)
+				}
+			}
+			for p := range 30 {
+				has(fmt.Sprintf("%d %d 1", 100*other+p, other))
+			}
+		})
+	}
+}
+
+// stored is how many rows of ks.t a node has.
+func (c *cdcCluster) stored(d *DB) (n int) {
+	tbl, err := d.schema.Load().table("ks", "t")
+	require.NoError(c.t, err)
+	lt, err := d.engine.Table(tbl.Storage)
+	require.NoError(c.t, err)
+	it, err := lt.NewIter(nil, nil)
+	require.NoError(c.t, err)
+	defer it.Close()
+	for ok := it.First(); ok; ok = it.Next() {
+		n++
+	}
+	return n
+}
+
+// TestCDCRepairedSince: the last repair a stream is past, of every part of a
+// range.
+func TestCDCRepairedSince(t *testing.T) {
+	p := &proxy{}
+	p.repairs.list = []repairedRange{
+		{Table: 1, Range: lsm.TokenRange{First: 0, Last: 99}, Start: 100, End: 200},
+		{Table: 1, Range: lsm.TokenRange{First: 0, Last: 49}, Start: 300, End: 400},
+		{Table: 1, Range: lsm.TokenRange{First: 40, Last: 59}, Start: 350, End: 500},
+		{Table: 2, Range: lsm.TokenRange{First: 0, Last: math.MaxUint64}, Start: 900, End: 901},
+	}
+	for _, x := range []struct {
+		first, last uint64
+		at, want    int64
+	}{
+		{0, 99, 1000, 100}, {0, 49, 1000, 300}, {0, 59, 1000, 300}, {45, 55, 1000, 350}, {60, 99, 1000, 100},
+		{45, 55, 499, 100}, {0, 30, 399, 100}, {0, 30, 199, 0}, {90, 100, 1000, 0}, {200, 300, 1000, 0},
+	} {
+		require.Equal(t, x.want, p.cdcRepairedSince(1, lsm.TokenRange{First: x.first, Last: x.last}, x.at), "%+v", x)
 	}
 }
 

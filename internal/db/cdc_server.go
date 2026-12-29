@@ -569,7 +569,7 @@ func (s *cdcStream) serve(parent context.Context) (time.Duration, error) {
 			def := sc.byCDC[t.log]
 			n := ""
 			if def.unordered() {
-				n = s.pickLocal(pc, def.CDCRetention, reps)
+				n = s.pickLocal(pc, def, reps)
 			} else {
 				n = s.pick(reps)
 			}

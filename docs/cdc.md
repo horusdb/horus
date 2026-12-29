@@ -30,7 +30,7 @@ The last three are of `cdc = 'order'`.
 | Changes of a row | In the order one replica got the writes | In the order they were made, the same everywhere |
 | `before` | The row as that replica had it | The row before the change |
 | `BEGIN TRANSACTION`, `transactions: true` | No | Yes |
-| Another replica takes over a stream | Up to 3 hours of changes are sent again | Goes on where it was |
+| Another replica takes over a stream | The changes since the last repair are sent again | Goes on where it was |
 
 What follows is of `cdc = 'order'`, unless it says otherwise.
 [`cdc = true`](#cdc--true) has a section of its own.
@@ -337,12 +337,19 @@ their timestamps: the last one of a row is the row that the replica has. (The ru
 
 **When the replica is gone.** The position names the node it is of (`node`). If
 that one does not answer for 30 seconds, the stream goes on with another replica, whose
-records are its own: one that the first had not got yet may be hours old there. So
-it goes back by as long as nodes keep hints (3 hours, or as long as changes are
-kept if that is less), and sends the changes since then again. A replica that a
-range was moved from is replaced at once, in the same way. A write that the first replica
-missed for longer than that, and that only a repair would have brought it, may be
-missed by the stream: repair a node that was down for more than 3 hours.
+records are its own: what the first one missed may be hours old there. So the stream
+goes back to the start of the last repair, and sends the changes since then again:
+a repair gave each replica what any of them had when it began, so the client already has
+what is older (`internal/db/cdc_repaired.go`).
+
+- The last repair is one that ended before the position the stream had, and that all
+  replicas took part in: full, incremental, or of token ranges. It is known for each
+  range. Clocks may differ by a minute.
+- Without one, all changes that are kept are sent again (`-cdc-retention`, 24 hours by
+  default). So repair these tables more often than that: it makes a switch cheaper, and
+  what a replica missed before the oldest change that is kept can be missed by the
+  stream.
+- A replica that a range was moved from is replaced at once, in the same way.
 
 **Repairs** write the rows that differ one by one to these tables, rather than add files,
 so that they are recorded. That is slower.

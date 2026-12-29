@@ -466,7 +466,9 @@ the metrics are `horus_disk_total_bytes`, `horus_disk_available_bytes` and
   it, and transactions on those ranges would find none once it is stopped.
 - **Repair** (`POST /api/v1/repair`): for each range this node
   replicates, each replica builds a Merkle tree (the engine's, over purged
-  rows); differing leaves are streamed both ways.
+  rows). This node gets the leaves that differ from every other replica, then
+  gives each the leaves that differ from its own: all have the same after one
+  repair.
 - **Incremental repair** (`"incremental": true`; Cassandra 4's
   consistent incremental repair, `internal/db/increpair.go`). Every
   replica of the coordinator's ranges must be up, unless forced. A session
