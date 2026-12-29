@@ -813,7 +813,14 @@ func (p *proxy) disseminate(epoch int64) {
 	p.cms.Push(nodes, e)
 }
 
+// drainTimeout is how long a node that stops waits for the writes it answered
+// to be applied: they are within some milliseconds, unless replicas are down.
+const drainTimeout = 2 * time.Second
+
 func (p *proxy) stop() {
+	if p.accord != nil {
+		p.accord.Drain(drainTimeout)
+	}
 	close(p.stopCh)
 	p.cdc.stop()
 	p.wg.Wait()

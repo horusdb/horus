@@ -1027,3 +1027,31 @@ func TestRefusedBeforeData(t *testing.T) {
 		})
 	}
 }
+
+// TestDrain: a node that stops first applies the transactions it answered, but
+// waits only so long, and answers none early any more.
+func TestDrain(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 1)
+	n := c.node(0)
+	ctx := context.Background()
+	apply, applied := make(chan struct{}), make(chan struct{})
+	require.NoError(t, n.finish(ctx, &Txn{Early: true}, func(context.Context) error { <-apply; close(applied); return nil }))
+	start := time.Now()
+	n.Drain(50 * time.Millisecond)
+	require.GreaterOrEqual(t, time.Since(start), 50*time.Millisecond)
+	select {
+	case <-applied:
+		t.Fatal("applied")
+	default:
+	}
+	n = c.node(1)
+	apply2, done := make(chan struct{}), false
+	require.NoError(t, n.finish(ctx, &Txn{Early: true}, func(context.Context) error { <-apply2; done = true; return nil }))
+	time.AfterFunc(20*time.Millisecond, func() { close(apply2) })
+	n.Drain(20 * time.Second)
+	require.True(t, done)
+	now := false
+	require.NoError(t, n.finish(ctx, &Txn{Early: true}, func(context.Context) error { now = true; return nil }))
+	require.True(t, now, "answered before it was applied")
+	close(apply)
+}
