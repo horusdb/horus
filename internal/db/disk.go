@@ -5,6 +5,7 @@ package db
 
 import (
 	"log"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -168,7 +169,10 @@ func (d *DB) checkRoom(storage lsm.TableID, token int64) error {
 	if full == nil {
 		return nil
 	}
-	for _, n := range p.ring.Load().Replicas(d.schema.Load().replicationOf(storage), token) {
+	// (Also those the range is moving to or from, which get its writes.)
+	k := &Keyspace{Replication: d.schema.Load().replicationOf(storage)}
+	reps := p.ring.Load().Replicas(k.Replication, token)
+	for _, n := range append(slices.Clip(reps), p.pendingReplicas(k, token, reps)...) {
 		if (*full)[n.Addr] {
 			return errDiskFull("node " + n.Addr)
 		}

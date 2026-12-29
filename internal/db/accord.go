@@ -591,6 +591,48 @@ func migrateAccordTable(t *lsm.Table, j *accord.SegmentJournal) error {
 
 // ---- executing transactions ----
 
+const (
+	// maxTxnStatements bounds the statements of transactions kept prepared,
+	// and maxTxnStatement the length of each.
+	maxTxnStatements = 1024
+	maxTxnStatement  = 4 << 10
+)
+
+type txnStatement struct{ keyspace, query string }
+
+// txnStatements keeps the statements of transactions prepared, as each is
+// needed several times by every node that takes part: against one schema, the
+// last that was the current one.
+type txnStatements struct {
+	mu     sync.RWMutex
+	schema *Schema
+	stmts  map[txnStatement]*prepState
+}
+
+func (c *txnStatements) prepare(d *DB, sc *Schema, keyspace, query string) (*prepState, error) {
+	k := txnStatement{keyspace, query}
+	c.mu.RLock()
+	var ps *prepState
+	if c.schema == sc {
+		ps = c.stmts[k]
+	}
+	c.mu.RUnlock()
+	if ps != nil {
+		return ps, nil
+	}
+	ps, err := d.prepareIn(sc, keyspace, query)
+	if err != nil || len(query) > maxTxnStatement || sc != d.schema.Load() {
+		return ps, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.schema != sc || len(c.stmts) >= maxTxnStatements {
+		c.schema, c.stmts = sc, map[txnStatement]*prepState{}
+	}
+	c.stmts[k] = ps
+	return ps, nil
+}
+
 // accordStatement rebuilds a "txn" or "read" transaction's statement and
 // its context.
 func (d *DB) accordStatement(sc *Schema, txn *accord.Txn) (statement, *execCtx, *accordUpdate, error) {
@@ -602,7 +644,7 @@ func (d *DB) accordStatement(sc *Schema, txn *accord.Txn) (statement, *execCtx, 
 		return nil, nil, &u, nil
 	}
 	st := u.Stmts[0]
-	ps, err := d.prepareIn(sc, st.Keyspace, st.Query)
+	ps, err := d.txnStatements.prepare(d, sc, st.Keyspace, st.Query)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -625,7 +667,7 @@ func (d *DB) accordMods(sc *Schema, txn *accord.Txn) ([]boundModification, *acco
 	var mods []boundModification
 	seq := new(uint32)
 	for _, st := range u.Stmts {
-		ps, err := d.prepareIn(sc, st.Keyspace, st.Query)
+		ps, err := d.txnStatements.prepare(d, sc, st.Keyspace, st.Query)
 		if err != nil {
 			return nil, nil, err
 		}

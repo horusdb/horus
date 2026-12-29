@@ -11,6 +11,8 @@ import (
 	"github.com/datastax/go-cassandra-native-protocol/message"
 	"github.com/datastax/go-cassandra-native-protocol/primitive"
 	"github.com/stretchr/testify/require"
+
+	"github.com/horusdb/horus/internal/storage/row"
 )
 
 // TestCDCOption: the values of cdc, and how a table's is told.
@@ -82,4 +84,54 @@ func TestCDCAnsweredEarly(t *testing.T) {
 		}
 	}
 	require.Greater(t, early(), before+30)
+}
+
+// TestTxnStatements: a transaction's statements are prepared once, again after
+// the schema changed, and not all are kept.
+func TestTxnStatements(t *testing.T) {
+	c := newCDCCluster(t, 1, nil)
+	c.createTable(1, `p int PRIMARY KEY, v int`)
+	d := c.nodes[0]
+	const q = `UPDATE ks.t SET v = ? WHERE p = ?`
+	get := func(sc *Schema, q string) *prepState {
+		t.Helper()
+		ps, err := d.txnStatements.prepare(d, sc, "", q)
+		require.NoError(t, err)
+		return ps
+	}
+	old := d.schema.Load()
+	first := get(old, q)
+	require.Same(t, first, get(old, q))
+	c.ok(0, one, `ALTER TABLE ks.t ADD w int`)
+	cur := d.schema.Load()
+	require.NotSame(t, old, cur)
+	again := get(cur, q)
+	require.NotSame(t, first, again)
+	require.NotNil(t, again.stmt.(*modification).t.Column("w"))
+	// One of an earlier schema does not replace those of the current one.
+	require.Nil(t, get(old, q).stmt.(*modification).t.Column("w"))
+	require.Same(t, again, get(cur, q))
+	for i := range maxTxnStatements + 10 {
+		get(cur, fmt.Sprintf(`UPDATE ks.t SET v = %d WHERE p = 1`, i))
+	}
+	require.LessOrEqual(t, len(d.txnStatements.stmts), maxTxnStatements)
+	_, err := d.txnStatements.prepare(d, cur, "", `UPDATE ks.none SET v = 1 WHERE p = 1`)
+	require.Error(t, err)
+}
+
+// TestCDCRereads: whether a change is to be read again is known without
+// decoding it.
+func TestCDCRereads(t *testing.T) {
+	r := &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}, Cells: []row.Cell{{Column: 1, Timestamp: 5, Value: []byte{3, 3, 3}}}}
+	for _, ch := range []*cdcChange{
+		{epoch: 3, suffix: []byte{3}}, {epoch: 300, after: r}, {before: r}, {before: r, after: r}, {after: r, unread: true},
+		{suffix: []byte("ab"), reread: true}, {epoch: 1 << 40, reread: true},
+	} {
+		b := ch.encode()
+		got, err := decodeCDCChange(b)
+		require.NoError(t, err)
+		require.Equal(t, ch.reread, got.reread)
+		require.Equal(t, ch.reread, cdcRereads(b), "%+v", ch)
+		require.False(t, cdcRereads(b[:0]))
+	}
 }

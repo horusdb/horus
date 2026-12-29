@@ -455,7 +455,7 @@ const repairDepth = 10
 type treeRequest struct {
 	Table       uint64
 	First, Last uint64
-	Op          string            `json:",omitempty"` // prepare, promise, finalize, fail, status
+	Op          string            `json:",omitempty"` // prepare, promise, finalize, fail, status; repaired, since
 	Session     string            `json:",omitempty"`
 	Tables      []repairTableSpec `json:",omitempty"` // prepare
 	RepairedAt  int64             `json:",omitempty"` // promise, finalize
@@ -465,6 +465,10 @@ type treeRequest struct {
 	// Set asks for the tree of a repair set alone (a preview): repaired
 	// or unrepaired.
 	Set string `json:",omitempty"`
+	// Repaired are ranges that were repaired (repaired), and At is up to when a
+	// stream has read a replica (since): cdc_repaired.go.
+	Repaired []repairedRange `json:",omitempty"`
+	At       int64           `json:",omitempty"`
 }
 
 func (p *proxy) handleRepair(ctx context.Context, _ string, payload []byte) ([]byte, error) {
@@ -565,10 +569,10 @@ func (d *DB) repair(keyspace, table string, segment []lsm.TokenRange) (RepairSta
 		}
 		found = true
 		k := d.schema.Load().Keyspaces[t.Keyspace]
-		lt, err := d.engine.Table(t.Storage)
-		if err != nil {
+		if _, err := d.engine.Table(t.Storage); err != nil {
 			continue
 		}
+		start, repaired := d.opts.Now(), map[string][]repairedRange{}
 		for _, r := range ring.Ranges() {
 			reps := ring.Replicas(k.Replication, r[1])
 			if !containsAddr(reps, p.self) {
@@ -576,50 +580,85 @@ func (d *DB) repair(keyspace, table string, segment []lsm.TokenRange) (RepairSta
 			}
 			for _, tr := range intersectTokenRanges(tokenRangesOf(r[0], r[1]), segment) {
 				st.Ranges++
-				mine, err := lt.MerkleTree(tr, repairDepth)
+				whole, err := p.repairTokens(t.Storage, tr, reps, &st)
 				if err != nil {
 					return st, err
 				}
-				for _, peer := range reps {
-					if peer.Addr == p.self || !p.g.IsAlive(peer.Addr) {
-						continue
-					}
-					req, _ := json.Marshal(treeRequest{Table: uint64(t.Storage), First: tr.First, Last: tr.Last})
-					ctx, cancel := context.WithTimeout(context.Background(), p.opts.ReadTimeout*4)
-					b, err := p.m.Request(ctx, peer.Addr, cluster.VerbRepair, req)
-					cancel()
-					if err != nil {
-						return st, fmt.Errorf("db: repair tree from %s: %w", peer.Addr, err)
-					}
-					theirs := &lsm.MerkleTree{Range: tr, Depth: repairDepth}
-					if err := json.Unmarshal(b, &theirs.Leaves); err != nil {
-						return st, err
-					}
-					diff, err := mine.Diff(theirs)
-					if err != nil {
-						return st, err
-					}
-					for _, dr := range diff {
-						st.Mismatches++
-						lo, hi := dr.Bounds()
-						n, err := p.streamBetween(peer.Addr, p.self, t.Storage, lo, hi)
-						if err != nil {
-							return st, err
-						}
-						m, err := p.streamBetween(p.self, peer.Addr, t.Storage, lo, hi)
-						if err != nil {
-							return st, err
-						}
-						st.Streamed += n + m
-					}
+				if !whole || !t.unordered() {
+					continue
+				}
+				for _, n := range reps {
+					repaired[n.Addr] = append(repaired[n.Addr], repairedRange{Table: uint64(t.Storage), Range: tr})
 				}
 			}
 		}
+		p.tellRepaired(repaired, start)
 	}
 	if !found && (keyspace != "" || table != "") {
 		return st, fmt.Errorf("db: no table %s.%s to repair", keyspace, table)
 	}
 	return st, nil
+}
+
+// repairTokens synchronizes a range of a table on its replicas that are up: this
+// node gets what differs on the others, then gives each what differs from it.
+// So each has what any of them had. It reports whether all replicas were up.
+func (p *proxy) repairTokens(id lsm.TableID, tr lsm.TokenRange, reps []*cluster.Node, st *RepairStats) (whole bool, err error) {
+	mine, err := p.tree(p.self, "", "", id, tr)
+	if err != nil {
+		return false, err
+	}
+	theirs := map[string]*lsm.MerkleTree{}
+	pulled := false
+	whole = true
+	for _, peer := range reps {
+		if peer.Addr == p.self {
+			continue
+		}
+		if !p.g.IsAlive(peer.Addr) {
+			whole = false
+			continue
+		}
+		m, err := p.tree(peer.Addr, "", "", id, tr)
+		if err != nil {
+			return false, err
+		}
+		theirs[peer.Addr] = m
+		diff, err := mine.Diff(m)
+		if err != nil {
+			return false, err
+		}
+		for _, dr := range diff {
+			st.Mismatches++
+			lo, hi := dr.Bounds()
+			n, err := p.streamBetween(peer.Addr, p.self, id, lo, hi)
+			if err != nil {
+				return false, err
+			}
+			st.Streamed += n
+			pulled = true
+		}
+	}
+	if pulled {
+		if mine, err = p.tree(p.self, "", "", id, tr); err != nil {
+			return false, err
+		}
+	}
+	for addr, m := range theirs {
+		diff, err := mine.Diff(m)
+		if err != nil {
+			return false, err
+		}
+		for _, dr := range diff {
+			lo, hi := dr.Bounds()
+			n, err := p.streamBetween(p.self, addr, id, lo, hi)
+			if err != nil {
+				return false, err
+			}
+			st.Streamed += n
+		}
+	}
+	return whole, nil
 }
 
 // intersectTokenRanges returns the parts of ranges within segment (all of

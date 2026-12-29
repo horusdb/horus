@@ -306,9 +306,9 @@ const cdcSwitchAfter = 30 * time.Second
 
 // pickLocal chooses the replica to read a range of an unordered table from: the
 // one it was read from, whose positions are its own, unless that is gone; "" to
-// wait. Another one may have got writes long before the first was to get them,
-// at most as long as nodes keep hints: from then on its changes are sent.
-func (s *cdcStream) pickLocal(pc *cdcPiece, retention int64, reps []*cluster.Node) string {
+// wait. Another one may have got writes long before, which the first one never
+// did: its changes are sent from the start of the last repair (cdc_repaired.go).
+func (s *cdcStream) pickLocal(pc *cdcPiece, t *Table, reps []*cluster.Node) string {
 	now := time.Now()
 	i := slices.IndexFunc(reps, func(n *cluster.Node) bool { return n.HostID == pc.node })
 	if i >= 0 && len(pc.cursor) > 0 {
@@ -333,28 +333,38 @@ func (s *cdcStream) pickLocal(pc *cdcPiece, retention int64, reps []*cluster.Nod
 	}
 	to := reps[slices.IndexFunc(reps, func(n *cluster.Node) bool { return n.Addr == addr })].HostID
 	if pc.node != "" && pc.node != to && len(pc.cursor) > 0 {
-		s.rewind(pc, retention)
+		if err := s.rewind(pc, t, addr); err != nil {
+			s.avoid[addr] = now.Add(cdcAvoid)
+			return ""
+		}
 	}
 	pc.node = to
 	delete(s.lost, to)
 	return addr
 }
 
-// rewind has a piece begin again as long ago as nodes keep hints, or as its
-// changes are kept.
-func (s *cdcStream) rewind(pc *cdcPiece, retention int64) {
+// rewind has a piece begin again at the start of the last repair that the
+// replica it was read from had when it was, of which the next one, addr, knows.
+// Without one, all the changes that are kept are sent.
+func (s *cdcStream) rewind(pc *cdcPiece, t *Table, addr string) error {
 	since := pc.since
 	if since == 0 {
 		at, err := cdcPositionHLC(pc.cursor)
 		if err != nil {
-			return
+			return err
 		}
-		oldest := s.p.d.opts.Now().Add(-time.Duration(retention)*time.Second + time.Minute).UnixMicro()
-		since = min(at, max(at-s.p.opts.MaxHintWindow.Microseconds(), oldest))
+		u := func(tok int64) uint64 { return uint64(tok) ^ (1 << 63) }
+		res, err := s.p.repairStep(addr, treeRequest{Op: "since", Table: uint64(t.Storage), First: u(pc.Lo), Last: u(pc.Hi), At: at})
+		if err != nil {
+			return err
+		}
+		oldest := s.p.d.opts.Now().Add(-time.Duration(t.CDCRetention)*time.Second + time.Minute).UnixMicro()
+		since = min(at, max(res.Since, oldest))
 	}
 	pc.since = max(since, 1)
 	pc.cursor = cdcPosition(accord.Timestamp{HLC: pc.since})
 	pc.floor = pc.cursor
+	return nil
 }
 
 // replicatesKeys reports whether this node is a read replica of the keys from lo

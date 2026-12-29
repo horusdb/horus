@@ -728,7 +728,13 @@ func (p *proxy) cdcExpired(r *cdcTableRequest, cursors [][]byte) (bool, error) {
 	if t == nil {
 		return false, errBadKey
 	}
-	oldest := p.d.opts.Now().Add(-time.Duration(t.CDCRetention) * time.Second).UnixMicro()
+	keep := t.CDCRetention
+	if t.unordered() {
+		// A stream may have gone back to the oldest (cdcStream.rewind), and
+		// needs some time to get on.
+		keep += cdcSlack - 60
+	}
+	oldest := p.d.opts.Now().Add(-time.Duration(keep) * time.Second).UnixMicro()
 	for i, c := range cursors {
 		if len(c) == 0 {
 			continue
@@ -829,7 +835,7 @@ func (p *proxy) readLog(r *cdcTableRequest, safe [][]byte, rep *cdcTableReply, m
 				return true
 			}
 		}
-		if t := p.d.schema.Load().byCDC[r.Log]; t != nil && t.unordered() {
+		if t := p.d.schema.Load().byCDC[r.Log]; t != nil && t.unordered() && cdcRereads(value) {
 			reread = append(reread, len(rep.Records))
 		}
 		rep.Records = append(rep.Records, cdcRecord{key, value})

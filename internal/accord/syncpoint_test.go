@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -324,17 +325,15 @@ func TestForgottenSyncPointStatus(t *testing.T) {
 	id, err := c.node(1).SyncPoint(ctx, Range{Lo: math.MinInt64, Hi: math.MaxInt64}, false)
 	require.NoError(t, err)
 	n := c.node(0)
+	var rep *checkStatusReply
 	require.Eventually(t, func() bool {
 		n.s.lockAll()
-		defer n.s.unlockAll()
-		for _, s := range n.s.all {
-			if s.cmds[id] != nil {
-				return false
-			}
-		}
-		return true
+		known := slices.ContainsFunc(n.s.all, func(s *store) bool { return s.cmds[id] != nil })
+		n.s.unlockAll()
+		// (Not known may also be: not here yet.)
+		rep = n.s.checkStatus(id, c.keys)
+		return !known && rep.Status != NotDefined
 	}, 20*time.Second, 20*time.Millisecond, "the sync point forgotten")
-	rep := n.s.checkStatus(id, c.keys)
 	require.Equal(t, Truncated, rep.Status)
 	require.NotEmpty(t, rep.Redundant)
 	for _, b := range rep.Redundant {
@@ -1027,4 +1026,32 @@ func TestRefusedBeforeData(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+// TestDrain: a node that stops first applies the transactions it answered, but
+// waits only so long, and answers none early any more.
+func TestDrain(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 1)
+	n := c.node(0)
+	ctx := context.Background()
+	apply, applied := make(chan struct{}), make(chan struct{})
+	require.NoError(t, n.finish(ctx, &Txn{Early: true}, func(context.Context) error { <-apply; close(applied); return nil }))
+	start := time.Now()
+	n.Drain(50 * time.Millisecond)
+	require.GreaterOrEqual(t, time.Since(start), 50*time.Millisecond)
+	select {
+	case <-applied:
+		t.Fatal("applied")
+	default:
+	}
+	n = c.node(1)
+	apply2, done := make(chan struct{}), false
+	require.NoError(t, n.finish(ctx, &Txn{Early: true}, func(context.Context) error { <-apply2; done = true; return nil }))
+	time.AfterFunc(20*time.Millisecond, func() { close(apply2) })
+	n.Drain(20 * time.Second)
+	require.True(t, done)
+	now := false
+	require.NoError(t, n.finish(ctx, &Txn{Early: true}, func(context.Context) error { now = true; return nil }))
+	require.True(t, now, "answered before it was applied")
+	close(apply)
 }

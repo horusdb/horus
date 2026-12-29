@@ -466,6 +466,22 @@ func (n *Node) Start() {
 	go n.progressLog()
 }
 
+// Drain waits, at most for a time, until the transactions that this node
+// answered (Txn.Early) are applied by a quorum, which would otherwise find out
+// that it stopped and complete them, while reads wait. From then on none is
+// answered before it is applied.
+func (n *Node) Drain(timeout time.Duration) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for range cap(n.finishing) { // (and keeps its place from others)
+		select {
+		case n.finishing <- struct{}{}:
+		case <-deadline.C:
+			return
+		}
+	}
+}
+
 // Stop stops the node: it no longer sends or answers requests.
 func (n *Node) Stop() {
 	n.bgMu.Lock()

@@ -151,6 +151,16 @@ func (c *cdcChange) encode() []byte {
 	return appendBytes(append(b, kept...), row.Append(nil, removed))
 }
 
+// cdcRereads reports whether an encoded change is to be read again
+// (cdcChange.reread), without decoding its rows.
+func cdcRereads(b []byte) bool {
+	r := &recordReader{b: b}
+	r.varint() // epoch
+	r.bytes()  // suffix
+	r.bytes()  // after
+	return r.byte() == cdcReread && r.err == nil
+}
+
 func decodeCDCChange(b []byte) (*cdcChange, error) {
 	r := &recordReader{b: b}
 	c := &cdcChange{epoch: r.varint(), suffix: r.bytes()}

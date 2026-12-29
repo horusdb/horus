@@ -94,7 +94,9 @@ type DB struct {
 	// schemas are recent metadata snapshots, for transactions made at an
 	// earlier one (see pinnedSchema).
 	schemas schemaHistory
-	local   localState
+	// txnStatements are the statements of transactions, prepared.
+	txnStatements txnStatements
+	local         localState
 
 	lastTS atomic.Int64
 	// installing is the metadata being installed (for engineTableOptions).
