@@ -728,6 +728,16 @@ func (n *Node) applyTopologies(ctx context.Context, keys []Key, id TxnID, execut
 	return n.phaseTopologies(keys, id.Epoch, max(executeAt.Epoch, n.epoch())), nil
 }
 
+type appliedKey struct{}
+
+// WithApplied has a coordinator that is given the context wait for more than a
+// quorum of every shard to apply a transaction: until enough reports true of the
+// replicas that have. For reads outside Accord, at fewer replicas than a quorum
+// or at those of one data center, which are to see it.
+func WithApplied(ctx context.Context, enough func(applied func(NodeID) bool) bool) context.Context {
+	return context.WithValue(ctx, appliedKey{}, enough)
+}
+
 // persist applies the outcome at every replica, returning once a quorum
 // of every shard has applied it; the rest continues in the background, and
 // once every replica has applied it they are told it is durable.
@@ -742,8 +752,9 @@ func (n *Node) persist(ctx context.Context, ts *Topologies, id TxnID, txn *Txn, 
 
 // persistWith sends every replica a request that it answers once it
 // applied the transaction (an Apply, or a replica-executed Stable),
-// returning once a quorum of every shard has; the rest continues in the
-// background, and once every replica has applied it they are told it is
+// returning once a quorum of every shard has, and those of WithApplied; the
+// rest continues in the background, and once every replica has applied it they
+// are told it is
 // durable.
 func (n *Node) persistWith(ctx context.Context, ts *Topologies, id TxnID, t msgType, reqFor func(NodeID) any) error {
 	nodes := ts.applyNodes()
@@ -751,22 +762,32 @@ func (n *Node) persistWith(ctx context.Context, ts *Topologies, id TxnID, t msgT
 	// of either kind decode as applyReply (only Outcome is read).
 	ch := broadcast[applyReply](n.ctx, n, nodes, t, reqFor)
 	tr := newTracker(ts, (*Shard).slowQuorum)
+	applied := map[NodeID]bool{}
+	enough := func() bool { return true }
+	if f, ok := ctx.Value(appliedKey{}).(func(func(NodeID) bool) bool); ok {
+		enough = func() bool { return f(func(id NodeID) bool { return applied[id] }) }
+	}
 	got := 0
-	for ; got < len(nodes) && !tr.done(); got++ {
-		var r response[applyReply]
+	var err error
+	for ; got < len(nodes) && err == nil && !(tr.done() && enough()); got++ {
 		select {
-		case r = <-ch:
+		case r := <-ch:
+			if r.err == nil && r.reply.Outcome == ok {
+				tr.success(r.from)
+				applied[r.from] = true
+			} else {
+				tr.failure(r.from)
+			}
 		case <-ctx.Done():
-			return ErrTimeout
-		}
-		if r.err == nil && r.reply.Outcome == ok {
-			tr.success(r.from)
-		} else {
-			tr.failure(r.from)
+			err = ErrTimeout
+			got-- // (none came)
 		}
 	}
 	if !tr.done() {
 		return ErrTimeout
+	}
+	if !enough() {
+		err = ErrTimeout // but it is decided, and the others get it
 	}
 	select {
 	case n.persisting <- struct{}{}:
@@ -775,19 +796,13 @@ func (n *Node) persistWith(ctx context.Context, ts *Topologies, id TxnID, t msgT
 		// the rest to the replicas' own progress (fetching what they miss)
 		// and to durability rounds.
 		n.metrics.persistShed.Add(1)
-		return nil
+		return err
 	}
 	started := n.background(func(ctx context.Context) {
 		defer func() { <-n.persisting }()
 		// Every replica must apply it: retry those that failed (a replica
 		// that was down learns the outcome when it is back), then tell
 		// them all it is durable.
-		applied := map[NodeID]bool{}
-		for i := range tr.shards {
-			for node := range tr.ok[i] {
-				applied[node] = true
-			}
-		}
 		for ; got < len(nodes); got++ {
 			if r := <-ch; r.err == nil && r.reply.Outcome == ok {
 				applied[r.from] = true
@@ -819,7 +834,7 @@ func (n *Node) persistWith(ctx context.Context, ts *Topologies, id TxnID, t msgT
 	if !started {
 		<-n.persisting
 	}
-	return nil
+	return err
 }
 
 // partialFor returns, for a node, the dependencies of the keys it

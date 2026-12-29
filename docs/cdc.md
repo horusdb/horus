@@ -25,11 +25,12 @@ The last three are of `cdc = 'order'`.
 
 | | `cdc = true` | `cdc = 'order'` |
 | --- | --- | --- |
-| `transactional_mode` | `off` (the default) | `full` |
-| A write costs | A plain write, and a read of the old row on each replica | A transaction |
-| Changes of a row | In the order one replica got the writes | In the order they were made, the same everywhere |
+| `transactional_mode` | `mixed_reads` (the default) or `full` | `full` |
+| A write costs | A transaction, and a read of the old row on each replica | A transaction, which reads the old row |
+| Changes of a row | In the order one replica applied the writes | In the order they were made, the same everywhere |
 | `before` | The row as that replica had it | The row before the change |
-| `BEGIN TRANSACTION`, `transactions: true` | No | Yes |
+| `BEGIN TRANSACTION` | Yes: each row it changes is sent on its own | Yes |
+| `transactions: true` (the changes of a transaction together) | No | Yes |
 | Another replica takes over a stream | The changes since the last repair are sent again | Goes on where it was |
 
 What follows is of `cdc = 'order'`, unless it says otherwise.
@@ -313,8 +314,9 @@ received: raise it, as `Consumer` does.
 CREATE TABLE shop.clicks (id uuid PRIMARY KEY, page text) WITH cdc = true;
 ```
 
-Its writes are plain ones, which replicas may get in different orders, late (as a hint,
-once they are back), or by a repair. Each replica records, in the same commit log
+Its writes are transactions, like those of every table, and it takes `BEGIN TRANSACTION`.
+But a replica can also get a write by a read repair, before it applies the
+transaction, or by a repair, long after it. Each replica records, in the same commit log
 entry as the write, what it changed in the rows it has: the row after it, and what
 was different before. A stream reads each token range from one replica
 (`internal/db/cdc_unordered.go`).
@@ -323,10 +325,18 @@ was different before. A stream reads each token range from one replica
 their timestamps: the last one of a row is the row that the replica has. (The rule of
 `cdc = 'order'` that a change with a lower timestamp is ignored is wrong here.)
 
+- The rows that a transaction changes are sent each on its own, not together, and those of
+  different partitions in any order.
 - `timestamp` is when that replica got the write, by its clock, not the
   `WRITETIME`.
 - A write that changes nothing on the replica is not sent: an update that comes after a
-  newer one of the same columns, or a write that comes again.
+  newer one of the same columns (`USING TIMESTAMP`), or a write that comes again.
+- A deletion of a row that the replica does not have is sent, with only the key in
+  `before`: another replica may have had the row, and the client got it from there. So
+  a client can get a `DELETE` of a row it never had. But a deletion of a whole partition,
+  or of a range of its rows, is only sent for the rows that the replica has: those that it
+  missed can stay in a copy, if the stream goes on with that replica. Use `cdc = 'order'` if
+  that matters, or delete by the whole primary key.
 - An `INSERT` of all the columns has `before` too, and is an `INSERT` or an `UPDATE`:
   each replica looks at the old row, as the write may be older than that. (`WRITE`
   is only sent for rows written while their range moved to the node.)
@@ -351,8 +361,8 @@ what is older (`internal/db/cdc_repaired.go`).
   stream.
 - A replica that a range was moved from is replaced at once, in the same way.
 
-**Repairs** write the rows that differ one by one to these tables, rather than add files,
-so that they are recorded. That is slower.
+**Repairs** record the changes of the rows that differ, which are written one by one, or by
+an incremental repair added with those it repaired. That is slower than adding files.
 
 A clock that is set back while a node restarts can hide its next changes from streams, until it is
 past where it was.
@@ -364,16 +374,11 @@ past where it was.
 With `full`, every write is an Accord transaction: the replicas execute the
 same ones in the same order for each key, and hold the same rows when they do.
 
-- With `off`, replicas receive plain writes on their own, in different orders,
-  and some never do until a repair. There is no order of changes that replicas
-  agree on, and "the row before" depends on which one is asked.
-- With `mixed_reads`, writes are Accord transactions too, so their order is
-  the same everywhere. But plain reads repair replicas outside Accord, which
-  can give one a value before the transaction that wrote it executes there:
-  "the row before" could then be wrong. It could be supported, with care for
-  that, but is not.
-
-`cdc = 'order'` is refused on both. `cdc = true` is for `off`, without that order.
+With `mixed_reads`, writes are Accord transactions too, so their order is the
+same everywhere. But plain reads repair replicas outside Accord, which can give
+one a value before the transaction that wrote it executes there: "the row
+before" could then be wrong. It could be supported, with care for that, but is
+not. `cdc = true` is for these tables, without that order.
 
 ### Capture
 

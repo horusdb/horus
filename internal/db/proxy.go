@@ -120,6 +120,9 @@ type proxy struct {
 	// testAccord, in tests, tells which kinds of Accord messages of other
 	// nodes this one refuses.
 	testAccord atomic.Pointer[func(kind string) bool]
+	// testPlainWrites, in tests, sends writes to the replicas without Accord, as
+	// those of counters: a replica can then miss one.
+	testPlainWrites atomic.Bool
 	// testNoStreamConn, in tests, streams files in messages only.
 	testNoStreamConn atomic.Bool
 	// streamed counts the bytes of streamed files, by direction and how
@@ -924,6 +927,23 @@ func (n ackNeed) met(a acks) bool {
 	return a.total >= n.total
 }
 
+// metByAny reports whether any quorum of the replicas is enough.
+func (n ackNeed) metByAny(replicas []*cluster.Node, quorum int) bool {
+	if n.perDC == nil {
+		return quorum >= n.total
+	}
+	var all acks
+	for _, r := range replicas {
+		all.add(r)
+	}
+	for dc, need := range n.perDC {
+		if quorum-(all.total-all.perDC[dc]) < need {
+			return false
+		}
+	}
+	return true
+}
+
 // need returns what cl requires of a partition's replicas, pending ones
 // included (ConsistencyLevel.blockForWrite counts every pending replica).
 func (p *proxy) need(cl primitive.ConsistencyLevel, k *Keyspace, pending []*cluster.Node) ackNeed {
@@ -1524,7 +1544,7 @@ func (p *proxy) liveHint(payload []byte) ([]byte, bool) {
 // expiry at the same second the coordinator does, on every page and range.
 func (p *proxy) source(t *Table, id lsm.TableID, cl primitive.ConsistencyLevel, nowSec int64) (source, error) {
 	if _, err := p.d.engine.Table(id); err != nil {
-		return nil, invalidf("table %s.%s was dropped", t.Keyspace, t.Name)
+		return nil, errTableReplaced
 	}
 	switch cl {
 	case primitive.ConsistencyLevelAny:

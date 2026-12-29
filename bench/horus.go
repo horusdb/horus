@@ -5,8 +5,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -78,61 +76,19 @@ func (h *horus) stop() {
 	}
 }
 
-func (h *horus) create(ctx context.Context, table string, cdc, _ bool) error {
-	q := `CREATE TABLE bench.` + table + ` (` + columns + `)`
-	if !cdc {
-		return h.exec(ctx, q)
-	}
-	if err := h.exec(ctx, q+` WITH transactional_mode = 'full' AND cdc = 'order'`); err != nil {
-		return err
-	}
-	// Before 'order' there was, it was called true, and other values were false.
-	var on bool
-	if err := h.sessions[0].Query(`SELECT cdc FROM system_schema.tables WHERE keyspace_name = 'bench' AND table_name = ?`, table).ScanContext(ctx, &on); err != nil || on {
-		return err
-	}
-	return h.exec(ctx, `ALTER TABLE bench.`+table+` WITH cdc = true`)
-}
-
-func (h *horus) createExpiring(ctx context.Context, table string) error {
-	if err := h.create(ctx, table, true, true); err != nil {
-		return err
-	}
-	return h.defaultTTL(ctx, table)
-}
-
-// createUnordered: a horus from before it has none, and refuses it.
-func (h *horus) createUnordered(ctx context.Context, table string) (bool, error) {
-	err := h.exec(ctx, `CREATE TABLE bench.`+table+` (`+columns+`) WITH cdc = true`)
-	if err != nil && strings.Contains(err.Error(), "needs transactional_mode 'full'") {
-		return false, nil
+// create: 'mixed_reads' is the default.
+func (h *horus) create(ctx context.Context, table string, c capture) (bool, error) {
+	options := [...]string{`transactional_mode = 'mixed_reads'`, `transactional_mode = 'full' AND cdc = 'order'`, `transactional_mode = 'mixed_reads' AND cdc = true`}[c]
+	err := h.createWith(ctx, table, options)
+	if c == unordered && err != nil && strings.Contains(err.Error(), "needs transactional_mode 'off'") {
+		return false, nil // a horus from before cdc = true had transactions
 	}
 	return err == nil, err
 }
 
-func (h *horus) memory() (int64, error) {
-	var pids []int
-	for _, cmd := range h.cmds {
-		pids = append(pids, cmd.Process.Pid)
-	}
-	return memoryOf(pids), nil
-}
+func (h *horus) tells() bool { return true }
 
-func (h *horus) disk() (d disk, err error) {
-	for _, cmd := range h.cmds {
-		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/io", cmd.Process.Pid))
-		if err != nil {
-			return d, err
-		}
-		d.written += sumOf(string(b), written)
-	}
-	d.space, err = spaceOf(h.dir)
-	return d, err
-}
-
-func (h *horus) tells(kind) bool { return true }
-
-func (h *horus) stream(ctx context.Context, table string, started func(), pass func(change)) error {
+func (h *horus) stream(ctx context.Context, table string, started func(), pass func(kind)) error {
 	conn, err := grpc.NewClient(h.streams[0], grpc.WithTransportCredentials(credentials.NewTLS(h.certs.client())),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20)))
 	if err != nil {
@@ -152,33 +108,14 @@ func (h *horus) stream(ctx context.Context, table string, started func(), pass f
 		started()
 		for _, t := range m.Tables {
 			for _, c := range t.Changes {
-				out := change{}
-				text := c.After
 				switch c.Operation {
 				case changestream.Operation_INSERT, changestream.Operation_WRITE:
-					out.kind = inserted
+					pass(inserted)
 				case changestream.Operation_UPDATE:
-					out.kind = updated
-				case changestream.Operation_DELETE:
-					if out.kind, text = removed, c.Before; table == expiryTable {
-						out.kind = expired
-					}
+					pass(updated)
 				default:
 					return fmt.Errorf("unexpected change: %v", c)
 				}
-				var row struct {
-					ID   *int64
-					Note string
-					Exp  int64
-				}
-				if err := json.Unmarshal([]byte(text), &row); err != nil {
-					return err
-				}
-				if row.ID == nil {
-					return errors.New("a change without its key")
-				}
-				out.note, out.exp = row.Note, row.Exp
-				pass(out)
 			}
 		}
 	}

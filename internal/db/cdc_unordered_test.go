@@ -47,7 +47,9 @@ func TestCDCUnordered(t *testing.T) {
 		{`UPDATE ks.t SET s = 'st' WHERE p = 1`, []string{`INSERT STATIC {p=1}: {-} -> {p=1 s=st}`}},
 		{`UPDATE ks.t SET m = {'a': 1} WHERE p = 1 AND c = 2`, []string{`INSERT {p=1 c=2}: {-} -> {p=1 c=2 m={"a": 1}}`}},
 		{`UPDATE ks.t SET m = m - {'a'} WHERE p = 1 AND c = 2`, []string{`DELETE {p=1 c=2}: {p=1 c=2 m={"a": 1}} -> {-}`}},
-		{`DELETE FROM ks.t WHERE p = 1 AND c = 77`, nil},
+		// (Another replica may have had the row.)
+		{`DELETE FROM ks.t WHERE p = 1 AND c = 77`, []string{`DELETE {p=1 c=77}: {p=1 c=77} -> {-}`}},
+		{`UPDATE ks.t SET v = null WHERE p = 1 AND c = 78`, []string{`DELETE {p=1 c=78}: {p=1 c=78} -> {-}`}},
 		// (One with a condition is a transaction, on any table.)
 		{`UPDATE ks.t SET v = 11 WHERE p = 1 AND c = 1 IF v = 10`, []string{`UPDATE {p=1 c=1}: {p=1 c=1 v=10 w=x} -> {p=1 c=1 v=11 w=x}`}},
 		{`DELETE w FROM ks.t WHERE p = 1 AND c = 1`, []string{`UPDATE {p=1 c=1}: {p=1 c=1 v=11 w=x} -> {p=1 c=1 v=11}`}},
@@ -83,11 +85,8 @@ func TestCDCUnorderedRefused(t *testing.T) {
 	c := newCDCCluster(t, 1, nil)
 	c.createUnordered(1, `p int PRIMARY KEY, v int`)
 	for q, why := range map[string]string{
-		`ALTER TABLE ks.t WITH cdc = 'order' AND transactional_mode = 'full'`:                          "cdc = false first",
-		`ALTER TABLE ks.t WITH transactional_mode = 'full'`:                                            "cdc = false first",
-		`CREATE TABLE ks.a (p int PRIMARY KEY) WITH cdc = true AND transactional_mode = 'full'`:        "use cdc = 'order'",
-		`CREATE TABLE ks.a (p int PRIMARY KEY) WITH cdc = true AND transactional_mode = 'mixed_reads'`: "transactional_mode 'off'",
-		`CREATE TABLE ks.a (p int PRIMARY KEY, n counter) WITH cdc = true`:                             "counter",
+		`ALTER TABLE ks.t WITH cdc = 'order' AND transactional_mode = 'full'`: "cdc = false first",
+		`CREATE TABLE ks.a (p int PRIMARY KEY, n counter) WITH cdc = true`:    "counter",
 	} {
 		e, ok := c.exec(0, one, q).(message.Error)
 		require.True(t, ok, q)
@@ -289,6 +288,7 @@ func TestCDCUnorderedRepair(t *testing.T) {
 		t.Run(fmt.Sprintf("incremental %v", incremental), func(t *testing.T) {
 			c := newCDCCluster(t, 3, func(o *ClusterOptions) { o.CDCSwitchAfter, o.DisableHints = time.Hour, true })
 			c.createUnordered(3, `p int, c int, v int, PRIMARY KEY (p, c)`)
+			plainWrites(c.nodes)
 			s := c.latest(0)
 			refuse := true
 			c.nodes[0].proxy.testRefuseMutations.Store(&refuse)
@@ -307,8 +307,152 @@ func TestCDCUnorderedRepair(t *testing.T) {
 			got := s.next(2)
 			sort.Strings(got)
 			require.Equal(t, []string{`INSERT {p=1 c=1}: {-} -> {p=1 c=1 v=1}`, `INSERT {p=2 c=2}: {-} -> {p=2 c=2 v=2}`}, got)
+			if !incremental { // each range has its own time
+				repairs := &c.nodes[0].proxy.repairs
+				repairs.mu.Lock()
+				defer repairs.mu.Unlock()
+				require.Greater(t, len(repairs.list), 1)
+				require.Greater(t, repairs.list[1].Start, repairs.list[0].Start)
+				require.Less(t, repairs.list[0].End, repairs.list[1].End)
+			}
 		})
 	}
+}
+
+// TestCDCUnorderedTransaction: a table with cdc = true takes transactions, of
+// either transactional_mode, and each row they change is told of.
+func TestCDCUnorderedTransaction(t *testing.T) {
+	for _, mode := range []string{"mixed_reads", "full"} {
+		t.Run(mode, func(t *testing.T) {
+			c := newCDCCluster(t, 3, nil)
+			c.createUnordered(3, `p int PRIMARY KEY, v int`)
+			if mode == "full" {
+				c.ok(0, one, `ALTER TABLE ks.t WITH transactional_mode = 'full'`)
+			}
+			c.waitConverged()
+			c.ok(0, quorum, `INSERT INTO ks.t (p, v) VALUES (1, 100)`)
+			c.ok(0, quorum, `INSERT INTO ks.t (p, v) VALUES (2, 0)`)
+			var streams []*testStream
+			for i := range c.nodes {
+				require.True(t, assertEventually(5*time.Second, func() bool { return c.stored(c.nodes[i]) == 2 }))
+				streams = append(streams, c.latest(i))
+			}
+			c.ok(1, quorum, `BEGIN TRANSACTION
+				LET a = (SELECT v FROM ks.t WHERE p = 1);
+				IF a.v >= 10 THEN
+					UPDATE ks.t SET v -= 10 WHERE p = 1;
+					UPDATE ks.t SET v += 10 WHERE p = 2;
+					INSERT INTO ks.t (p, v) VALUES (3, 7);
+				END IF
+			COMMIT TRANSACTION`)
+			for _, s := range streams {
+				got := s.next(3)
+				sort.Strings(got)
+				require.Equal(t, []string{`INSERT {p=3}: {-} -> {p=3 v=7}`, `UPDATE {p=1}: {p=1 v=100} -> {p=1 v=90}`, `UPDATE {p=2}: {p=2 v=0} -> {p=2 v=10}`}, got)
+			}
+			// (What a client gives as time is not for 'full'.)
+			_, refused := c.exec(0, quorum, `UPDATE ks.t USING TIMESTAMP 5 SET v = 1 WHERE p = 9`).(message.Error)
+			require.Equal(t, mode == "full", refused)
+		})
+	}
+}
+
+// TestCDCUnorderedRepairedOnce: what an incremental repair brought a replica is
+// repaired there too: the next one has nothing to do.
+func TestCDCUnorderedRepairedOnce(t *testing.T) {
+	c := newCDCCluster(t, 3, func(o *ClusterOptions) { o.DisableHints = true })
+	c.createUnordered(3, `p int, c int, v int, PRIMARY KEY (p, c)`)
+	plainWrites(c.nodes)
+	c.waitConverged()
+	s := c.latest(0)
+	for p := range 100 {
+		c.ok(1, all, fmt.Sprintf(`INSERT INTO ks.t (p, c, v) VALUES (%d, 0, 1)`, p))
+	}
+	s.next(100)
+	refuse := true
+	for only := range 3 {
+		for i, d := range c.nodes {
+			if d.proxy.testRefuseMutations.Store(nil); i != only {
+				d.proxy.testRefuseMutations.Store(&refuse)
+			}
+		}
+		c.ok(only, one, fmt.Sprintf(`INSERT INTO ks.t (p, c, v) VALUES (%d, 1, 1) USING TTL 10`, only))
+		time.Sleep(100 * time.Millisecond)
+	}
+	for _, d := range c.nodes {
+		d.proxy.testRefuseMutations.Store(nil)
+	}
+	st, err := c.nodes[0].RepairIncremental("ks")
+	require.NoError(t, err)
+	require.Positive(t, st.Mismatches)
+	for _, d := range c.nodes {
+		require.Equal(t, 103, c.stored(d))
+	}
+	for i := range c.nodes {
+		st, err = c.nodes[i].RepairIncremental("ks")
+		require.NoError(t, err)
+		require.Zero(t, st.Mismatches)
+		require.Zero(t, st.Validated)
+	}
+	// Only what was new here is told, and that it expires.
+	got := s.next(6)
+	sort.Strings(got)
+	require.Equal(t, []string{
+		`DELETE {p=0 c=1}: {p=0 c=1 v=1} -> {-}`, `DELETE {p=1 c=1}: {p=1 c=1 v=1} -> {-}`, `DELETE {p=2 c=1}: {p=2 c=1 v=1} -> {-}`,
+		`INSERT {p=0 c=1}: {-} -> {p=0 c=1 v=1}`, `INSERT {p=1 c=1}: {-} -> {p=1 c=1 v=1}`, `INSERT {p=2 c=1}: {-} -> {p=2 c=1 v=1}`}, got)
+	require.Empty(t, s.queue)
+}
+
+// TestCDCUnorderedDeleteElsewhere: a row that only the replica a stream reads got
+// is deleted on the others only, and that replica is lost: the next one tells of
+// the deletion, though it never had the row.
+func TestCDCUnorderedDeleteElsewhere(t *testing.T) {
+	c := newCDCCluster(t, 3, func(o *ClusterOptions) {
+		o.CDCSwitchAfter, o.DisableHints, o.CDCClockSkew = 200*time.Millisecond, true, 100*time.Millisecond
+	})
+	c.createUnordered(3, `p int, c int, v int, PRIMARY KEY (p, c)`)
+	plainWrites(c.nodes)
+	f := c.keepCopy(changestream.Start_START_LATEST)
+	require.True(t, assertEventually(10*time.Second, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return !f.moved.IsZero() }))
+	refuse := true
+	except := func(n int, no bool) { // only n refuses, or all others do
+		for i, d := range c.nodes {
+			if d.proxy.testRefuseMutations.Store(nil); (i == n) == no {
+				d.proxy.testRefuseMutations.Store(&refuse)
+			}
+		}
+	}
+	for n := range c.nodes {
+		except(n, false)
+		for p := range 20 {
+			c.ok(n, one, fmt.Sprintf(`INSERT INTO ks.t (p, c, v) VALUES (%d, %d, 1)`, p, n))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	// Each range is read from one replica, not all from the same one.
+	require.True(t, assertEventually(10*time.Second, func() bool { return len(f.copy()) == 20 }))
+	had := f.copy()
+	count := map[int]int{}
+	k := 0
+	for _, r := range had {
+		var p, n, v int
+		_, _ = fmt.Sscan(r, &p, &n, &v)
+		if count[n]++; count[n] > count[k] {
+			k = n
+		}
+	}
+	except(k, true)
+	for p := range 20 {
+		c.ok((k+1)%3, quorum, fmt.Sprintf(`DELETE FROM ks.t WHERE p = %d AND c = %d`, p, k))
+	}
+	time.Sleep(200 * time.Millisecond)
+	for _, d := range c.nodes {
+		d.proxy.testRefuseMutations.Store(nil)
+	}
+	c.kill(k)
+	require.True(t, assertEventually(20*time.Second, func() bool {
+		return !slices.ContainsFunc(f.copy(), func(r string) bool { return strings.HasSuffix(r, fmt.Sprintf(" %d 1", k)) })
+	}), "%v", f.copy())
 }
 
 // TestCDCUnorderedSwitchAfterRepair: a stream that goes on with another replica
@@ -327,6 +471,7 @@ func TestCDCUnorderedSwitchAfterRepair(t *testing.T) {
 				o.CDCSwitchAfter, o.DisableHints, o.MaxHintWindow, o.CDCClockSkew = 200*time.Millisecond, true, time.Millisecond, skew
 			})
 			c.createUnordered(3, `p int, c int, v int, PRIMARY KEY (p, c)`)
+			plainWrites(c.nodes)
 			f := c.keepCopy(changestream.Start_START_LATEST)
 			require.True(t, assertEventually(10*time.Second, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return !f.moved.IsZero() }))
 			has := func(want ...string) {

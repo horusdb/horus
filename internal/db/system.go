@@ -5,7 +5,6 @@ package db
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -379,7 +378,7 @@ func tableRows(d *DB) []map[string][]byte {
 				"read_repair":                 textV(p.ReadRepair),
 				"read_repair_chance":          doubleV(0),
 				"speculative_retry":           textV(p.SpeculativeRetry),
-				"transactional_mode":          textV(cmp.Or(p.TransactionalMode, txnModeOff)),
+				"transactional_mode":          textV(p.TransactionalMode),
 			})
 		}
 	}

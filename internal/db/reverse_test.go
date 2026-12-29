@@ -133,6 +133,7 @@ func TestClusterReversedReads(t *testing.T) {
 	c.waitConverged()
 	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
 	c.ok(0, quorum, "CREATE TABLE ks.t (p int, c int, v int, PRIMARY KEY (p, c))")
+	plainWrites(c.nodes)
 	for i := 0; i < 1500; i++ {
 		c.ok(i%3, quorum, "INSERT INTO ks.t (p, c, v) VALUES (1, ?, ?)", i, i)
 	}

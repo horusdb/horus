@@ -249,9 +249,10 @@ node, the coordinator in a cluster.
   data center, for reads and writes; writes also wait for pending
   replicas on top of any consistency level (blockForWrite).
 - **Lightweight transactions** are Accord transactions on every table
-  (Paxos was removed; see `docs/accord.md`). Tables whose other writes
-  bypass Accord (`transactional_mode` `off`, the default) have their
-  conditions read at QUORUM by the executing replica (interop reads). SERIAL
+  (Paxos was removed; see `docs/accord.md`), as are all writes but those of
+  counters. Conditions on tables whose plain reads bypass Accord
+  (`transactional_mode` `mixed_reads`, the default) are read at QUORUM by the
+  executing replica (interop reads). SERIAL
   reads first run an Accord read-only transaction, then read at QUORUM.
 - Drivers see the cluster through `system.peers`/`peers_v2` and route
   token-aware.

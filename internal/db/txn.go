@@ -153,10 +153,10 @@ func (d *DB) prepareTransaction(s *Schema, session string, st *cql.Transaction, 
 	}
 	checkTable := func(t *Table, kind, src string) error {
 		switch {
-		case !t.accordManaged():
-			return invalidf(txnDisabledOnTable, kind, src)
 		case t.IsCounter():
 			return invalidf(txnNoCounters, kind, src)
+		case !t.accordManaged():
+			return invalidf(txnDisabledOnTable, kind, src)
 		}
 		return nil
 	}

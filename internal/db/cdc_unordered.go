@@ -5,6 +5,7 @@ package db
 
 import (
 	"bytes"
+	"errors"
 	"hash/crc32"
 	"math"
 	"slices"
@@ -17,11 +18,10 @@ import (
 	"github.com/horusdb/horus/internal/storage/row"
 )
 
-// Tables with cdc = true (docs/cdc.md, "cdc = true"): their writes are plain
-// ones, which the replicas are not agreed on the order of. Each replica records
-// the change a write makes to the rows as it has them, when it gets it: from a
-// client, late as a hint, or from a repair. A write that changes nothing here is
-// not recorded.
+// Tables with cdc = true (docs/cdc.md, "cdc = true"): each replica
+// records the change a write makes to the rows as it has them, when it gets it:
+// when it applies the transaction, or from a repair, which can come before or
+// long after that. A write that changes nothing here is not recorded.
 //
 // The records are like those of cdc = 'order' (cdc_log.go), but for their
 // position, which is of this replica's clock: a stream reads a range from one
@@ -232,19 +232,37 @@ func (p *proxy) expireLocal(t *Table, prefix []byte, rows [][]byte) error {
 	return err
 }
 
-// repairRows writes the rows of files another replica sent in a repair, one by
-// one, to have the changes they make recorded. (Files are added to the table
-// whole otherwise: its commit log does not get them.)
-func (p *proxy) repairRows(t *Table, paths []string) error {
+// repairRows writes the rows of files another replica sent in a repair that are
+// not here as they are there, to have the changes they make recorded. (Files are
+// added to the table whole otherwise: its commit log does not get them.) In an
+// incremental repair they are added to the session's pending set: like any other
+// write, they would be new to the next repair.
+func (p *proxy) repairRows(t *Table, lt *lsm.Table, paths []string, repair string) error {
 	var ws []write
 	size := 0
 	flush := func() error {
-		err := p.d.applyLogged(ws, nil)
+		if len(ws) == 0 {
+			return nil
+		}
+		var err error
+		if repair == "" {
+			err = p.d.applyLogged(ws, nil)
+		} else if err = p.touchRepair(repair); err == nil {
+			err = p.d.addPending(lt, repair, ws)
+		}
+		if err == nil && repair != "" && p.touchRepair(repair) != nil {
+			// (See fetchFiles.)
+			_, _ = lt.FinishRepair(repair, 0)
+			err = errUnknownRepairSession
+		}
 		ws, size = nil, 0
 		return err
 	}
 	for _, path := range paths {
 		if err := lsm.ReadFile(p.d.fs, path, func(key, value []byte) error {
+			if has, err := hasRow(lt, key, value); err != nil || has {
+				return err
+			}
 			ws = append(ws, write{table: t.Storage, key: slices.Clone(key), value: slices.Clone(value), token: tokenOf(key)})
 			if size += len(key) + len(value); size < 1<<20 {
 				return nil
@@ -253,8 +271,63 @@ func (p *proxy) repairRows(t *Table, paths []string) error {
 		}); err != nil {
 			return err
 		}
+		if err := flush(); err != nil { // (addPending needs them in order)
+			return err
+		}
 	}
-	return flush()
+	return nil
+}
+
+// hasRow reports whether writing value to a key would leave it as it is.
+func hasRow(lt *lsm.Table, key, value []byte) (bool, error) {
+	old, err := lt.Get(key)
+	if errors.Is(err, lsm.ErrNotFound) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	if bytes.Equal(old, value) {
+		return true, nil
+	}
+	merged, err := row.Merge(nil, old, value)
+	return bytes.Equal(old, merged), err
+}
+
+// addPending adds rows of an unordered table, in key order, to the pending set
+// of an incremental repair, and the records of the changes they make to the
+// commit log. The records are durable first: after a crash there may be some of
+// rows that did not get here, which the next repair brings again.
+func (d *DB) addPending(lt *lsm.Table, repair string, rows []write) error {
+	c, done, err := d.captureLocal(rows, false)
+	defer func() { done() }()
+	if err != nil {
+		return err
+	}
+	b := lsm.NewBatch()
+	for _, w := range c.rows {
+		b.Put(w.table, w.key, w.value)
+	}
+	for _, r := range c.records {
+		b.Log(r.table, r.key, r.value)
+	}
+	entries := make([]lsm.Entry, len(rows))
+	for i, w := range rows {
+		entries[i] = lsm.Entry{Key: w.key, Value: w.value}
+	}
+	d.tableMu.RLock()
+	noted, err := d.expiry.note(b, append(slices.Clip(rows), c.rows...))
+	if err == nil {
+		err = d.engine.Apply(b, lsm.Sync)
+	}
+	if err == nil {
+		err = lt.AddPending(repair, entries)
+	}
+	noted()
+	d.tableMu.RUnlock()
+	if err == nil && len(c.records) > 0 {
+		d.proxy.cdc.appliedAll(c.keys)
+	}
+	return err
 }
 
 // rereadRecord returns, for a record of a change to a row that was not all here
@@ -267,8 +340,11 @@ func (d *DB) rereadRecord(log lsm.TableID, key, value []byte) ([]byte, error) {
 	c.reread, c.unread = false, true
 	t := d.schema.Load().byCDC[log]
 	_, _, pk, err := parseCDCKey(key)
-	if err != nil || t == nil {
+	if err != nil {
 		return nil, err
+	}
+	if t == nil {
+		return c.encode(), nil // (so is its log, at any moment)
 	}
 	prefix := partitionPrefix(pk)
 	f := &footprint{limit: limitNone}

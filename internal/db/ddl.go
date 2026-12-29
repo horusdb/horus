@@ -403,7 +403,7 @@ func alterTable(k *Keyspace, t *Table, st *cql.AlterTable) (*Table, error) {
 		return nil, err
 	}
 	nt.index()
-	return &nt, nil
+	return &nt, nt.setMode(st.Properties)
 }
 
 func cloneColumns(cs []*Column) []*Column {

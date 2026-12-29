@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/datastax/go-cassandra-native-protocol/primitive"
+
 	"github.com/horusdb/horus/internal/accord"
 	"github.com/horusdb/horus/internal/cluster"
 	"github.com/horusdb/horus/internal/storage/lsm"
@@ -738,7 +740,7 @@ func (p *proxy) expirePartition(t *Table, prefix []byte, notes []expiryNote, now
 		return over, p.expireLocal(t, prefix, rows) // each replica has its own changes
 	}
 	u := &accordUpdate{Mode: expireMode, Rows: rows, NowSec: now}
-	_, _ = p.accordCoordinate(u, []accord.Key{accordKey(t.Storage, pk)}, accord.Write)
+	_, _ = p.accordCoordinate(u, []accord.Key{accordKey(t.Storage, pk)}, accord.Write, primitive.ConsistencyLevelQuorum)
 	return over, nil
 }
 

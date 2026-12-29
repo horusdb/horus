@@ -24,7 +24,7 @@ func TestTransactions(t *testing.T) {
 	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
 	s.ok("CREATE TABLE ks.acct (id int PRIMARY KEY, balance int, owner text) WITH transactional_mode = 'full'")
 	s.ok("CREATE TABLE ks.log (id int, seq int, note text, PRIMARY KEY (id, seq)) WITH transactional_mode = 'full'")
-	s.ok("CREATE TABLE ks.plain (k int PRIMARY KEY, v int)")
+	s.ok("CREATE TABLE ks.counts (k int PRIMARY KEY, n counter)")
 	s.ok("INSERT INTO ks.acct (id, balance, owner) VALUES (1, 100, 'a')")
 	s.ok("INSERT INTO ks.acct (id, balance, owner) VALUES (2, 50, 'b')")
 
@@ -98,7 +98,7 @@ func TestTransactions(t *testing.T) {
 	require.Equal(t, []string{"0x00000003000000040000000100000004000000020000000400000003"}, s.rows("SELECT l FROM ks.lists WHERE k = 1"), "[1, 2, 3]")
 
 	// TransactionStatement's validation.
-	s.fails("BEGIN TRANSACTION SELECT * FROM ks.plain WHERE k = 1; COMMIT TRANSACTION", "Accord transactions are disabled on table")
+	s.fails("BEGIN TRANSACTION SELECT * FROM ks.counts WHERE k = 1; COMMIT TRANSACTION", "Counter columns cannot be accessed within a transaction")
 	s.fails("BEGIN TRANSACTION LET l = (SELECT * FROM ks.log WHERE id = 1); SELECT l.note; COMMIT TRANSACTION", "SELECT must specify either all primary key elements")
 	s.fails("BEGIN TRANSACTION SELECT * FROM ks.acct; COMMIT TRANSACTION", "Range queries are not allowed")
 	s.fails("BEGIN TRANSACTION UPDATE ks.acct SET balance = 1 WHERE id = 1 IF balance = 2; COMMIT TRANSACTION", "may not specify their own conditions")

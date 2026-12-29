@@ -1,9 +1,9 @@
 # Copyright 2026 horusdb
 # SPDX-License-Identifier: Apache-2.0
 
-# Benchmark (bench/README.md) on every pull request: Horus with the pull request,
-# Horus without it, Vitess and Cassandra, without and with change data capture,
-# one at a time on the same machine. The result is a comment on the pull request.
+# Benchmark (bench/README.md) on every pull request: transactions of several
+# rows in Horus with the pull request, Horus without it, Vitess and Cassandra,
+# without and with change data capture, one at a time on the same machine. The result is a comment on the pull request.
 #
 # bench runs the pull request's code and may only read; comment, which may write
 # comments, runs none of it.

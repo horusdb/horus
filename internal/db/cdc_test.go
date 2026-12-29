@@ -480,7 +480,7 @@ func TestCDCRefused(t *testing.T) {
 	require.Equal(t, codes.InvalidArgument, status.Code(c.stream(0, &changestream.StreamRequest{Tables: selects("u", "u")}).err()))
 	require.Equal(t, codes.InvalidArgument, status.Code(c.stream(0, &changestream.StreamRequest{Tables: []*changestream.TableRequest{}}).err()))
 	c.ok(0, one, `ALTER TABLE ks.t WITH cdc = 'order'`)
-	refused(`ALTER TABLE ks.t WITH transactional_mode = 'off'`, "cdc = false first")
+	refused(`ALTER TABLE ks.t WITH transactional_mode = 'mixed_reads'`, "cdc = false first")
 	refused(`ALTER KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}`, "has cdc enabled")
 	require.Equal(t, codes.InvalidArgument, status.Code(c.stream(0, &changestream.StreamRequest{Position: &changestream.Position{Parts: []*changestream.Position_Part{{}}}}).err()))
 

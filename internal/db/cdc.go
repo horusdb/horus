@@ -113,13 +113,10 @@ func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
 		return nil
 	}
 	full := nt.Params.TransactionalMode == txnModeFull
-	off := nt.Params.TransactionalMode == txnModeOff || nt.Params.TransactionalMode == ""
 	if nt.CDCLog != 0 {
 		switch {
 		case old != nil && old.CDCLog != 0 && old.Params.CDC != nt.Params.CDC:
 			return invalidf("cdc is %s: set cdc = false first", old.cdcOption())
-		case nt.Params.CDC == cdcOn && !off:
-			return invalidf("cdc = true needs transactional_mode 'off': set cdc = false first")
 		case nt.Params.CDC == cdcOrder && !full:
 			return invalidf("cdc needs transactional_mode 'full': set cdc = false first")
 		}
@@ -133,8 +130,6 @@ func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
 	switch {
 	case d.proxy == nil:
 		return invalidf("cdc needs a node of a cluster (-listen-address)")
-	case nt.Params.CDC == cdcOn && !off:
-		return invalidf("cdc = true needs transactional_mode 'off': with 'full', use cdc = 'order'")
 	case nt.Params.CDC == cdcOrder && !full:
 		return invalidf("cdc = 'order' needs transactional_mode 'full': only Accord gives the changes one order on every replica (cdc = true does without)")
 	case nt.IsCounter():
@@ -227,10 +222,10 @@ func cdcLogOf(sc *Schema, k accord.Key) lsm.TableID {
 	return 0
 }
 
-// errTableReplaced: a transaction wrote nothing because its table was
-// truncated or dropped meanwhile. The statement runs again (DB.Execute), on
+// errTableReplaced: a transaction wrote nothing, or a read found nothing to
+// read, because the table was truncated or dropped meanwhile. The statement runs again (DB.Execute), on
 // the table there is now.
-var errTableReplaced = invalidf("A table was truncated or dropped during the transaction; retry it")
+var errTableReplaced = invalidf("A table was truncated or dropped during the statement; retry it")
 
 // replaced reports whether the storage of one of the keys is no more.
 func (d *DB) replaced(keys []accord.Key) bool {
@@ -783,6 +778,10 @@ func (im *images) changes(t *Table, p []byte, writes []write, at, nowSec int64, 
 		}
 		if im.unread || before != nil || after != nil {
 			changes = append(changes, &cdcChange{suffix: []byte(suffix), unread: im.unread, before: before, after: after})
+		} else if t.unordered() && !bytes.Equal(old, merged) {
+			// There is no row, and there was none here. But another replica
+			// may have had it and told of it, which this one never got.
+			changes = append(changes, &cdcChange{suffix: []byte(suffix), unread: true})
 		}
 	}
 	return changes, expired, nil

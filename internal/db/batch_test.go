@@ -5,6 +5,7 @@ package db
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,9 +16,8 @@ import (
 
 // TestLoggedBatchAtomic: a LOGGED batch over several partitions is all or
 // nothing (there is no batchlog: it runs as an Accord transaction). With
-// the replica of one partition down, it fails and writes nothing; an
-// UNLOGGED batch writes what it can, as in Cassandra. Client timestamps
-// are kept.
+// the replica of one partition down, it fails and writes nothing. So does an
+// UNLOGGED one. USING TIMESTAMP is kept.
 func TestLoggedBatchAtomic(t *testing.T) {
 	c := newTestCluster(t, 3)
 	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
@@ -53,58 +53,79 @@ func TestLoggedBatchAtomic(t *testing.T) {
 	wt := c.values(1, quorum, fmt.Sprintf("SELECT WRITETIME(v) FROM ks.kv WHERE k = %d", b))
 	require.Equal(t, []string{"\x00\x00\x00\x00\x00\x00\x03\xe8"}, wt, "the batch's timestamp, 1000")
 
-	// b2's replica is up but refuses plain writes (as if it crashed or
-	// timed out mid-batch).
-	yes := true
-	c.nodes[2].proxy.testRefuseMutations.Store(&yes)
-	res := c.exec(0, one, fmt.Sprintf("BEGIN BATCH INSERT INTO ks.kv (k, v) VALUES (%d, 'logged') INSERT INTO ks.kv (k, v) VALUES (%d, 'logged') APPLY BATCH", a, b2))
-	if _, failed := res.(message.Error); failed {
-		require.Equal(t, []string{"a"}, c.values(0, one, fmt.Sprintf("SELECT v FROM ks.kv WHERE k = %d", a)), "a failed logged batch wrote nothing")
-	} else {
-		require.Equal(t, []string{"logged"}, c.values(0, one, fmt.Sprintf("SELECT v FROM ks.kv WHERE k = %d", a)))
-		require.Equal(t, []string{"logged"}, c.values(0, one, fmt.Sprintf("SELECT v FROM ks.kv WHERE k = %d", b2)), "all of the logged batch")
-	}
-	// An unlogged batch is not atomic, as in Cassandra.
-	res = c.exec(0, one, fmt.Sprintf("BEGIN UNLOGGED BATCH INSERT INTO ks.kv (k, v) VALUES (%d, 'unlogged') INSERT INTO ks.kv (k, v) VALUES (%d, 'unlogged') APPLY BATCH", a, b2))
-	_, failed := res.(message.Error)
-	require.True(t, failed)
-	require.Equal(t, []string{"unlogged"}, c.values(0, one, fmt.Sprintf("SELECT v FROM ks.kv WHERE k = %d", a)))
+	// An unlogged one is a transaction too.
+	c.ok(0, one, fmt.Sprintf("BEGIN UNLOGGED BATCH INSERT INTO ks.kv (k, v) VALUES (%d, 'both') INSERT INTO ks.kv (k, v) VALUES (%d, 'both') APPLY BATCH", a, b2))
+	require.Equal(t, []string{"both"}, c.values(0, one, fmt.Sprintf("SELECT v FROM ks.kv WHERE k = %d", a)))
+	require.Equal(t, []string{"both"}, c.values(0, one, fmt.Sprintf("SELECT v FROM ks.kv WHERE k = %d", b2)))
+	// If the replica of one of its rows refuses it, there is none of it.
+	refuse := func(string) bool { return true }
+	c.nodes[2].proxy.testAccord.Store(&refuse)
+	res := c.exec(0, one, fmt.Sprintf("BEGIN BATCH INSERT INTO ks.kv (k, v) VALUES (%d, 'half') INSERT INTO ks.kv (k, v) VALUES (%d, 'half') APPLY BATCH", a, b2))
+	require.Implements(t, (*message.Error)(nil), res)
+	require.Equal(t, []string{"both"}, c.values(0, one, fmt.Sprintf("SELECT v FROM ks.kv WHERE k = %d", a)))
 }
 
-// TestClientTimestampZero: a client timestamp of 0 is a timestamp, not
-// "none" (it was replaced with the clock's), for a write and for a logged
-// batch over several partitions (run as an Accord transaction).
-func TestClientTimestampZero(t *testing.T) {
+// TestClientTimestamp: cells have the timestamp of USING TIMESTAMP, 0 too, of a
+// statement and of a batch, and an older one does not win. The one that drivers
+// send with every request is not used: writes are ordered by Accord.
+func TestClientTimestamp(t *testing.T) {
 	c := newTestCluster(t, 3)
-	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
 	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
-	k := c.nodes[0].schema.Load().Keyspaces["ks"]
-	owner := func(i int) string {
-		pk := []byte{byte(i >> 24), byte(i >> 16), byte(i >> 8), byte(i)}
-		return c.nodes[0].proxy.ring.Load().Replicas(k.Replication, Token(pk))[0].Addr
+	written := func(k int) []string {
+		return c.values(1, quorum, fmt.Sprintf("SELECT WRITETIME(v) FROM ks.kv WHERE k = %d", k))
 	}
-	a, b := 0, -1
-	for i := 1; i < 1000 && b < 0; i++ {
-		if owner(i) != owner(a) {
-			b = i
+	zero := []string{"\x00\x00\x00\x00\x00\x00\x00\x00"}
+	c.ok(0, quorum, "INSERT INTO ks.kv (k, v) VALUES (1, 'a') USING TIMESTAMP 0")
+	c.ok(0, quorum, "BEGIN BATCH USING TIMESTAMP 0 INSERT INTO ks.kv (k, v) VALUES (2, 'a'); INSERT INTO ks.kv (k, v) VALUES (3, 'a'); APPLY BATCH")
+	for k := 1; k <= 3; k++ {
+		require.Equal(t, zero, written(k), "key %d", k)
+	}
+	c.ok(0, quorum, "UPDATE ks.kv SET v = 'b' WHERE k = 1")
+	c.ok(0, quorum, "UPDATE ks.kv USING TIMESTAMP 5 SET v = 'old' WHERE k = 1")
+	require.Equal(t, []string{"b"}, c.values(1, quorum, "SELECT v FROM ks.kv WHERE k = 1"))
+	d, at := c.nodes[0], int64(0)
+	res := d.Execute(mustPrepare(t, d, "INSERT INTO ks.kv (k, v) VALUES (4, 'a')"), &RequestOptions{Consistency: quorum, Timestamp: &at})
+	require.NotImplements(t, (*message.Error)(nil), res)
+	require.NotEqual(t, zero, written(4))
+}
+
+// TestWriteConsistency: a write is answered once as many replicas as its
+// consistency level asks for have applied it, not only a quorum of all, as reads
+// of transactional_mode 'mixed_reads' ask some of them only.
+func TestWriteConsistency(t *testing.T) {
+	c := newTestCluster(t, 4, "dc1", "dc1", "dc2", "dc2")
+	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 2, 'dc2': 2}")
+	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
+	c.ok(0, quorum, "CREATE TABLE ks.acc (k int PRIMARY KEY, v text) WITH transactional_mode = 'full'")
+	local, each := primitive.ConsistencyLevelLocalQuorum, primitive.ConsistencyLevelEachQuorum
+	fails := func(node int, cl primitive.ConsistencyLevel, q string) bool {
+		res := c.exec(node, cl, q)
+		_, bad := res.(message.Error)
+		return bad
+	}
+	c.ok(0, all, "INSERT INTO ks.kv (k, v) VALUES (1, '0')")
+	// A replica in dc1 gets no outcomes: a quorum of all (3 of 4) has them, one of
+	// dc1 (2 of 2) has not.
+	slow := func(kind string) bool { return strings.Contains(kind, "Apply") || strings.Contains(kind, "Commit") }
+	c.nodes[1].proxy.testAccord.Store(&slow)
+	for _, x := range []struct {
+		node int
+		cl   primitive.ConsistencyLevel
+		ok   bool
+	}{{0, quorum, true}, {0, one, true}, {2, local, true}, {0, local, false}, {0, each, false}, {2, all, false}} {
+		for _, q := range []string{"UPDATE ks.kv SET v = '1' WHERE k = 1", "UPDATE ks.kv SET v = '1' WHERE k = 1 IF v IN ('0', '1')"} {
+			require.Equal(t, !x.ok, fails(x.node, x.cl, q), "%s from node %d at %v", q, x.node, x.cl)
 		}
 	}
-	require.GreaterOrEqual(t, b, 0)
-	d := c.nodes[0]
-	zero := int64(0)
-	ins := mustPrepare(t, d, "INSERT INTO ks.kv (k, v) VALUES (?, ?)")
-	val := func(i int, s string) []*primitive.Value {
-		return []*primitive.Value{primitive.NewValue([]byte{byte(i >> 24), byte(i >> 16), byte(i >> 8), byte(i)}), primitive.NewValue([]byte(s))}
+	require.False(t, fails(0, local, "UPDATE ks.acc SET v = '1' WHERE k = 1"), "reads of it are transactions")
+	c.nodes[1].proxy.testAccord.Store(nil)
+	for i := range 20 {
+		c.ok(0, local, "INSERT INTO ks.kv (k, v) VALUES (?, '7')", 100+i)
+		require.Equal(t, "7", c.localValue(1, fmt.Sprintf("SELECT v FROM ks.kv WHERE k = %d", 100+i)))
 	}
-	res := d.Execute(ins, &RequestOptions{Values: val(1000, "single"), Consistency: quorum, Timestamp: &zero})
-	require.NotImplements(t, (*message.Error)(nil), res)
-	require.Eventually(t, func() bool {
-		res := d.ExecuteBatch(primitive.BatchTypeLogged, []BatchChild{{Prepared: ins, Values: val(a, "a")}, {Prepared: ins, Values: val(b, "b")}},
-			&RequestOptions{Consistency: quorum, Timestamp: &zero})
-		_, failed := res.(message.Error)
-		return !failed
-	}, 30*time.Second, 100*time.Millisecond)
-	for _, key := range []int{1000, a, b} {
-		require.Equal(t, []string{"\x00\x00\x00\x00\x00\x00\x00\x00"}, c.values(1, quorum, fmt.Sprintf("SELECT WRITETIME(v) FROM ks.kv WHERE k = %d", key)), "key %d", key)
-	}
+	c.stop(1)
+	require.Eventually(t, func() bool { return !c.nodes[0].proxy.g.IsAlive(c.addrs[1]) }, 5*time.Second, 10*time.Millisecond)
+	require.IsType(t, (*message.Unavailable)(nil), c.exec(0, local, "UPDATE ks.kv SET v = '2' WHERE k = 1"))
+	c.ok(0, quorum, "UPDATE ks.kv SET v = '2' WHERE k = 1")
 }

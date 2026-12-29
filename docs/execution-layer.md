@@ -47,7 +47,7 @@ Unprepared QUERY messages go through the same path and the same cache.
 | ALTER TABLE ADD/DROP/RENAME/WITH | `AlterTableStatement` | a dropped column's cells are ignored; re-adding gives a new column |
 | DROP TABLE, TRUNCATE | `DropTableStatement`, `TruncateStatement` | TRUNCATE switches the table to new, empty storage |
 | INSERT, UPDATE, DELETE | `ModificationStatement` | USING TTL/TIMESTAMP, default_time_to_live, IN on keys, static columns, row/range/partition deletions |
-| BATCH (CQL and protocol) | `BatchStatement` | one timestamp; on a node, one engine batch. In a cluster, LOGGED batches over several partitions are one Accord transaction (atomic, no batchlog); UNLOGGED, COUNTER and single-partition ones are plain writes (`docs/accord.md`) |
+| BATCH (CQL and protocol) | `BatchStatement` | one timestamp; on a node, one engine batch. In a cluster, every batch is one Accord transaction, LOGGED or UNLOGGED (atomic, no batchlog), but those of counters (`docs/accord.md`) |
 | IF NOT EXISTS / IF EXISTS / IF conditions | `CQL3CasRequest`, `StorageProxy.cas` | single partition; Accord transactions in a cluster (Paxos was removed), a striped lock on a single node |
 | SELECT | `SelectStatement` | see below |
 | DESCRIBE | `DescribeStatement` | KEYSPACES, TABLES, KEYSPACE, TABLE, SCHEMA, CLUSTER (cqlsh 6 uses it) |
