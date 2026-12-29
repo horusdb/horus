@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	changestream "github.com/horusdb/horus/changestream"
+	"github.com/horusdb/horus/internal/cluster"
 	"github.com/horusdb/horus/internal/storage/lsm"
 )
 
@@ -226,4 +227,26 @@ func TestCDCDiskFull(t *testing.T) {
 
 func (c *cdcCluster) session(node int) *session {
 	return &session{t: c.t.(*testing.T), d: c.nodes[node], cl: primitive.ConsistencyLevelQuorum}
+}
+
+// TestDiskFullJoining: the disk of a node that a range is moving to counts too,
+// as it gets the writes.
+func TestDiskFullJoining(t *testing.T) {
+	nodes := map[string]*cluster.Node{
+		"a": {Addr: "a", HostID: "a", Tokens: []int64{0}, Status: cluster.StatusNormal},
+		"b": {Addr: "b", HostID: "b", Tokens: []int64{1000}, Status: cluster.StatusJoining},
+	}
+	tbl := &Table{Keyspace: "ks", Name: "t", Storage: 7}
+	s := &Schema{Nodes: nodes, byStorage: map[lsm.TableID]*Table{7: tbl}, Keyspaces: map[string]*Keyspace{
+		"ks": {Name: "ks", Replication: map[string]string{"class": "SimpleStrategy", "replication_factor": "1"}}}}
+	d := &DB{proxy: &proxy{}}
+	d.schema.Store(s)
+	pl := placementOf(s)
+	d.proxy.place.Store(pl)
+	d.proxy.ring.Store(pl.ring)
+	d.disk.fullNodes.Store(&map[string]bool{"b": true})
+	require.ErrorContains(t, d.checkRoom(7, 500), "node b") // (0, 1000] moves to b
+	require.NoError(t, d.checkRoom(7, 2000))
+	d.disk.fullNodes.Store(nil)
+	require.NoError(t, d.checkRoom(7, 500))
 }
