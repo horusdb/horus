@@ -397,6 +397,13 @@ func (t *Table) rewriteImported(ext []*externalTable, alloc func() uint64, creat
 		// nothing here; rows reconcile by timestamp, so use 0.
 		return mi.key, mi.value, uint64(pebble.InternalKeyKindMerge), true, nil
 	}
+	return t.writeRows(next, boundaries, alloc, created)
+}
+
+// writeRows writes the rows next returns, in key order, into new sstables of
+// the table, and opens them.
+func (t *Table) writeRows(next func() ([]byte, []byte, uint64, bool, error), boundaries [][]byte, alloc func() uint64, created int64) ([]*fileMeta, error) {
+	e := t.e
 	var metas []*fileMeta
 	var err error
 	if split := t.timeSplitter(); split != nil {

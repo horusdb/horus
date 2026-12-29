@@ -107,12 +107,8 @@ func (p *proxy) cdcRepairedSince(table uint64, r lsm.TokenRange, at int64) int64
 
 // tellRepaired tells the replicas of ranges that these were repaired. One that
 // does not hear of it has streams go back further than they need to.
-func (p *proxy) tellRepaired(by map[string][]repairedRange, start time.Time) {
-	end := p.d.opts.Now().UnixMicro()
+func (p *proxy) tellRepaired(by map[string][]repairedRange) {
 	for addr, ranges := range by {
-		for i := range ranges {
-			ranges[i].Start, ranges[i].End = start.UnixMicro(), end
-		}
 		_, _ = p.repairStep(addr, treeRequest{Op: "repaired", Repaired: ranges})
 	}
 }

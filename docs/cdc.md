@@ -327,6 +327,12 @@ their timestamps: the last one of a row is the row that the replica has. (The ru
   `WRITETIME`.
 - A write that changes nothing on the replica is not sent: an update that comes after a
   newer one of the same columns, or a write that comes again.
+- A deletion of a row that the replica does not have is sent, with only the key in
+  `before`: another replica may have had the row, and the client got it from there. So
+  a client can get a `DELETE` of a row it never had. But a deletion of a whole partition,
+  or of a range of its rows, is only sent for the rows that the replica has: those that it
+  missed can stay in a copy, if the stream goes on with that replica. Use `cdc = 'order'` if
+  that matters, or delete by the whole primary key.
 - An `INSERT` of all the columns has `before` too, and is an `INSERT` or an `UPDATE`:
   each replica looks at the old row, as the write may be older than that. (`WRITE`
   is only sent for rows written while their range moved to the node.)
@@ -351,8 +357,8 @@ what is older (`internal/db/cdc_repaired.go`).
   stream.
 - A replica that a range was moved from is replaced at once, in the same way.
 
-**Repairs** write the rows that differ one by one to these tables, rather than add files,
-so that they are recorded. That is slower.
+**Repairs** record the changes of the rows that differ, which are written one by one, or by
+an incremental repair added with those it repaired. That is slower than adding files.
 
 A clock that is set back while a node restarts can hide its next changes from streams, until it is
 past where it was.

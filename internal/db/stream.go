@@ -281,7 +281,11 @@ func (p *proxy) fetchFiles(ctx context.Context, from string, id lsm.TableID, lo,
 	if len(paths) > 0 && t.unordered() && p.replicatesKeys(id, lo, hi) {
 		// (A node a range moves to gets the changes made of its rows apart:
 		// copyCDCLog.)
-		return total, p.repairRows(t, paths)
+		if err := p.repairRows(t, lt, paths, repair); err != nil || repair == "" {
+			return total, err
+		}
+		// The files are for the pending set, which is to have all that the
+		// others' have: there is nothing in them any more that is new here.
 	}
 	if len(paths) > 0 {
 		imported, err := d.expiry.importing(t, lo, hi)

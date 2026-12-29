@@ -1035,6 +1035,7 @@ func TestDrain(t *testing.T) {
 	n := c.node(0)
 	ctx := context.Background()
 	apply, applied := make(chan struct{}), make(chan struct{})
+	defer close(apply)
 	require.NoError(t, n.finish(ctx, &Txn{Early: true}, func(context.Context) error { <-apply; close(applied); return nil }))
 	start := time.Now()
 	n.Drain(50 * time.Millisecond)
@@ -1053,5 +1054,4 @@ func TestDrain(t *testing.T) {
 	now := false
 	require.NoError(t, n.finish(ctx, &Txn{Early: true}, func(context.Context) error { now = true; return nil }))
 	require.True(t, now, "answered before it was applied")
-	close(apply)
 }

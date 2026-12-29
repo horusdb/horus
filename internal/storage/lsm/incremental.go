@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/sstable/block"
 	"github.com/cockroachdb/pebble/vfs"
 )
@@ -528,6 +529,55 @@ func (t *Table) ImportPending(session string, fs vfs.FS, paths []string) error {
 		return ErrRepairSession
 	}
 	return t.importAs(fs, paths, repairStatus{pending: session})
+}
+
+// Entry is a row as it is stored.
+type Entry struct{ Key, Value []byte }
+
+// AddPending adds rows, in key order, to the session's pending set. They are
+// durable, and read, once it returns.
+func (t *Table) AddPending(session string, rows []Entry) error {
+	if session == "" {
+		return ErrRepairSession
+	}
+	size, i := 0, 0
+	for _, r := range rows {
+		size += len(r.Key) + len(r.Value)
+	}
+	next := func() ([]byte, []byte, uint64, bool, error) {
+		if i == len(rows) {
+			return nil, nil, 0, false, nil
+		}
+		r := rows[i]
+		i++
+		// (No sequence number, as of imported rows: rewriteImported.)
+		return r.Key, r.Value, uint64(pebble.InternalKeyKindMerge), true, nil
+	}
+	e := t.e
+	alloc := func() uint64 {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.mu.nextFileNum++
+		return e.mu.nextFileNum - 1
+	}
+	metas, err := t.writeRows(next, t.own.Load().boundaries(t.o().numShards(float64(size))), alloc, e.opts.Now().Unix())
+	if err != nil || len(metas) == 0 {
+		return err
+	}
+	discard := func() {
+		for _, m := range metas {
+			m.reader.close()
+			_ = e.fs.Remove(e.fs.PathJoin(t.dir, tableFileName(m.num)))
+		}
+	}
+	for _, m := range metas {
+		m.repair = repairStatus{pending: session}
+	}
+	if err := syncDir(e.fs, t.dir); err != nil {
+		discard()
+		return err
+	}
+	return t.installImported(metas, discard)
 }
 
 // FinishRepair ends the session on the table: its pending set becomes

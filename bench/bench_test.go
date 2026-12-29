@@ -231,3 +231,25 @@ func TestMissingChange(t *testing.T) {
 	_, err := measure(t.Context(), &fake{skip: 5}, cfg)
 	require.ErrorContains(t, err, "INSERT: only")
 }
+
+// TestSteadily: the statements under way when the time is over are waited for,
+// but not when all is over.
+func TestSteadily(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	running, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer stop()
+	all, err := steadily(ctx, running, 100, func(ctx context.Context, _ int64) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+			return nil
+		}
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, all)
+	time.AfterFunc(50*time.Millisecond, cancel)
+	_, err = steadily(ctx, ctx, 100, func(ctx context.Context, _ int64) error { <-ctx.Done(); return ctx.Err() })
+	require.ErrorIs(t, err, context.Canceled)
+}

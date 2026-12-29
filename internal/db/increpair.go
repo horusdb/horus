@@ -744,7 +744,7 @@ func (d *DB) incrementalRepair(o RepairOptions, segment []lsm.TokenRange) (Repai
 			return fail(err)
 		}
 		theirs := map[string]*lsm.MerkleTree{}
-		pulled := map[string][]lsm.TokenRange{}
+		pulled := false
 		for _, a := range j.replicas {
 			if a == p.self {
 				continue
@@ -766,10 +766,10 @@ func (d *DB) incrementalRepair(o RepairOptions, segment []lsm.TokenRange) (Repai
 					return fail(err)
 				}
 				st.Streamed += n
-				pulled[a] = append(pulled[a], dr)
+				pulled = true
 			}
 		}
-		if len(pulled) > 0 {
+		if pulled {
 			if mine, err = p.tree(p.self, session, "", j.id, j.tr); err != nil {
 				return fail(err)
 			}
@@ -782,23 +782,6 @@ func (d *DB) incrementalRepair(o RepairOptions, segment []lsm.TokenRange) (Repai
 			}
 			if a == p.self {
 				continue
-			}
-			if unordered {
-				// What came from the others was written like any write
-				// (repairRows): it is not in the pending set.
-				for b, ranges := range pulled {
-					for _, r := range ranges {
-						if b == a {
-							continue
-						}
-						lo, hi := r.Bounds()
-						n, err := p.streamBetween(p.self, a, j.id, lo, hi)
-						if err != nil {
-							return fail(err)
-						}
-						st.Streamed += n
-					}
-				}
 			}
 			diff, err := mine.Diff(theirs[a])
 			if err != nil {
@@ -854,7 +837,12 @@ func (d *DB) incrementalRepair(o RepairOptions, segment []lsm.TokenRange) (Repai
 		}
 	}
 	st.Repaired = true
-	p.tellRepaired(repaired, start)
+	for _, ranges := range repaired {
+		for i := range ranges {
+			ranges[i].Start, ranges[i].End = start.UnixMicro(), d.opts.Now().UnixMicro()
+		}
+	}
+	p.tellRepaired(repaired)
 	return st, nil
 }
 

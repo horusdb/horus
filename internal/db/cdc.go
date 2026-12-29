@@ -227,10 +227,10 @@ func cdcLogOf(sc *Schema, k accord.Key) lsm.TableID {
 	return 0
 }
 
-// errTableReplaced: a transaction wrote nothing because its table was
-// truncated or dropped meanwhile. The statement runs again (DB.Execute), on
+// errTableReplaced: a transaction wrote nothing, or a read found nothing to
+// read, because the table was truncated or dropped meanwhile. The statement runs again (DB.Execute), on
 // the table there is now.
-var errTableReplaced = invalidf("A table was truncated or dropped during the transaction; retry it")
+var errTableReplaced = invalidf("A table was truncated or dropped during the statement; retry it")
 
 // replaced reports whether the storage of one of the keys is no more.
 func (d *DB) replaced(keys []accord.Key) bool {
@@ -783,6 +783,10 @@ func (im *images) changes(t *Table, p []byte, writes []write, at, nowSec int64, 
 		}
 		if im.unread || before != nil || after != nil {
 			changes = append(changes, &cdcChange{suffix: []byte(suffix), unread: im.unread, before: before, after: after})
+		} else if t.unordered() && !bytes.Equal(old, merged) {
+			// There is no row, and there was none here. But another replica
+			// may have had it and told of it, which this one never got.
+			changes = append(changes, &cdcChange{suffix: []byte(suffix), unread: true})
 		}
 	}
 	return changes, expired, nil

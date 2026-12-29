@@ -247,9 +247,10 @@ type timed struct {
 	took time.Duration
 }
 
-// steadily runs statements at a rate until the context ends. One that is slow
-// does not delay the next ones, and its time counts from when it was due.
-func steadily(ctx context.Context, rate int, write func(ctx context.Context, i int64) error) ([]timed, error) {
+// steadily runs statements at a rate until running ends, and waits for those
+// under way, unless ctx ends. One that is slow does not delay the next ones, and
+// its time counts from when it was due.
+func steadily(ctx, running context.Context, rate int, write func(ctx context.Context, i int64) error) ([]timed, error) {
 	var (
 		mu   sync.Mutex
 		out  []timed
@@ -260,13 +261,13 @@ func steadily(ctx context.Context, rate int, write func(ctx context.Context, i i
 	for i := int64(0); ; i++ {
 		due := start.Add(time.Duration(i) * time.Second / time.Duration(rate))
 		select {
-		case <-ctx.Done():
+		case <-running.Done():
 			wg.Wait()
 			return out, errors.Join(errs...)
 		case <-time.After(time.Until(due)):
 		}
 		wg.Go(func() {
-			err := write(context.WithoutCancel(ctx), i)
+			err := write(ctx, i)
 			took := time.Since(due)
 			mu.Lock()
 			defer mu.Unlock()
@@ -456,7 +457,7 @@ func plain(ctx context.Context, s system, r result, cfg config) error {
 	} {
 		if x.do == nil {
 			running, stop := context.WithTimeout(ctx, cfg.steady)
-			all, err := steadily(running, cfg.rate, mix)
+			all, err := steadily(ctx, running, cfg.rate, mix)
 			stop()
 			if err != nil {
 				return fmt.Errorf("%s: at a steady rate: %w", plainTable, err)
@@ -570,7 +571,7 @@ func transactions(ctx context.Context, s system, r result, cfg config, f *follow
 	}
 	running, stop := context.WithTimeout(ctx, cfg.steady)
 	defer stop()
-	timed, err := steadily(running, max(1, cfg.rate/transactionRows), func(ctx context.Context, _ int64) error { return run(ctx) })
+	timed, err := steadily(ctx, running, max(1, cfg.rate/transactionRows), func(ctx context.Context, _ int64) error { return run(ctx) })
 	if err != nil {
 		return fmt.Errorf("transactions at a steady rate: %w", err)
 	}
@@ -604,7 +605,7 @@ func mixedTransactions(ctx context.Context, s system, r result, cfg config, f, f
 	}
 	running, stop := context.WithTimeout(ctx, cfg.steady)
 	defer stop()
-	timed, err := steadily(running, max(1, cfg.rate/transactionRows), func(ctx context.Context, _ int64) error { return run(ctx, next.Add(1)) })
+	timed, err := steadily(ctx, running, max(1, cfg.rate/transactionRows), func(ctx context.Context, _ int64) error { return run(ctx, next.Add(1)) })
 	if err != nil {
 		return fmt.Errorf("mixed transactions at a steady rate: %w", err)
 	}
@@ -678,7 +679,7 @@ func steady(ctx context.Context, s system, r result, cfg config, table, prefix s
 	f.time(true)
 	writing, stop := context.WithTimeout(ctx, cfg.steady)
 	defer stop()
-	writes, err := steadily(writing, cfg.rate, func(ctx context.Context, i int64) error { return mixed(ctx, s, table, rows, i) })
+	writes, err := steadily(ctx, writing, cfg.rate, func(ctx context.Context, i int64) error { return mixed(ctx, s, table, rows, i) })
 	if err != nil {
 		return fmt.Errorf("at a steady rate: %w", err)
 	}
@@ -755,7 +756,7 @@ func expiry(ctx context.Context, fail context.CancelCauseFunc, wg *sync.WaitGrou
 	var werr error
 	var writer sync.WaitGroup
 	writer.Go(func() {
-		writes, werr = steadily(writing, cfg.rate/2, func(ctx context.Context, i int64) error { return mixed(ctx, s, streamTable, rows, i) })
+		writes, werr = steadily(ctx, writing, cfg.rate/2, func(ctx context.Context, i int64) error { return mixed(ctx, s, streamTable, rows, i) })
 	})
 	defer writer.Wait()
 	defer end()

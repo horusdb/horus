@@ -1524,7 +1524,7 @@ func (p *proxy) liveHint(payload []byte) ([]byte, bool) {
 // expiry at the same second the coordinator does, on every page and range.
 func (p *proxy) source(t *Table, id lsm.TableID, cl primitive.ConsistencyLevel, nowSec int64) (source, error) {
 	if _, err := p.d.engine.Table(id); err != nil {
-		return nil, invalidf("table %s.%s was dropped", t.Keyspace, t.Name)
+		return nil, errTableReplaced
 	}
 	switch cl {
 	case primitive.ConsistencyLevelAny:

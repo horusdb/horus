@@ -572,27 +572,35 @@ func (d *DB) repair(keyspace, table string, segment []lsm.TokenRange) (RepairSta
 		if _, err := d.engine.Table(t.Storage); err != nil {
 			continue
 		}
-		start, repaired := d.opts.Now(), map[string][]repairedRange{}
-		for _, r := range ring.Ranges() {
-			reps := ring.Replicas(k.Replication, r[1])
-			if !containsAddr(reps, p.self) {
-				continue
-			}
-			for _, tr := range intersectTokenRanges(tokenRangesOf(r[0], r[1]), segment) {
-				st.Ranges++
-				whole, err := p.repairTokens(t.Storage, tr, reps, &st)
-				if err != nil {
-					return st, err
-				}
-				if !whole || !t.unordered() {
+		repaired := map[string][]repairedRange{}
+		err := func() error {
+			for _, r := range ring.Ranges() {
+				reps := ring.Replicas(k.Replication, r[1])
+				if !containsAddr(reps, p.self) {
 					continue
 				}
-				for _, n := range reps {
-					repaired[n.Addr] = append(repaired[n.Addr], repairedRange{Table: uint64(t.Storage), Range: tr})
+				for _, tr := range intersectTokenRanges(tokenRangesOf(r[0], r[1]), segment) {
+					st.Ranges++
+					start := d.opts.Now()
+					whole, err := p.repairTokens(t.Storage, tr, reps, &st)
+					if err != nil {
+						return err
+					}
+					if !whole || !t.unordered() {
+						continue
+					}
+					x := repairedRange{Table: uint64(t.Storage), Range: tr, Start: start.UnixMicro(), End: d.opts.Now().UnixMicro()}
+					for _, n := range reps {
+						repaired[n.Addr] = append(repaired[n.Addr], x)
+					}
 				}
 			}
+			return nil
+		}()
+		p.tellRepaired(repaired) // (also of those done before one failed)
+		if err != nil {
+			return st, err
 		}
-		p.tellRepaired(repaired, start)
 	}
 	if !found && (keyspace != "" || table != "") {
 		return st, fmt.Errorf("db: no table %s.%s to repair", keyspace, table)

@@ -626,6 +626,9 @@ func (c *txnStatements) prepare(d *DB, sc *Schema, keyspace, query string) (*pre
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.schema == sc && c.stmts[k] != nil {
+		return c.stmts[k], nil // another one was faster
+	}
 	if c.schema != sc || len(c.stmts) >= maxTxnStatements {
 		c.schema, c.stmts = sc, map[txnStatement]*prepState{}
 	}
@@ -894,6 +897,9 @@ var accordRefusedPrefix = []byte(`{"Refused":`)
 
 // refusal returns the result for an error, nil if that may be this node's own.
 func refusal(err error) []byte {
+	if errors.Is(err, errTableReplaced) {
+		return accordSchemaChanged // to run it again, on the table there is now
+	}
 	var re *requestError
 	if !errors.As(err, &re) || re.kind != errInvalid && re.kind != errArithmetic {
 		return nil
@@ -1407,6 +1413,9 @@ func (p *proxy) accordRangeSelect(s *selectStmt, e *execCtx) (message.Message, e
 		}
 		for _, sub := range subs {
 			if bytes.Equal(reads[sub.Range.String()], accordSchemaChanged) {
+				if p.d.schema.Load().byStorage[s.t.Storage] == nil {
+					return nil, errTableReplaced
+				}
 				return nil, errAccordSchemaChanged
 			}
 			if _, err := accordOutcome(reads[sub.Range.String()], nil); err != nil {
