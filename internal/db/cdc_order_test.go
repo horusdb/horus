@@ -11,6 +11,8 @@ import (
 	"github.com/datastax/go-cassandra-native-protocol/message"
 	"github.com/datastax/go-cassandra-native-protocol/primitive"
 	"github.com/stretchr/testify/require"
+
+	"github.com/horusdb/horus/internal/storage/row"
 )
 
 // TestCDCOption: the values of cdc, and how a table's is told.
@@ -115,4 +117,21 @@ func TestTxnStatements(t *testing.T) {
 	require.LessOrEqual(t, len(d.txnStatements.stmts), maxTxnStatements)
 	_, err := d.txnStatements.prepare(d, cur, "", `UPDATE ks.none SET v = 1 WHERE p = 1`)
 	require.Error(t, err)
+}
+
+// TestCDCRereads: whether a change is to be read again is known without
+// decoding it.
+func TestCDCRereads(t *testing.T) {
+	r := &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}, Cells: []row.Cell{{Column: 1, Timestamp: 5, Value: []byte{3, 3, 3}}}}
+	for _, ch := range []*cdcChange{
+		{epoch: 3, suffix: []byte{3}}, {epoch: 300, after: r}, {before: r}, {before: r, after: r}, {after: r, unread: true},
+		{suffix: []byte("ab"), reread: true}, {epoch: 1 << 40, reread: true},
+	} {
+		b := ch.encode()
+		got, err := decodeCDCChange(b)
+		require.NoError(t, err)
+		require.Equal(t, ch.reread, got.reread)
+		require.Equal(t, ch.reread, cdcRereads(b), "%+v", ch)
+		require.False(t, cdcRereads(b[:0]))
+	}
 }

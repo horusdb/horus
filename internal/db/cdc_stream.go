@@ -835,7 +835,7 @@ func (p *proxy) readLog(r *cdcTableRequest, safe [][]byte, rep *cdcTableReply, m
 				return true
 			}
 		}
-		if t := p.d.schema.Load().byCDC[r.Log]; t != nil && t.unordered() {
+		if t := p.d.schema.Load().byCDC[r.Log]; t != nil && t.unordered() && cdcRereads(value) {
 			reread = append(reread, len(rep.Records))
 		}
 		rep.Records = append(rep.Records, cdcRecord{key, value})
