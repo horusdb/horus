@@ -162,11 +162,12 @@ func (cs *commandStores) watermark(r *watermarkReq) (*watermarkReply, error) {
 		return nil, errors.New("accord: a watermark needs a bound per range")
 	}
 	out := &watermarkReply{Deps: Deps{}}
-	for _, s := range cs.all {
-		deps, err := s.watermark(r)
-		if err != nil {
-			return nil, err
-		}
+	// (All at once: their records are written to the journal together.)
+	reps, err := each(cs.all, func(s *store) (Deps, error) { return s.watermark(r) })
+	if err != nil {
+		return nil, err
+	}
+	for _, deps := range reps {
 		out.Deps = out.Deps.with(deps)
 	}
 	return out, nil
