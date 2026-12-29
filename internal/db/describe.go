@@ -288,7 +288,7 @@ func tableCQL(t *Table) string {
 		"read_repair = "+cqlString(p.ReadRepair),
 		"speculative_retry = "+cqlString(p.SpeculativeRetry),
 	)
-	if p.TransactionalMode != "" && p.TransactionalMode != txnModeOff {
+	if p.TransactionalMode != "" {
 		opts = append(opts, "transactional_mode = "+cqlString(p.TransactionalMode))
 	}
 	b.WriteString(" WITH ")

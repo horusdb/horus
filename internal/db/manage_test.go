@@ -34,6 +34,7 @@ func TestClusterManagement(t *testing.T) {
 	c.waitConverged()
 	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
 	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
+	plainWrites(c.nodes)
 
 	// Metrics of the cluster.
 	mfs, err := c.nodes[0].Registry().Gather()

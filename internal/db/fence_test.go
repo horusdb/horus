@@ -95,6 +95,7 @@ func TestClusterFencedCoordinator(t *testing.T) {
 	c := newTestCluster(t, 3)
 	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
 	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
+	plainWrites(c.nodes)
 	time.Sleep(100 * time.Millisecond)
 	for i := 0; i < 50; i++ {
 		c.ok(0, quorum, "INSERT INTO ks.kv (k, v) VALUES (?, ?)", i, fmt.Sprint("v", i))

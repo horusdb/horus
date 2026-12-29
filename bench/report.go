@@ -65,58 +65,14 @@ func (r *report) tables() (out []struct {
 			lines []line
 		}{title, lines})
 	}
-	add("Without CDC: statements per second at full speed",
-		line{"`SELECT` by primary key", "plain SELECT", "%.0f", true},
-		line{"`INSERT`", "plain INSERT", "%.0f", true},
-		line{"`UPDATE`", "plain UPDATE", "%.0f", true},
-		line{"`DELETE`", "plain DELETE", "%.0f", true},
-		line{"Half `SELECT`, half `UPDATE`", "plain mixed", "%.0f", true})
-	add(fmt.Sprintf("Without CDC: at %d statements per second", r.cfg.rate),
-		line{"`SELECT`, median", "plain read p50", "%.1f ms", false},
-		line{"`SELECT`, 99%", "plain read p99", "%.1f ms", false},
-		line{"`UPDATE`, median", "plain write p50", "%.1f ms", false},
-		line{"`UPDATE`, 99%", "plain write p99", "%.1f ms", false})
-	add("With CDC: writes per second at full speed, while a consumer reads the changes",
-		line{"`INSERT`", "cdc INSERT", "%.0f", true},
-		line{"`UPDATE`", "cdc UPDATE", "%.0f", true},
-		line{"`DELETE`", "cdc DELETE", "%.0f", true},
-		line{"Last change after the last write", "catch up", "%.2f s", false})
-	add(fmt.Sprintf("With CDC: transactions that update %d rows", transactionRows),
-		line{"A second, at full speed", "transactions", "%.0f", true},
-		line{fmt.Sprintf("Median, at %d a second", max(1, r.cfg.rate/transactionRows)), "transaction p50", "%.1f ms", false},
-		line{fmt.Sprintf("99%%, at %d a second", max(1, r.cfg.rate/transactionRows)), "transaction p99", "%.1f ms", false})
-	add("With CDC: transactions with a `SELECT`, an `UPDATE`, an `INSERT`, and an `INSERT` of a row that expires",
-		line{"A second, at full speed", "mixed transactions", "%.0f", true},
-		line{fmt.Sprintf("Median, at %d a second", max(1, r.cfg.rate/transactionRows)), "mixed transaction p50", "%.1f ms", false},
-		line{fmt.Sprintf("99%%, at %d a second", max(1, r.cfg.rate/transactionRows)), "mixed transaction p99", "%.1f ms", false})
-	add(fmt.Sprintf("With CDC: at %d writes per second", r.cfg.rate),
-		line{"Write, median", "write p50", "%.1f ms", false},
-		line{"Write, 99%", "write p99", "%.1f ms", false},
-		line{"From the write to its change, median", "late p50", "%.0f ms", false},
-		line{"From the write to its change, 99%", "late p99", "%.0f ms", false})
-	add("With CDC that has no order (Horus's `cdc = true`): writes per second at full speed",
-		line{"`INSERT`", "unordered INSERT", "%.0f", true},
-		line{"`UPDATE`", "unordered UPDATE", "%.0f", true},
-		line{"`DELETE`", "unordered DELETE", "%.0f", true},
-		line{fmt.Sprintf("Write, median, at %d a second", r.cfg.rate), "unordered write p50", "%.1f ms", false},
-		line{fmt.Sprintf("Write, 99%%, at %d a second", r.cfg.rate), "unordered write p99", "%.1f ms", false},
-		line{"From the write to its change, median", "unordered late p50", "%.0f ms", false},
-		line{"From the write to its change, 99%", "unordered late p99", "%.0f ms", false})
-	if r.cfg.expire > 0 {
-		add(fmt.Sprintf("With CDC: %d rows expire in the same second", r.cfg.expire),
-			line{"From the expiry to its change, median", "expiry p50", "%.1f s", false},
-			line{"From the expiry to the last change", "expiry last", "%.1f s", false},
-			line{"Other writes before, 99%", "quiet p99", "%.1f ms", false},
-			line{"Other writes meanwhile, 99%", "expiring p99", "%.1f ms", false})
-	}
-	add("Memory and disk of all nodes together",
-		line{"Memory, idle", "memory idle", "%.0f MB", false},
-		line{"Memory, at most", "memory peak", "%.0f MB", false})
-	if r.cfg.load > 0 {
-		out[len(out)-1].lines = append(out[len(out)-1].lines,
-			line{"Written to the disk for each `INSERT`, without CDC", "plain written", "%.1f KB", false},
-			line{"Written to the disk for each `INSERT`, with CDC", "cdc written", "%.1f KB", false},
-			line{fmt.Sprintf("Disk space with %d rows", r.cfg.load+r.cfg.load/20), "space", "%.0f MB", false})
+	for _, x := range []struct {
+		title string
+		c     capture
+	}{{"Without CDC", none}, {"With CDC, while a consumer reads the changes", ordered}, {"With CDC that has no order (Horus's `cdc = true`), while a consumer reads the changes", unordered}} {
+		add(x.title,
+			line{"Transactions a second, at full speed", x.c.table() + " rate", "%.0f", true},
+			line{fmt.Sprintf("One takes, median, at %d a second", r.cfg.rate), x.c.table() + " p50", "%.1f ms", false},
+			line{fmt.Sprintf("One takes, 99%%, at %d a second", r.cfg.rate), x.c.table() + " p99", "%.1f ms", false})
 	}
 	return out
 }
@@ -126,7 +82,8 @@ const marker = "<!-- cdc-bench -->"
 
 func (r *report) markdown() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s\n## Benchmark, without and with change data capture (CDC)\n", marker)
+	fmt.Fprintf(&b, "%s\n## Benchmark: transactions of several rows, without and with change data capture (CDC)\n", marker)
+	fmt.Fprintf(&b, "\nEach transaction reads a row, updates another, inserts one, and inserts one in a second table, whose rows expire. The rows are mostly on different nodes or shards.\n")
 	fmt.Fprintf(&b, "\nHorus and Cassandra have %d nodes and %d replicas of each row, Vitess has %d shards without replicas.\n", clusterNodes, r.replicas, clusterNodes)
 	for _, t := range r.tables() {
 		table(&b, t.title, t.lines, r.rows)
@@ -139,15 +96,14 @@ func (r *report) markdown() string {
 	fmt.Fprintf(&b, `
 <details><summary>How to read this</summary>
 
-- They run one at a time on the same machine, each started anew without data. All nodes, the writers and the consumer share its cores, so this does not show how fast they are on machines of their own. Each Horus is measured %d time(s) and has the mean, the others once. A difference in **bold** is over 10%% and more than the rounds differ by; take the others for noise.
+- They run one at a time on the same machine, each started anew without data. All nodes, the clients and the consumer share its cores, so this does not show how fast they are on machines of their own. Each Horus is measured %d time(s) and has the mean, the others once. A difference in **bold** is over 10%% and more than the rounds differ by; take the others for noise.
 - All write to disk before they acknowledge. With 2 replicas, both have to; Vitess writes each row once. The rows read are few enough to be in memory.
 - Clients, nodes and the consumer talk over TLS, and nodes check each other's certificates.
-- Memory is what the processes have allocated, without files the operating system keeps in memory. Cassandra takes the 1.5 GB of heap each node is given, whether it needs them or not. What is written to the disk wears an SSD: logs, and data that is written again as files are merged. A row has about 250 bytes, and both replicas count. The disk space has the logs, some of which are made at their full size at the start.
-- **Horus**: without CDC it is an ordinary table. One with CDC (cdc = 'order') also has transactions (transactional_mode = 'full'), which is most of what CDC costs. An update and a delete read the old row, and send it. With cdc = true there are no transactions, and each replica records the changes on its own: they have no order that all agree on.
-- **Cassandra**: the same modes. Its CDC does not have what transactions write, so there are no changes to receive (–): only the writes compare.
-- **Vitess**: each shard has a MySQL of its own (Percona Server with MyRocks). The binlog always has the changes, so "without CDC" only means without a consumer. A transaction commits in one shard after the other (transaction_mode MULTI): others see parts of it, and a failure leaves a part. In Horus and Cassandra it is all or nothing. MySQL has no rows that expire: a job deletes them every second, %d at a time in each shard.
+- **Horus**: without CDC, the tables have transactional_mode = 'mixed_reads', the default. With cdc = 'order' they have 'full', and an update reads the old row, and sends it. With cdc = true each replica records the changes on its own, so they have no order that all agree on.
+- **Cassandra**: the same modes. Its CDC does not have what transactions write, so there are no changes to receive: only the transactions compare.
+- **Vitess**: each shard has a MySQL of its own (Percona Server with MyRocks). The binlog always has the changes, so "without CDC" only means without a consumer. A transaction commits in one shard after the other (transaction_mode MULTI): others see parts of it, and a failure leaves a part. In Horus and Cassandra it is all or nothing.
 </details>
-`, r.rounds, purgeBatch)
+`, r.rounds)
 	return b.String()
 }
 

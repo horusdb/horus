@@ -113,6 +113,14 @@ func newTestClusterOnDisk(t testing.TB, n int) *testCluster {
 	return c
 }
 
+// plainWrites has the nodes that are up send writes to the replicas without
+// Accord, as those of counters, for what can happen to these.
+func plainWrites(nodes []*DB) {
+	for _, d := range nodes {
+		d.proxy.testPlainWrites.Store(true)
+	}
+}
+
 func (c *testCluster) start(i int) { c.startReplacing(i, "") }
 
 // add adds a node (not started).
@@ -269,6 +277,7 @@ func TestClusterReplication(t *testing.T) {
 	c.stop(2)
 	require.Eventually(t, func() bool { return !c.nodes[0].proxy.g.IsAlive(c.addrs[2]) && !c.nodes[1].proxy.g.IsAlive(c.addrs[2]) },
 		5*time.Second, 20*time.Millisecond)
+	plainWrites(c.nodes[:2])
 	c.ok(0, quorum, "UPDATE ks.kv SET v = 'missed' WHERE k = 7")
 	res := c.exec(0, all, "SELECT v FROM ks.kv WHERE k = 7")
 	ue, ok := res.(*message.Unavailable)
@@ -621,6 +630,7 @@ func TestClusterForwarding(t *testing.T) {
 	all := primitive.ConsistencyLevelAll
 	c.ok(0, all, "CREATE KEYSPACE ks WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 3, 'dc2': 3}")
 	c.ok(0, all, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
+	plainWrites(c.nodes)
 	stats := func(i int) cluster.Stats { return c.nodes[i].proxy.m.Stats() }
 	relayed := func() (n uint64) {
 		for i := 3; i < 6; i++ {
@@ -762,6 +772,7 @@ func TestClusterHintWindowAndTTL(t *testing.T) {
 	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}")
 	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
 	c.ok(0, quorum, "CREATE TABLE ks.short (k int PRIMARY KEY, v text) WITH gc_grace_seconds = 1")
+	plainWrites(c.nodes)
 	time.Sleep(100 * time.Millisecond)
 	c.stop(1)
 	require.Eventually(t, func() bool { return !c.nodes[0].proxy.g.IsAlive(c.addrs[1]) }, 5*time.Second, 10*time.Millisecond)
@@ -805,6 +816,7 @@ func TestClusterTracing(t *testing.T) {
 	c := newTestCluster(t, 3)
 	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
 	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
+	plainWrites(c.nodes)
 	time.Sleep(100 * time.Millisecond)
 	d := c.nodes[1]
 	tr := NewTrace("INSERT", "127.0.0.9", nil)
@@ -966,9 +978,12 @@ func TestClusterTransactions(t *testing.T) {
 	rows := res.(*message.RowsResult)
 	require.Len(t, rows.Data, 1)
 	require.Equal(t, "a.balance", rows.Metadata.Columns[0].Name)
-	// Mixing a transactional and a plain table in a batch is refused.
-	c.ok(0, quorum, "CREATE TABLE ks.plain (k int PRIMARY KEY, v int)")
-	_, isErr := c.exec(0, quorum, "BEGIN BATCH INSERT INTO ks.acct (id, balance) VALUES (9, 1); INSERT INTO ks.plain (k, v) VALUES (1, 1); APPLY BATCH").(message.Error)
+	// A batch may write tables of both modes, but not counters with others.
+	c.ok(0, quorum, "CREATE TABLE ks.mixed (k int PRIMARY KEY, v int)")
+	c.ok(0, quorum, "BEGIN BATCH INSERT INTO ks.acct (id, balance) VALUES (9, 1); INSERT INTO ks.mixed (k, v) VALUES (1, 1); APPLY BATCH")
+	require.Equal(t, []string{"1"}, c.values(1, quorum, "SELECT v FROM ks.mixed WHERE k = 1"))
+	c.ok(0, quorum, "CREATE TABLE ks.counts (k int PRIMARY KEY, n counter)")
+	_, isErr := c.exec(0, quorum, "BEGIN UNLOGGED BATCH INSERT INTO ks.mixed (k, v) VALUES (2, 1); UPDATE ks.counts SET n = n + 1 WHERE k = 1; APPLY BATCH").(message.Error)
 	require.True(t, isErr)
 }
 
@@ -1181,9 +1196,12 @@ func TestClusterAccordReads(t *testing.T) {
 func TestClusterInterop(t *testing.T) {
 	c := newTestCluster(t, 3)
 	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
-	for _, mode := range []string{"off", "mixed_reads"} {
+	for _, mode := range []string{"mixed_reads", "full"} {
 		tbl := "t_" + mode
-		c.ok(0, quorum, "CREATE TABLE ks."+tbl+" (k int PRIMARY KEY, v int) WITH transactional_mode = '"+mode+"'")
+		c.ok(0, quorum, "CREATE TABLE ks."+tbl+" (k int PRIMARY KEY, v int)")
+		if mode == "full" {
+			c.ok(0, quorum, "ALTER TABLE ks."+tbl+" WITH transactional_mode = 'full'")
+		}
 		for i := 0; i < 20; i++ {
 			c.ok(i%3, quorum, "INSERT INTO ks."+tbl+" (k, v) VALUES (?, ?)", i, i)
 			res := c.ok((i+1)%3, quorum, "UPDATE ks."+tbl+" SET v = ? WHERE k = ? IF v = ?", i+100, i, i).(*message.RowsResult)
@@ -1192,11 +1210,20 @@ func TestClusterInterop(t *testing.T) {
 		}
 	}
 	require.Contains(t, c.values(1, one, "SELECT transactional_mode FROM system_schema.tables WHERE keyspace_name = 'ks' AND table_name = 't_mixed_reads'"), "mixed_reads")
-	// mixed_reads takes transactions; off does not.
+	// Both take transactions. There is no table without, but those of counters.
 	c.ok(0, quorum, "BEGIN TRANSACTION LET a = (SELECT v FROM ks.t_mixed_reads WHERE k = 1); UPDATE ks.t_mixed_reads SET v = a.v + 1 WHERE k = 2; COMMIT TRANSACTION")
 	require.Equal(t, []string{"102"}, c.values(0, quorum, "SELECT v FROM ks.t_mixed_reads WHERE k = 2"))
-	_, isErr := c.exec(0, quorum, "BEGIN TRANSACTION SELECT v FROM ks.t_off WHERE k = 1; COMMIT TRANSACTION").(message.Error)
-	require.True(t, isErr)
+	c.ok(0, quorum, "CREATE TABLE ks.n (k int PRIMARY KEY, n counter)")
+	for _, q := range []string{
+		"BEGIN TRANSACTION SELECT n FROM ks.n WHERE k = 1; COMMIT TRANSACTION",
+		"CREATE TABLE ks.t_off (k int PRIMARY KEY, v int) WITH transactional_mode = 'off'",
+		"ALTER TABLE ks.t_full WITH transactional_mode = 'off'",
+		"CREATE TABLE ks.n2 (k int PRIMARY KEY, n counter) WITH transactional_mode = 'full'",
+		"ALTER TABLE ks.n WITH transactional_mode = 'full'",
+	} {
+		_, isErr := c.exec(0, quorum, q).(message.Error)
+		require.True(t, isErr, q)
+	}
 }
 
 // TestClusterAccordDurability runs Accord's durability rounds (sync points

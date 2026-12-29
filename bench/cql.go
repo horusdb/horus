@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -74,59 +73,25 @@ func (c *cql) exec(ctx context.Context, q string, args ...any) error {
 
 const columns = `id bigint PRIMARY KEY, state text, amount int, note text, exp bigint`
 
-func (c *cql) insert(ctx context.Context, table string, id int64, note string, exp, ttl int64) error {
-	q := `INSERT INTO bench.` + table + ` (id, state, amount, note, exp) VALUES (?, ?, ?, ?, ?)`
-	if ttl != 0 {
-		return c.exec(ctx, q+` USING TTL ?`, id, "new", int(id%1000), note, exp, int(ttl))
+// createWith makes both tables, with options.
+func (c *cql) createWith(ctx context.Context, table, options string) error {
+	if err := c.exec(ctx, `CREATE TABLE bench.`+table+` (`+columns+`) WITH `+options); err != nil {
+		return err
 	}
-	return c.exec(ctx, q, id, "new", int(id%1000), note, exp)
+	return c.exec(ctx, `CREATE TABLE bench.`+expiring(table)+` (`+columns+`) WITH `+options+fmt.Sprintf(` AND default_time_to_live = %d`, rowTTL))
 }
 
-func (c *cql) update(ctx context.Context, table string, id int64, note string) error {
-	return c.exec(ctx, `UPDATE bench.`+table+` SET note = ? WHERE id = ?`, note, id)
+func (c *cql) insert(ctx context.Context, table string, id int64, note string) error {
+	return c.exec(ctx, `INSERT INTO bench.`+table+` (id, state, amount, note, exp) VALUES (?, 'new', 1, ?, 0)`, id, note)
 }
 
-func (c *cql) remove(ctx context.Context, table string, id int64) error {
-	return c.exec(ctx, `DELETE FROM bench.`+table+` WHERE id = ?`, id)
-}
-
-// transactionCQL updates rows. (The driver only prepares a statement that begins
-// with BEGIN if its last word is "batch". Cassandra needs the end of the line.)
-func transactionCQL(table string) string {
-	return "BEGIN TRANSACTION\n" + strings.Repeat(`UPDATE bench.`+table+" SET note = ? WHERE id = ?;\n", transactionRows) + "COMMIT TRANSACTION -- batch\n"
-}
-
-func (c *cql) transaction(ctx context.Context, table string, ids []int64, note string) error {
-	var args []any
-	for _, id := range ids {
-		args = append(args, note, id)
-	}
-	return c.exec(ctx, transactionCQL(table), args...)
-}
-
-func (c *cql) mixedTransaction(ctx context.Context, table string, m mix, note string) error {
+// transaction: the driver only prepares a statement that begins with BEGIN if its
+// last word is "batch". Cassandra needs the end of the line.
+func (c *cql) transaction(ctx context.Context, table string, m mix, note string) error {
 	const insert = "INSERT INTO bench.%s (id, state, amount, note, exp) VALUES (?, 'new', 1, ?, 0);\n"
 	q := "BEGIN TRANSACTION\nSELECT note FROM bench." + table + " WHERE id = ?;\nUPDATE bench." + table + " SET note = ? WHERE id = ?;\n" +
-		fmt.Sprintf(insert, table) + fmt.Sprintf(insert, mixTable) + "COMMIT TRANSACTION -- batch\n"
+		fmt.Sprintf(insert, table) + fmt.Sprintf(insert, expiring(table)) + "COMMIT TRANSACTION -- batch\n"
 	s := c.sessions[c.next.Add(1)%uint64(len(c.sessions))]
 	var old string
 	return s.Query(q, m.read, note, m.update, m.insert, note, m.expiring, note).ScanContext(ctx, &old)
 }
-
-func (c *cql) read(ctx context.Context, table string, id int64) error {
-	var state, note string
-	var amount int
-	var exp int64
-	s := c.sessions[c.next.Add(1)%uint64(len(c.sessions))]
-	return s.Query(`SELECT state, amount, note, exp FROM bench.`+table+` WHERE id = ?`, id).ScanContext(ctx, &state, &amount, &note, &exp)
-}
-
-// defaultTTL has all rows of a table expire.
-func (c *cql) defaultTTL(ctx context.Context, table string) error {
-	return c.exec(ctx, fmt.Sprintf(`ALTER TABLE bench.%s WITH default_time_to_live = %d`, table, mixTTL))
-}
-
-func (c *cql) createUnordered(context.Context, string) (bool, error) { return false, nil }
-
-// purge: rows expire by themselves.
-func (c *cql) purge(context.Context, string) error { return nil }

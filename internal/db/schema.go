@@ -4,6 +4,7 @@
 package db
 
 import (
+	"cmp"
 	"crypto/md5"
 	"encoding/json"
 	"fmt"
@@ -120,8 +121,8 @@ type TableParams struct {
 	ReadRepair          string
 	// CDC is cdc: whether, and how, the table captures its changes.
 	CDC string
-	// TransactionalMode is transactional_mode: off, or full (conditional
-	// statements run as Accord transactions).
+	// TransactionalMode is transactional_mode (txnModeMixedReads), none of
+	// counter tables.
 	TransactionalMode string `json:",omitempty"`
 }
 
@@ -339,7 +340,11 @@ func validName(name string) bool { return nameRE.MatchString(name) && len(name) 
 
 // newTable builds a table from CREATE TABLE (CreateTableStatement.builder).
 func newTable(k *Keyspace, st *cql.CreateTable) (*Table, error) {
-	return buildTable(k.Name, k.resolve, st, false)
+	t, err := buildTable(k.Name, k.resolve, st, false)
+	if err != nil {
+		return nil, err
+	}
+	return t, t.setMode(st.Properties)
 }
 
 // buildTable builds a table; virtual tables may use every type.
@@ -481,6 +486,19 @@ func checkCounters(t *Table) error {
 	return nil
 }
 
+// setMode gives a table the default transactional_mode, or a counter table none.
+func (t *Table) setMode(props []cql.Property) error {
+	switch {
+	case !t.IsCounter():
+		t.Params.TransactionalMode = cmp.Or(t.Params.TransactionalMode, txnModeMixedReads)
+	case slices.ContainsFunc(props, func(p cql.Property) bool { return p.Name == "transactional_mode" }):
+		return invalidf("Counter tables have no transactional_mode")
+	default:
+		t.Params.TransactionalMode = "" // (its first column may be added later)
+	}
+	return nil
+}
+
 // IsCounter reports whether t is a counter table.
 func (t *Table) IsCounter() bool {
 	return len(t.Columns) > 0 && t.Columns[0].Type.Kind == types.Counter
@@ -581,10 +599,10 @@ func applyTableProperties(p *TableParams, props []cql.Property) error {
 				return err
 			}
 			switch s = strings.ToLower(s); s {
-			case txnModeOff, txnModeMixedReads, txnModeFull:
+			case txnModeMixedReads, txnModeFull:
 				p.TransactionalMode = s
 			default:
-				return invalidf("Invalid transactional_mode %q: off, mixed_reads or full", s)
+				return invalidf("Invalid transactional_mode %q: mixed_reads or full", s)
 			}
 		case "cdc":
 			s, err := stringProperty(prop)

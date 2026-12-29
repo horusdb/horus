@@ -18,11 +18,10 @@ import (
 	"github.com/horusdb/horus/internal/storage/row"
 )
 
-// Tables with cdc = true (docs/cdc.md, "cdc = true"): their writes are plain
-// ones, which the replicas are not agreed on the order of. Each replica records
-// the change a write makes to the rows as it has them, when it gets it: from a
-// client, late as a hint, or from a repair. A write that changes nothing here is
-// not recorded.
+// Tables with cdc = true (docs/cdc.md, "cdc = true"): each replica
+// records the change a write makes to the rows as it has them, when it gets it:
+// when it applies the transaction, or from a repair, which can come before or
+// long after that. A write that changes nothing here is not recorded.
 //
 // The records are like those of cdc = 'order' (cdc_log.go), but for their
 // position, which is of this replica's clock: a stream reads a range from one

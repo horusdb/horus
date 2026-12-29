@@ -85,11 +85,8 @@ func TestCDCUnorderedRefused(t *testing.T) {
 	c := newCDCCluster(t, 1, nil)
 	c.createUnordered(1, `p int PRIMARY KEY, v int`)
 	for q, why := range map[string]string{
-		`ALTER TABLE ks.t WITH cdc = 'order' AND transactional_mode = 'full'`:                          "cdc = false first",
-		`ALTER TABLE ks.t WITH transactional_mode = 'full'`:                                            "cdc = false first",
-		`CREATE TABLE ks.a (p int PRIMARY KEY) WITH cdc = true AND transactional_mode = 'full'`:        "use cdc = 'order'",
-		`CREATE TABLE ks.a (p int PRIMARY KEY) WITH cdc = true AND transactional_mode = 'mixed_reads'`: "transactional_mode 'off'",
-		`CREATE TABLE ks.a (p int PRIMARY KEY, n counter) WITH cdc = true`:                             "counter",
+		`ALTER TABLE ks.t WITH cdc = 'order' AND transactional_mode = 'full'`: "cdc = false first",
+		`CREATE TABLE ks.a (p int PRIMARY KEY, n counter) WITH cdc = true`:    "counter",
 	} {
 		e, ok := c.exec(0, one, q).(message.Error)
 		require.True(t, ok, q)
@@ -291,6 +288,7 @@ func TestCDCUnorderedRepair(t *testing.T) {
 		t.Run(fmt.Sprintf("incremental %v", incremental), func(t *testing.T) {
 			c := newCDCCluster(t, 3, func(o *ClusterOptions) { o.CDCSwitchAfter, o.DisableHints = time.Hour, true })
 			c.createUnordered(3, `p int, c int, v int, PRIMARY KEY (p, c)`)
+			plainWrites(c.nodes)
 			s := c.latest(0)
 			refuse := true
 			c.nodes[0].proxy.testRefuseMutations.Store(&refuse)
@@ -321,11 +319,50 @@ func TestCDCUnorderedRepair(t *testing.T) {
 	}
 }
 
+// TestCDCUnorderedTransaction: a table with cdc = true takes transactions, of
+// either transactional_mode, and each row they change is told of.
+func TestCDCUnorderedTransaction(t *testing.T) {
+	for _, mode := range []string{"mixed_reads", "full"} {
+		t.Run(mode, func(t *testing.T) {
+			c := newCDCCluster(t, 3, nil)
+			c.createUnordered(3, `p int PRIMARY KEY, v int`)
+			if mode == "full" {
+				c.ok(0, one, `ALTER TABLE ks.t WITH transactional_mode = 'full'`)
+			}
+			c.waitConverged()
+			c.ok(0, quorum, `INSERT INTO ks.t (p, v) VALUES (1, 100)`)
+			c.ok(0, quorum, `INSERT INTO ks.t (p, v) VALUES (2, 0)`)
+			var streams []*testStream
+			for i := range c.nodes {
+				require.True(t, assertEventually(5*time.Second, func() bool { return c.stored(c.nodes[i]) == 2 }))
+				streams = append(streams, c.latest(i))
+			}
+			c.ok(1, quorum, `BEGIN TRANSACTION
+				LET a = (SELECT v FROM ks.t WHERE p = 1);
+				IF a.v >= 10 THEN
+					UPDATE ks.t SET v -= 10 WHERE p = 1;
+					UPDATE ks.t SET v += 10 WHERE p = 2;
+					INSERT INTO ks.t (p, v) VALUES (3, 7);
+				END IF
+			COMMIT TRANSACTION`)
+			for _, s := range streams {
+				got := s.next(3)
+				sort.Strings(got)
+				require.Equal(t, []string{`INSERT {p=3}: {-} -> {p=3 v=7}`, `UPDATE {p=1}: {p=1 v=100} -> {p=1 v=90}`, `UPDATE {p=2}: {p=2 v=0} -> {p=2 v=10}`}, got)
+			}
+			// (What a client gives as time is not for 'full'.)
+			_, refused := c.exec(0, quorum, `UPDATE ks.t USING TIMESTAMP 5 SET v = 1 WHERE p = 9`).(message.Error)
+			require.Equal(t, mode == "full", refused)
+		})
+	}
+}
+
 // TestCDCUnorderedRepairedOnce: what an incremental repair brought a replica is
 // repaired there too: the next one has nothing to do.
 func TestCDCUnorderedRepairedOnce(t *testing.T) {
 	c := newCDCCluster(t, 3, func(o *ClusterOptions) { o.DisableHints = true })
 	c.createUnordered(3, `p int, c int, v int, PRIMARY KEY (p, c)`)
+	plainWrites(c.nodes)
 	c.waitConverged()
 	s := c.latest(0)
 	for p := range 100 {
@@ -374,6 +411,7 @@ func TestCDCUnorderedDeleteElsewhere(t *testing.T) {
 		o.CDCSwitchAfter, o.DisableHints, o.CDCClockSkew = 200*time.Millisecond, true, 100*time.Millisecond
 	})
 	c.createUnordered(3, `p int, c int, v int, PRIMARY KEY (p, c)`)
+	plainWrites(c.nodes)
 	f := c.keepCopy(changestream.Start_START_LATEST)
 	require.True(t, assertEventually(10*time.Second, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return !f.moved.IsZero() }))
 	refuse := true
@@ -433,6 +471,7 @@ func TestCDCUnorderedSwitchAfterRepair(t *testing.T) {
 				o.CDCSwitchAfter, o.DisableHints, o.MaxHintWindow, o.CDCClockSkew = 200*time.Millisecond, true, time.Millisecond, skew
 			})
 			c.createUnordered(3, `p int, c int, v int, PRIMARY KEY (p, c)`)
+			plainWrites(c.nodes)
 			f := c.keepCopy(changestream.Start_START_LATEST)
 			require.True(t, assertEventually(10*time.Second, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return !f.moved.IsZero() }))
 			has := func(want ...string) {

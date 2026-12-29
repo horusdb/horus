@@ -23,6 +23,7 @@ func TestHintForDroppedTable(t *testing.T) {
 	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}")
 	c.ok(0, quorum, "CREATE TABLE ks.gone (k int PRIMARY KEY, v text)")
 	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
+	plainWrites(c.nodes)
 	time.Sleep(100 * time.Millisecond)
 	c.stop(1)
 	require.Eventually(t, func() bool { return !c.nodes[0].proxy.g.IsAlive(c.addrs[1]) }, 5*time.Second, 10*time.Millisecond)
@@ -74,6 +75,7 @@ func TestConsistencyAnyNeedsAHint(t *testing.T) {
 	c.waitConverged()
 	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
 	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
+	plainWrites(c.nodes)
 	k := c.nodes[0].schema.Load().Keyspaces["ks"]
 	key := -1
 	for i := 0; i < 1000 && key < 0; i++ {
@@ -96,6 +98,7 @@ func TestConsistencyAnyHintsTimedOutReplicas(t *testing.T) {
 	c := newTestCluster(t, 2)
 	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
 	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
+	plainWrites(c.nodes)
 	time.Sleep(100 * time.Millisecond)
 	k := c.nodes[0].schema.Load().Keyspaces["ks"]
 	key := -1

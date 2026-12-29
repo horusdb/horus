@@ -52,14 +52,14 @@ func main() {
 	rounds := flag.Int("rounds", 2, "How many times each horus binary is measured")
 	out := flag.String("out", "", "Where to write the results (Markdown); empty: to standard output")
 	flag.IntVar(&cfg.writers, "writers", 32, "Concurrent writers at full speed")
-	flag.DurationVar(&cfg.phase, "phase", 6*time.Second, "How long each kind of write is measured at full speed")
-	flag.DurationVar(&cfg.warm, "warm", 20*time.Second, "How long to warm up before measuring; Cassandra has 9 times as long, as Java compiles it meanwhile")
-	flag.IntVar(&cfg.rate, "rate", 200, "Writes per second at a steady rate")
-	flag.DurationVar(&cfg.steady, "steady", 15*time.Second, "How long to write at a steady rate")
-	flag.IntVar(&cfg.load, "load", 100000, "Rows inserted to measure what they take on the disk, and a 20th of them with CDC (0: do not measure it)")
-	flag.IntVar(&cfg.expire, "expire", 3000, "Rows that expire at the same second (0: do not measure it)")
+	flag.IntVar(&cfg.rows, "rows", 10000, "Rows that there are before the transactions, which read and update them")
+	flag.DurationVar(&cfg.phase, "phase", 10*time.Second, "How long to run transactions at full speed")
+	flag.DurationVar(&cfg.warm, "warm", 10*time.Second, "How long to warm up before that; Cassandra has 9 times as long, as Java compiles it meanwhile")
+	flag.IntVar(&cfg.rate, "rate", 50, "Transactions per second at a steady rate")
+	flag.DurationVar(&cfg.steady, "steady", 20*time.Second, "How long to run them at a steady rate")
+	flag.DurationVar(&cfg.settle, "settle", 10*time.Second, "How long to wait before that, for what is left to do after full speed")
 	flag.Parse()
-	if flag.NArg() > 0 || *rounds < 1 || *replicas < 1 || *replicas > clusterNodes || len(servers) == 0 && *vitess == "" && *cassandra == "" {
+	if flag.NArg() > 0 || *rounds < 1 || cfg.rows < 2 || cfg.rate < 1 || *replicas < 1 || *replicas > clusterNodes || len(servers) == 0 && *vitess == "" && *cassandra == "" {
 		flag.Usage()
 		os.Exit(2)
 	}

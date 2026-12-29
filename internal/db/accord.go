@@ -49,12 +49,11 @@ import (
 // it moved to segment files (migrated from at startup).
 const accordStorage lsm.TableID = 1<<40 + 2
 
-// TransactionalMode values (transactional_mode).
+// TransactionalMode values (transactional_mode). Counter tables, whose writes
+// are not idempotent, and the nodes' own tables have none.
 const (
-	// off: conditional statements and SERIAL reads run on Accord, reading
-	// at QUORUM (interop); other reads and writes do not.
-	txnModeOff = "off"
-	// mixed_reads: every write runs on Accord; non-SERIAL reads do not.
+	// mixed_reads (the default): every write runs on Accord; non-SERIAL reads
+	// do not, and transactions read at QUORUM (interop).
 	txnModeMixedReads = "mixed_reads"
 	// full: every read and write runs on Accord.
 	txnModeFull = "full"
@@ -63,7 +62,7 @@ const (
 // accordManaged reports whether every write of the table goes through
 // Accord (full and mixed_reads): transactions may use it.
 func (t *Table) accordManaged() bool {
-	return t.Params.TransactionalMode == txnModeFull || t.Params.TransactionalMode == txnModeMixedReads
+	return t.Params.TransactionalMode != ""
 }
 
 // accordReads reports whether the table's reads go through Accord too
@@ -87,12 +86,9 @@ type accordUpdate struct {
 	Mode  string `json:",omitempty"`
 	Stmts []accordStmt
 	// Rows are the rows "expire" looks at, by their key suffixes.
-	Rows [][]byte `json:",omitempty"`
-	// Timestamp, if set, is the cells' timestamp in "write" mode (a logged
-	// batch's client timestamp, which may be 0) instead of the executeAt's.
-	Timestamp *int64 `json:",omitempty"`
-	Now       int64  // unix nanoseconds
-	NowSec    int64
+	Rows   [][]byte `json:",omitempty"`
+	Now    int64    // unix nanoseconds
+	NowSec int64
 	// Page and Paging page a read ("read", "range"): the page size and
 	// the select's paging state.
 	Page   int    `json:",omitempty"`
@@ -766,7 +762,7 @@ func (a accordData) read(sc *Schema, k accord.Key, txn *accord.Txn) ([]byte, err
 		e := bm.e
 		re := &execCtx{d: a.d, values: e.values, now: e.now, nowSec: e.nowSec, cl: primitive.ConsistencyLevelOne, local: true}
 		if !bm.m.t.accordReads() {
-			// Interop (AccordInteropRead): the table also takes writes
+			// Interop (AccordInteropRead): reads repair the table's replicas
 			// outside Accord, so the condition is read at QUORUM (this
 			// replica first), with blocking read repair.
 			re.cl, re.local = primitive.ConsistencyLevelQuorum, false
@@ -923,16 +919,9 @@ func (a accordAgent) execute(sc *Schema, txn *accord.Txn, executeAt accord.Times
 		if err != nil {
 			return nil, nil, err
 		}
-		var u struct{ Timestamp *int64 }
-		if err := json.Unmarshal(txn.Update, &u); err != nil {
-			return nil, nil, err
-		}
 		mu := &mutation{}
 		for _, bm := range mods {
 			bm.e.setTimestamp(executeAt.HLC)
-			if u.Timestamp != nil {
-				bm.e.setTimestamp(*u.Timestamp)
-			}
 			if err := bm.m.addMutations(bm.e, mu); err != nil {
 				return nil, nil, err
 			}
@@ -1103,22 +1092,31 @@ func (p *proxy) accordRun(e *execCtx, mode string, keys []accord.Key, writes boo
 	if mode == "read" {
 		u.Page, u.Paging = e.page, e.paging
 	}
-	return p.accordCoordinate(u, keys, kind)
+	return p.accordCoordinate(u, keys, kind, e.cl)
 }
 
-func (p *proxy) accordCoordinate(u *accordUpdate, keys []accord.Key, kind accord.Kind) ([]byte, error) {
+// accordCoordinate runs a transaction. Its writes are at a quorum once it
+// returns, and at as many replicas as cl asks for.
+func (p *proxy) accordCoordinate(u *accordUpdate, keys []accord.Key, kind accord.Kind, cl primitive.ConsistencyLevel) ([]byte, error) {
 	if len(keys) == 0 {
 		return nil, invalidf("A transaction needs at least one partition")
 	}
 	if err := p.accordAvailable(keys); err != nil {
 		return nil, err
 	}
+	base := context.Background()
+	if kind == accord.Write {
+		var err error
+		if base, err = p.accordApplied(base, keys, cl); err != nil {
+			return nil, err
+		}
+	}
 	for try := 0; ; try++ {
 		sc, err := p.d.pinKeys(u, keys)
 		if err != nil {
 			return nil, err
 		}
-		out, err := p.accordCoordinateOnce(sc, u, keys, kind)
+		out, err := p.accordCoordinateOnce(base, sc, u, keys, kind)
 		changed := bytes.Equal(out, accordCDCChanged)
 		if (changed || errors.Is(err, errAccordSchemaChanged)) && p.d.replaced(keys) {
 			return nil, errTableReplaced
@@ -1138,12 +1136,12 @@ func answeredEarly(sc *Schema, txn *accord.Txn) bool {
 	return txn.Kind == accord.Write && !slices.ContainsFunc(txn.Keys, func(k accord.Key) bool { return cdcTableOf(sc, k) == nil })
 }
 
-func (p *proxy) accordCoordinateOnce(sc *Schema, u *accordUpdate, keys []accord.Key, kind accord.Kind) ([]byte, error) {
+func (p *proxy) accordCoordinateOnce(ctx context.Context, sc *Schema, u *accordUpdate, keys []accord.Key, kind accord.Kind) ([]byte, error) {
 	b, err := json.Marshal(u)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*p.opts.WriteTimeout)
+	ctx, cancel := context.WithTimeout(ctx, 3*p.opts.WriteTimeout)
 	defer cancel()
 	// Plain writes that read nothing and compute the same mutations on any
 	// node: their replicas may execute them. Capturing a table's changes
@@ -1170,24 +1168,17 @@ func (p *proxy) accordCoordinateOnce(sc *Schema, u *accordUpdate, keys []accord.
 	return out, err
 }
 
-// accordWrite applies plain modifications to transactional tables as one
-// Accord transaction (transactional_mode 'full' routes every write through
-// Accord, so writes are ordered with the transactions).
+// accordWrite applies plain modifications as one Accord transaction, so that
+// they are ordered with the transactions. Their cells have its timestamp, unless
+// the statement gives one, which 'full' refuses: its rows are the last
+// transaction's.
 func (p *proxy) accordWrite(mods []boundModification, batchCtx *execCtx) error {
 	u := &accordUpdate{Mode: "write", Now: batchCtx.now.UnixNano(), NowSec: batchCtx.nowSec, blind: true}
-	if !mods[0].m.t.accordManaged() {
-		// A logged batch on ordinary tables: Accord only makes it atomic;
-		// its cells take the client's timestamp, as any write's.
-		if batchCtx.tsSet {
-			ts := batchCtx.ts
-			u.Timestamp = &ts
-		}
-	}
 	var keys []accord.Key
 	var last *stmtSource
 	for _, bm := range mods {
 		u.blind = u.blind && bm.m.replicaDeterministic()
-		if bm.m.timestamp != nil && bm.m.t.accordManaged() {
+		if bm.m.timestamp != nil && bm.m.t.accordReads() {
 			return invalidf("Custom timestamps are not supported on tables with transactional_mode 'full'")
 		}
 		ks, err := stmtPartitions(bm.e, bm.m.t, bm.m.where)
@@ -1210,7 +1201,7 @@ func (p *proxy) accordWrite(mods []boundModification, batchCtx *execCtx) error {
 		u.Stmts = append(u.Stmts, st)
 	}
 	slices.SortFunc(keys, accord.Key.Compare)
-	_, err := p.accordCoordinate(u, keys, accord.Write)
+	_, err := p.accordCoordinate(u, keys, accord.Write, batchCtx.cl)
 	return err
 }
 
@@ -1244,6 +1235,10 @@ func (p *proxy) accordCAS(mods []boundModification, t *Table, pk []byte) (messag
 	if err := p.accordAvailable([]accord.Key{key}); err != nil {
 		return nil, err
 	}
+	base, err := p.accordApplied(context.Background(), []accord.Key{key}, mods[0].e.cl)
+	if err != nil {
+		return nil, err
+	}
 	var out []byte
 	for try := 0; ; try++ {
 		sc, err := p.d.pin(&u, t.Storage)
@@ -1256,7 +1251,7 @@ func (p *proxy) accordCAS(mods []boundModification, t *Table, pk []byte) (messag
 		}
 		txn := &accord.Txn{Kind: accord.Write, Keys: []accord.Key{key}, Update: b}
 		txn.Early = answeredEarly(sc, txn)
-		ctx, cancel := context.WithTimeout(context.Background(), 3*p.opts.WriteTimeout)
+		ctx, cancel := context.WithTimeout(base, 3*p.opts.WriteTimeout)
 		out, err = p.accord.Coordinate(ctx, txn)
 		cancel()
 		switch {
@@ -1499,6 +1494,56 @@ func (p *proxy) accordAvailable(keys []accord.Key) error {
 		}
 	}
 	return nil
+}
+
+// accordApplied has a transaction wait until as many replicas as cl asks for have
+// applied it, where a quorum of all may not have them among it (ALL, or
+// LOCAL_QUORUM with several data centers), so that a read at a level that goes
+// with cl sees it. Tables read through Accord need no more than a quorum. It
+// fails if too few replicas are up.
+func (p *proxy) accordApplied(ctx context.Context, keys []accord.Key, cl primitive.ConsistencyLevel) (context.Context, error) {
+	type wait struct {
+		need     ackNeed
+		replicas []*cluster.Node
+	}
+	var waits []wait
+	s, ring := p.d.schema.Load(), p.ring.Load()
+	for _, k := range keys {
+		id, _, err := splitAccordKey(k)
+		if err != nil {
+			continue
+		}
+		t := s.byStorage[id]
+		if t == nil || t.accordReads() || s.Keyspaces[t.Keyspace] == nil {
+			continue
+		}
+		ks := s.Keyspaces[t.Keyspace]
+		w := wait{p.need(cl, ks, nil), ring.Replicas(ks.Replication, k.Token)}
+		if w.need.metByAny(w.replicas, len(w.replicas)/2+1) {
+			continue
+		}
+		if live := p.liveAcks(w.replicas); !w.need.met(live) {
+			return nil, &unavailableError{cl: cl, required: w.need.count(), alive: live.total}
+		}
+		waits = append(waits, w)
+	}
+	if len(waits) == 0 {
+		return ctx, nil
+	}
+	return accord.WithApplied(ctx, func(applied func(accord.NodeID) bool) bool {
+		for _, w := range waits {
+			var a acks
+			for _, n := range w.replicas {
+				if applied(accordID(n)) {
+					a.add(n)
+				}
+			}
+			if !w.need.met(a) {
+				return false
+			}
+		}
+		return true
+	}), nil
 }
 
 // accordStatRows are the node's Accord metrics (system_views.accord_stats).

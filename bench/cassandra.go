@@ -11,8 +11,8 @@ import (
 	"time"
 )
 
-// cassandraCluster is three nodes of Cassandra (6 or later). Its tables with cdc
-// have transactional_mode = 'full', as Horus's do.
+// cassandraCluster is three nodes of Cassandra (6 or later). Its tables
+// have the transactional_mode of Horus's.
 type cassandraCluster struct {
 	cql
 	image    string
@@ -86,48 +86,19 @@ func (c *cassandraCluster) stop() {
 	}
 }
 
-func (c *cassandraCluster) create(ctx context.Context, table string, cdc, _ bool) error {
-	q := `CREATE TABLE bench.` + table + ` (` + columns + `)`
-	if cdc {
-		q += ` WITH transactional_mode = 'full' AND cdc = true`
+func (c *cassandraCluster) create(ctx context.Context, table string, how capture) (bool, error) {
+	if how == unordered {
+		return false, nil
 	}
-	return c.exec(ctx, q)
-}
-
-func (c *cassandraCluster) createExpiring(ctx context.Context, table string) error {
-	if err := c.create(ctx, table, true, true); err != nil {
-		return err
-	}
-	return c.defaultTTL(ctx, table)
-}
-
-func (c *cassandraCluster) memory() (sum int64, err error) {
-	for i := range c.nodes {
-		m, err := c.nodes[i].memory()
-		if err != nil {
-			return 0, err
-		}
-		sum += m
-	}
-	return sum, nil
-}
-
-func (c *cassandraCluster) disk() (sum disk, err error) {
-	for i := range c.nodes {
-		d, err := c.nodes[i].disk("/var/lib/cassandra")
-		if err != nil {
-			return sum, err
-		}
-		sum.written, sum.space = sum.written+d.written, sum.space+d.space
-	}
-	return sum, nil
+	err := c.createWith(ctx, table, [...]string{`transactional_mode = 'mixed_reads'`, `transactional_mode = 'full' AND cdc = true`}[how])
+	return err == nil, err
 }
 
 // tells: nothing. Cassandra's CDC is its commit log's segments, and what
 // transactions write is applied without the commit log (TxnWrite).
-func (c *cassandraCluster) tells(kind) bool { return false }
+func (c *cassandraCluster) tells() bool { return false }
 
-func (c *cassandraCluster) stream(ctx context.Context, _ string, started func(), _ func(change)) error {
+func (c *cassandraCluster) stream(ctx context.Context, _ string, started func(), _ func(kind)) error {
 	started()
 	<-ctx.Done()
 	return ctx.Err()

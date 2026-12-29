@@ -139,7 +139,11 @@ schema tables for these objects (`system_schema.indexes`, `functions`,
   ignored.
 - Cassandra's way of consuming changes (reading the commit log segments in
   `cdc_raw`). The `cdc` option streams a table's changes over gRPC instead
-  ([docs/cdc.md](docs/cdc.md)), and needs `transactional_mode = 'full'`.
+  ([docs/cdc.md](docs/cdc.md)). `cdc = 'order'` needs `transactional_mode = 'full'`.
+- `transactional_mode = 'off'`: every table but those of counters takes
+  transactions, and `'mixed_reads'` is the default. So all writes are Accord
+  transactions, unlogged batches are atomic too, and a write needs a quorum of
+  the replicas to be up, also at `ONE`.
 - Other ignored table options: `bloom_filter_fp_chance`,
   `crc_check_chance`, `min_index_interval`, `max_index_interval`,
   `memtable_flush_period_in_ms`, `additional_write_policy`,

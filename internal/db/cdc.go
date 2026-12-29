@@ -113,13 +113,10 @@ func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
 		return nil
 	}
 	full := nt.Params.TransactionalMode == txnModeFull
-	off := nt.Params.TransactionalMode == txnModeOff || nt.Params.TransactionalMode == ""
 	if nt.CDCLog != 0 {
 		switch {
 		case old != nil && old.CDCLog != 0 && old.Params.CDC != nt.Params.CDC:
 			return invalidf("cdc is %s: set cdc = false first", old.cdcOption())
-		case nt.Params.CDC == cdcOn && !off:
-			return invalidf("cdc = true needs transactional_mode 'off': set cdc = false first")
 		case nt.Params.CDC == cdcOrder && !full:
 			return invalidf("cdc needs transactional_mode 'full': set cdc = false first")
 		}
@@ -133,8 +130,6 @@ func (d *DB) planCDC(next *Schema, old, nt *Table, props []cql.Property) error {
 	switch {
 	case d.proxy == nil:
 		return invalidf("cdc needs a node of a cluster (-listen-address)")
-	case nt.Params.CDC == cdcOn && !off:
-		return invalidf("cdc = true needs transactional_mode 'off': with 'full', use cdc = 'order'")
 	case nt.Params.CDC == cdcOrder && !full:
 		return invalidf("cdc = 'order' needs transactional_mode 'full': only Accord gives the changes one order on every replica (cdc = true does without)")
 	case nt.IsCounter():

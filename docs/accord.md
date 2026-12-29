@@ -458,8 +458,8 @@ journal when needed (`AccordCommandStore.loadCommand`).
   replica that applied it — so `awaitOutcome` calls `persist` and waits
   until a majority (`slowQuorum`, e.g. 2 of 3) has applied the writes
   before answering the client. Without that, on tables where writes/LWTs
-  use Accord but reads bypass Accord (`transactional_mode = off` or
-  `mixed_reads`), a plain `QUORUM` read right after `"OK"` could hit
+  use Accord but reads bypass Accord (`transactional_mode =
+  'mixed_reads'`), a plain `QUORUM` read right after `"OK"` could hit
   `{n2, n3}` (still holding the old value) and violate read-your-writes.
 - **Invalidation** (`Invalidate`): permanently cancels a transaction so it
   will never execute or write anything (unblocking later transactions
@@ -937,29 +937,32 @@ journal when needed (`AccordCommandStore.loadCommand`).
   `AccordHostIDs`, and the privileged coordinator path is used only while
   every node of the metadata that has not left does.
 
-- **Every table** runs its conditional statements (and conditional
-  batches), its LOGGED batches spanning several partitions, and SERIAL
-  reads on Accord: Paxos was removed, and there is no batchlog. A logged
-  batch is then atomic (all or nothing, and never seen half applied); its
-  cells keep the client's timestamp (`USING TIMESTAMP`, or the protocol
-  batch's), and it needs a quorum of each partition's replicas, whatever
-  the consistency level. UNLOGGED and COUNTER batches, and logged ones on
-  one partition (atomic anyway), are applied as plain writes. The
-  `transactional_mode` table option chooses what else does:
-  - `off` (the default): nothing else. The transaction reads the
-    conditions at QUORUM from the executing replica (`AccordInteropRead`),
-    because other writes bypass Accord. SERIAL reads run an Accord
-    read-only transaction, then read at QUORUM with blocking read repair.
-  - `mixed_reads`: plain writes run on Accord too, and the table takes
-    `BEGIN TRANSACTION` (with interop reads); non-SERIAL reads don't.
-  - `full`: every statement runs on Accord.
+- **Every write** is an Accord transaction, except those of counters (Paxos was
+  removed, and there is no batchlog). A batch is one transaction, logged or not: all
+  or nothing, and a transaction never sees half of it. Every table, except of
+  counters, takes `BEGIN TRANSACTION`. The `transactional_mode` table option chooses
+  what else is one:
+  - `mixed_reads` (the default): nothing else. Non-SERIAL reads ask as many
+    replicas as their consistency level says, outside Accord. So a transaction reads
+    at QUORUM from the executing replica (`AccordInteropRead`), and SERIAL reads run
+    an Accord read-only transaction, then read at QUORUM with blocking read repair.
+    `USING TIMESTAMP` is kept, but the timestamp that drivers send with every request
+    is not used.
+  - `full`: every read too.
+
+  Cassandra's `off` is refused: there, plain writes bypass Accord.
+- **Consistency levels of writes**: a write is answered once a quorum of all replicas
+  has applied it. On `mixed_reads` tables it also waits for those that its level asks
+  for if a quorum may not include them (`accordApplied`): `ALL`, `EACH_QUORUM`, and
+  `LOCAL_QUORUM` with several data centers. So a read at a level that goes with
+  it sees the write. A lower level (`ONE`) still waits for a quorum.
 
   When fewer than a quorum of a key's replicas are alive, the statement
   fails with Unavailable before coordinating.
 - **`full` tables** route every statement through Accord:
   - conditional statements and conditional batches;
-  - plain writes and batches, as one transaction each (custom timestamps,
-    and batches mixing transactional and other tables, are refused);
+  - plain writes and batches, as one transaction each (`USING TIMESTAMP`, and
+    batches that mix counters and other tables, are refused);
   - single-partition reads at any consistency, as read transactions,
     paged: each page is one transaction carrying the select's paging state;
   - `BEGIN TRANSACTION`, whose statements may have `USING TTL`, which

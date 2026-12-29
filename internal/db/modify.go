@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/datastax/go-cassandra-native-protocol/message"
-	"github.com/horusdb/horus/internal/accord"
 	"github.com/horusdb/horus/internal/cql"
 	"github.com/horusdb/horus/internal/storage/lsm"
 	"github.com/horusdb/horus/internal/storage/row"
@@ -383,27 +382,6 @@ func (m *modification) execute(e *execCtx) (message.Message, error) {
 	return &message.VoidResult{}, nil
 }
 
-// multiPartition reports whether statements write more than one partition.
-func multiPartition(mods []boundModification) (bool, error) {
-	var first accord.Key
-	n := 0
-	for _, bm := range mods {
-		ks, err := stmtPartitions(bm.e, bm.m.t, bm.m.where)
-		if err != nil {
-			return false, err
-		}
-		for _, k := range ks {
-			if n == 0 {
-				first = k
-			} else if k.Compare(first) != 0 {
-				return true, nil
-			}
-			n++
-		}
-	}
-	return false, nil
-}
-
 type boundModification struct {
 	m *modification
 	e *execCtx
@@ -416,18 +394,11 @@ func (d *DB) applyModifications(mods []boundModification, batchCtx *execCtx) err
 			return err
 		}
 	}
-	if d.proxy != nil && slices.ContainsFunc(mods, func(bm boundModification) bool { return bm.m.t.accordManaged() }) {
-		if slices.ContainsFunc(mods, func(bm boundModification) bool { return !bm.m.t.accordManaged() }) {
-			return invalidf("A batch cannot mix tables with and without transactional_mode 'full'")
+	if d.proxy != nil && slices.ContainsFunc(mods, func(bm boundModification) bool { return !bm.m.t.IsCounter() }) && !d.proxy.testPlainWrites.Load() {
+		if slices.ContainsFunc(mods, func(bm boundModification) bool { return bm.m.t.IsCounter() }) {
+			return invalidf("A batch cannot have counter tables and others")
 		}
 		return d.proxy.accordWrite(mods, batchCtx)
-	}
-	if d.proxy != nil && batchCtx.logged && len(mods) > 1 && !mods[0].m.isCounter() {
-		if many, err := multiPartition(mods); err != nil {
-			return err
-		} else if many {
-			return d.proxy.accordWrite(mods, batchCtx)
-		}
 	}
 	if d.proxy != nil && mods[0].m.isCounter() {
 		// Counter deltas, applied by each partition's leader.

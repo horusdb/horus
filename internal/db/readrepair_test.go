@@ -37,6 +37,7 @@ func TestReadRepairBlocking(t *testing.T) {
 	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
 	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
 	c.ok(0, quorum, "CREATE TABLE ks.nr (k int PRIMARY KEY, v text) WITH read_repair = 'NONE'")
+	plainWrites(c.nodes)
 	time.Sleep(100 * time.Millisecond)
 	c.stop(2)
 	require.Eventually(t, func() bool { return !c.nodes[0].proxy.g.IsAlive(c.addrs[2]) }, 10*time.Second, 10*time.Millisecond)
